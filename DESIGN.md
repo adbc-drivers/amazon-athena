@@ -1,0 +1,454 @@
+# ADBC Driver for Amazon Athena — Design Document
+
+## Overview
+
+Amazon Athena is a **serverless, interactive SQL query service** that analyzes data stored in Amazon S3 using a SQL engine based on Trino (formerly Presto). It is inherently relational in terms of its query interface — users write standard SQL and receive tabular results — so no additional relational modeling layer is needed. The primary non-standard aspect is its **asynchronous execution model**: queries are submitted and polled for completion, and results are materialized in S3 before being retrieved.
+
+---
+
+## 1. Programming Language and Client SDK
+
+### Language Choice: Rust
+
+We will implement the driver in **Rust** using the official AWS SDK for Rust. This aligns with our preference for Rust when options are equal and provides:
+
+- Strong memory safety guarantees
+- Excellent async/await support via Tokio
+- Native Apache Arrow support via the `arrow` and `parquet` crates
+- Zero proprietary dependencies
+
+### Available SDKs
+
+#### Rust
+
+| Library | Source | License | Notes |
+|---|---|---|---|
+| [`aws-sdk-athena`](https://docs.rs/aws-sdk-athena) | Official AWS SDK | Apache-2.0 | Generated from service model; v1.104+ |
+| [`aws-config`](https://docs.rs/aws-config) | Official AWS SDK | Apache-2.0 | Handles credential resolution |
+
+The `aws-sdk-athena` crate is the **recommended choice**. It is:
+- Officially maintained by AWS
+- Open-source (Apache-2.0), with no proprietary dependencies
+- Actively updated (currently v1.104.0) [source: https://docs.rs/aws-sdk-athena]
+- Complete: exposes all Athena API operations including `StartQueryExecution`, `GetQueryResults`, `GetQueryExecution`, catalog APIs, and prepared statement management
+
+#### Go (for reference / alternative)
+
+| Library | Source | License | Notes |
+|---|---|---|---|
+| [`aws-sdk-go-v2/service/athena`](https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/service/athena) | Official AWS SDK | Apache-2.0 | Most complete; 126 downstream users |
+| [`uber/athenadriver`](https://github.com/uber/athenadriver) | Uber | MIT | Wraps SDK; `database/sql` compatible; ~237 commits, stable |
+| [`segmentio/go-athena`](https://github.com/segmentio/go-athena) | Segment | MIT | Lightweight `database/sql` wrapper |
+
+If Go is preferred, use `aws-sdk-go-v2` directly, as it is official and the `database/sql` wrappers add overhead without Arrow benefit.
+
+**Recommendation: Rust with `aws-sdk-athena`.**
+
+---
+
+## 2. Query Execution
+
+### Athena Execution Model
+
+Athena query execution is **asynchronous**:
+1. Submit query via `StartQueryExecution` → returns a `QueryExecutionId`
+2. Poll `GetQueryExecution` until state is `SUCCEEDED`, `FAILED`, or `CANCELLED`
+3. Retrieve results
+
+### Result Retrieval Methods
+
+There are two practical result retrieval strategies:
+
+#### Method A: `GetQueryResults` API (Default)
+
+[API Reference](https://docs.aws.amazon.com/athena/latest/APIReference/API_GetQueryResults.html)
+
+Results are stored as a CSV file in S3 and then paged back through the `GetQueryResults` API. The API returns rows where **all values are encoded as strings** (`VarCharValue`). The driver must convert these strings into the appropriate Arrow types.
+
+- Maximum 1000 rows per API call; pagination required for larger result sets
+- Returns `UpdateCount` for non-`SELECT` statements (DDL, `INSERT INTO`, etc.)
+- Does **not** require any user-managed S3 staging bucket
+- Schema is available via `ResultSetMetadata` → `ColumnInfo` (includes type name, precision, scale, nullable)
+
+**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration.
+
+#### Method B: UNLOAD to Parquet (Opt-In)
+
+[UNLOAD Documentation](https://docs.aws.amazon.com/athena/latest/ug/unload.html)
+
+The driver wraps user `SELECT` statements in an `UNLOAD` command:
+
+```sql
+UNLOAD (SELECT ...) TO 's3://<staging-bucket>/<prefix>/'
+WITH (format = 'PARQUET', compression = 'SNAPPY')
+```
+
+Results are written as Parquet files to S3, then downloaded and read using the `parquet` crate, which natively produces Arrow `RecordBatch`es.
+
+- **Requires** a user-configured S3 staging bucket (connection option `adbc.athena.staging_uri`)
+- **Requires** IAM permission to write to and read from the staging bucket
+- S3 destination **must be empty** before each query; the driver generates a unique path per query using the `QueryExecutionId`
+- Results are written in parallel — **global ordering is not preserved**
+- Maximum 100 partitions per `UNLOAD` operation
+- Orphaned data is not cleaned up on failure automatically; the driver should attempt best-effort cleanup
+
+**Caveats:** Only works for `SELECT` queries. Non-`SELECT` statements must fall back to Method A. Because we do not parse SQL client-side, the driver detects non-SELECT queries by checking whether `UpdateCount` is set in the `GetQueryExecution` response after the query completes, then falls back to Method A for those. In UNLOAD mode, if the query fails because UNLOAD does not support the statement type, the driver retries via Method A.
+
+#### Method C: `GetQueryResultsStream` (Not Recommended)
+
+The JDBC and ODBC drivers use a private streaming endpoint `GetQueryResultsStream` on port 444. This endpoint requires the `athena:GetQueryResultsStream` IAM action and is not exposed through the standard AWS SDK [source: ODBC driver docs]. It returns data in an undocumented binary format. This approach is **not recommended** as it relies on undocumented internals and is not accessible via the standard `aws-sdk-athena` crate.
+
+### Recommended Strategy
+
+| Scenario | Method |
+|---|---|
+| `staging_uri` not configured | Method A (GetQueryResults) |
+| `staging_uri` configured, SELECT query | Method B (UNLOAD to Parquet) |
+| `staging_uri` configured, non-SELECT | Method A (GetQueryResults, uses UpdateCount) |
+
+The driver detects non-SELECT queries by inspecting `UpdateCount` in the `GetQueryExecution` response after execution — no client-side SQL parsing is needed.
+
+---
+
+## 3. Bulk Ingestion
+
+Athena does not have a `COPY INTO` command. Bulk ingestion options are:
+
+### Recommended Approach: Arrow → Parquet → S3 → External Table → INSERT INTO
+
+1. Convert Arrow `RecordBatch`es to Parquet using the `parquet` crate (Arrow-native in Rust)
+2. Upload the Parquet file(s) to a staging S3 path (requires `staging_uri` to be configured)
+3. Create a temporary external table pointing to the staging path:
+   ```sql
+   CREATE EXTERNAL TABLE _adbc_staging_<uuid> (col1 type1, ...)
+   STORED AS PARQUET
+   LOCATION 's3://<staging-bucket>/<uuid>/'
+   ```
+4. Execute:
+   ```sql
+   INSERT INTO target_table SELECT * FROM _adbc_staging_<uuid>
+   ```
+5. Drop the staging table and (optionally) clean up the staging S3 path
+
+**Alternative for new tables:** Use CTAS (`CREATE TABLE AS SELECT * FROM _adbc_staging_<uuid>`), which creates a new Athena-managed table in Parquet format. This is used when the ADBC `ADBC_INGEST_OPTION_MODE` is `create`.
+
+### Format Choice
+
+Parquet is preferred over CSV for bulk ingestion because:
+- Preserves native types (no string conversion needed)
+- More efficient storage and network transfer
+- Directly supported by Athena via `STORED AS PARQUET`
+- Arrow → Parquet is lossless in Rust via the `arrow`/`parquet` crates
+
+### Limitations
+
+- `staging_uri` is **required** for bulk ingestion
+- `INSERT INTO` does not support bucketed tables or federated query targets
+- Maximum 100 partitions per `INSERT INTO` operation [source: Athena INSERT INTO docs]
+- Each `INSERT INTO` creates new files; frequent small inserts degrade downstream query performance — users should batch large Arrow tables before ingesting
+
+---
+
+## 4. Authentication
+
+Authentication is delegated entirely to the AWS SDK's standard **credential provider chain** via `aws-config`. This covers all standard AWS authentication methods without custom implementation:
+
+| Method | Description |
+|---|---|
+| Environment variables | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
+| Shared credentials file | `~/.aws/credentials` |
+| AWS config file | `~/.aws/config` (named profiles) |
+| IAM Instance / Task role | EC2 instance metadata or ECS task role |
+| IAM Role for Service Accounts (IRSA) | EKS with web identity token |
+| AWS SSO / IAM Identity Center | Via `aws sso login` |
+| AssumeRole / cross-account | Via profile configuration |
+
+ADBC connection options will expose:
+- `adbc.athena.aws_region` — AWS region (also reads `AWS_DEFAULT_REGION`)
+- `adbc.athena.aws_profile` — Named profile to use
+- `adbc.athena.aws_access_key_id` / `adbc.athena.aws_secret_access_key` / `adbc.athena.aws_session_token` — Explicit credentials (not recommended for production)
+- Standard ADBC `username` / `password` will map to access key ID and secret access key respectively
+
+Required IAM permissions:
+- `athena:StartQueryExecution`
+- `athena:GetQueryExecution`
+- `athena:GetQueryResults`
+- `athena:StopQueryExecution`
+- `athena:ListDataCatalogs`, `athena:ListDatabases`, `athena:ListTableMetadata`, `athena:GetTableMetadata`
+- `s3:GetObject` on the Athena query results bucket
+- `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on staging bucket (if using UNLOAD / bulk ingestion)
+- `glue:CreateTable`, `glue:DeleteTable` (if bulk ingestion uses staging external tables)
+
+---
+
+## 5. Apache Arrow Type Mappings
+
+### Athena → Arrow Type Mapping
+
+Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. The `GetTableMetadata` API and `ColumnInfo` in `GetQueryResults` return Trino type names.
+
+| Athena Type | Arrow Type | Notes |
+|---|---|---|
+| `BOOLEAN` | `Boolean` | |
+| `TINYINT` | `Int8` | |
+| `SMALLINT` | `Int16` | |
+| `INT` / `INTEGER` | `Int32` | |
+| `BIGINT` | `Int64` | |
+| `FLOAT` / `REAL` | `Float32` | IEEE 754 32-bit |
+| `DOUBLE` | `Float64` | IEEE 754 64-bit |
+| `DECIMAL(p, s)` | `Decimal128(p, s)` | Max precision 38 |
+| `CHAR(n)` | `Utf8` | Arrow has no fixed-length string type |
+| `VARCHAR(n)` / `STRING` | `Utf8` | |
+| `BINARY` / `VARBINARY` | `Binary` | |
+| `DATE` | `Date32` | Days since Unix epoch |
+| `TIME` | `Time32(Millisecond)` | Athena TIME has millisecond precision |
+| `TIME WITH TIME ZONE` | `Time32(Millisecond)` | TZ info discarded; Arrow Time32 has no TZ |
+| `TIMESTAMP` | `Timestamp(Millisecond, None)` | Athena TIMESTAMP is millisecond precision |
+| `TIMESTAMP WITH TIME ZONE` | `Timestamp(Millisecond, Some("UTC"))` | Stored in UTC |
+| `INTERVAL YEAR TO MONTH` | `Utf8` | No Arrow interval type with year/month semantics; serialize as ISO 8601 string (e.g. `"P1Y2M"`) |
+| `INTERVAL DAY TO SECOND` | `Duration(Millisecond)` | |
+| `ARRAY<T>` | `List<T>` | Recursively mapped |
+| `MAP<K, V>` | `Map<K, V>` | |
+| `STRUCT<f: T, ...>` | `Struct` | Named fields, recursively mapped |
+| `JSON` | `Utf8` | No native Arrow JSON type |
+| `UUID` | `Utf8` | Prefer `Utf8` for compatibility; `FixedSizeBinary(16)` is an alternative |
+| `IPADDRESS` | `Utf8` | |
+| `HyperLogLog` / `TDigest` / etc. | `Binary` | Opaque internal types |
+
+**Notes on timestamp handling:**
+- Athena `TIMESTAMP` has **millisecond precision** (confirmed for both standard and Iceberg tables; Iceberg natively supports microseconds but Athena truncates to ms) [source: Athena Iceberg docs]
+- `TIMESTAMP WITH TIME ZONE` is stored in UTC; the UTC timezone should be attached to the Arrow field metadata
+- When using the UNLOAD/Parquet path, the `parquet` crate writes timestamps as `INT64` with `TIMESTAMP(MILLIS, isAdjustedToUTC)` logical type
+
+### Complex Types in Method A (GetQueryResults)
+
+A significant caveat: when using Method A, **complex types (`ARRAY`, `MAP`, `STRUCT`) are returned as serialized JSON strings** in the `VarCharValue` field. The driver must parse these JSON strings and construct the corresponding nested Arrow arrays. This is the same approach used by PyAthena's default cursor. The UNLOAD/Parquet path (Method B) returns properly typed Parquet data and avoids this issue.
+
+### Parquet ↔ Athena Type Mapping (UNLOAD / Bulk Ingestion Path)
+
+When reading UNLOAD Parquet output or writing Parquet for bulk ingestion:
+
+| Athena Type | Parquet Physical / Logical Type |
+|---|---|
+| `BOOLEAN` | `BOOLEAN` |
+| `TINYINT` | `INT32` with `INT(8, true)` annotation |
+| `SMALLINT` | `INT32` with `INT(16, true)` annotation |
+| `INT` / `INTEGER` | `INT32` with `INT(32, true)` annotation |
+| `BIGINT` | `INT64` |
+| `FLOAT` | `FLOAT` |
+| `DOUBLE` | `DOUBLE` |
+| `DECIMAL(p,s)` | `INT32`/`INT64`/`FIXED_LEN_BYTE_ARRAY` with `DECIMAL(p,s)` |
+| `STRING` / `VARCHAR` / `CHAR` | `BYTE_ARRAY` with `STRING` logical type |
+| `BINARY` | `BYTE_ARRAY` |
+| `DATE` | `INT32` with `DATE` |
+| `TIMESTAMP` | `INT64` with `TIMESTAMP(MILLIS, false)` |
+| `TIMESTAMP WITH TIME ZONE` | `INT64` with `TIMESTAMP(MILLIS, true)` |
+| `ARRAY` | Parquet `LIST` group |
+| `MAP` | Parquet `MAP` group |
+| `STRUCT` | Parquet `GROUP` |
+
+The `arrow`/`parquet` Rust crates handle most of this mapping automatically. Custom schema hints may be needed for `DECIMAL` (precision/scale must be preserved) and timestamp UTC adjustment.
+
+---
+
+## 6. Other ADBC Features
+
+### Transactions
+
+Athena has **no traditional transaction support** for standard (non-Iceberg) tables. For Iceberg tables, ACID operations (`INSERT`, `UPDATE`, `DELETE`) are supported, but there is no multi-statement `BEGIN`/`COMMIT` API exposed to clients.
+
+The driver will return `ADBC_STATUS_NOT_IMPLEMENTED` for `AdbcConnectionSetAutoCommit(false)`. The driver operates in autocommit mode only.
+
+### Catalog Metadata (GetObjects)
+
+Athena supports a three-level hierarchy: **catalog → database → table**, which maps directly to ADBC's catalog → schema → table.
+
+| ADBC Operation | Athena API |
+|---|---|
+| List catalogs | `ListDataCatalogs` |
+| List schemas (databases) | `ListDatabases(CatalogName)` |
+| List tables | `ListTableMetadata(CatalogName, DatabaseName)` |
+| Table column schema | `GetTableMetadata(CatalogName, DatabaseName, TableName)` |
+
+The default catalog is `AwsDataCatalog` (backed by AWS Glue). Additional catalogs appear when federated query connectors (e.g., for RDS, DynamoDB, etc.) are registered.
+
+Multiple catalogs can be specified at runtime via the `adbc.athena.catalog` connection option or by using three-part names (`catalog.database.table`) in SQL.
+
+### Result Set Schema Without Execution
+
+Athena does not expose `DESCRIBE OUTPUT` or `EXPLAIN` returning column types without execution. The driver approximates this by executing:
+
+```sql
+SELECT * FROM (<user_query>) AS _adbc_schema_probe LIMIT 0
+```
+
+This returns an empty result set with full column metadata at minimal cost (no data scanned). Used for `AdbcStatementExecuteSchema`.
+
+### Prepared Statements
+
+Athena supports prepared statements via `PREPARE` / `EXECUTE` [source: Athena prepared statements docs]:
+- Supported for `SELECT`, `INSERT INTO`, `CTAS`, and `UNLOAD`
+- Parameters are positional (`?`) and **may only appear in `WHERE` clauses**
+- Prepared statements are scoped to a **workgroup** and must have unique names within it
+- No named parameters
+
+The driver implements `AdbcStatementPrepare` using `PREPARE <name> FROM <sql>` and parameterized execution via `EXECUTE <name> USING <v1>, <v2>, ...`.
+
+### Multiple Catalogs and Schemas
+
+Yes. Multiple catalogs are supported and can be switched at runtime:
+- Default catalog set via `adbc.athena.catalog` connection option (default: `AwsDataCatalog`)
+- Default database/schema set via `adbc.athena.database` connection option
+- Per-query catalog/database set via `StartQueryExecution.QueryExecutionContext`
+
+### Temporary Tables
+
+Athena does **not** support temporary tables. There is no `CREATE TEMPORARY TABLE` syntax. The driver will not implement temporary table creation as a first-class feature. Staging tables created during bulk ingestion use randomly generated names and are dropped immediately after use.
+
+### Workgroups
+
+Athena Workgroups control query execution settings (results S3 location, data usage controls, etc.). The driver exposes `adbc.athena.workgroup` (default: `primary`).
+
+---
+
+## 7. Implementation Plan
+
+### Phase 1: Core Infrastructure
+
+1. Set up Rust crate with dependencies: `aws-sdk-athena`, `aws-sdk-s3`, `aws-config`, `arrow`, `parquet`, `tokio`
+2. Implement `AthenaDriver` (ADBC Database): connection configuration parsing, credential chain setup
+3. Implement `AthenaConnection`: `StartQueryExecution` + async polling loop, `StopQueryExecution` for cancellation
+4. Implement `AthenaStatement` (Method A): execute any SQL, paginate `GetQueryResults`, convert string rows → Arrow `RecordBatch`
+5. Return `UpdateCount` for non-SELECT statements
+
+### Phase 2: Type Conversion
+
+6. Implement full Athena `ColumnInfo` → Arrow `Field` type mapping
+7. Implement string-value → Arrow typed-value conversion for all scalar types
+8. Implement JSON-string → nested Arrow array conversion for `ARRAY`, `MAP`, `STRUCT` types (Method A caveat)
+
+### Phase 3: UNLOAD / Parquet Path
+
+9. Implement Method B: wrap SELECT in UNLOAD, download Parquet from S3, read with `parquet` crate → Arrow `RecordBatch`
+10. Implement automatic Method A/B selection based on `staging_uri` and query type
+11. Implement S3 staging path generation (per-`QueryExecutionId`) and cleanup
+
+### Phase 4: Bulk Ingestion
+
+12. Implement Arrow → Parquet serialization via `parquet` crate
+13. Implement S3 multipart upload via `aws-sdk-s3`
+14. Implement staging external table creation, `INSERT INTO`, and table/S3 cleanup
+15. Implement CTAS-based new-table creation for `ADBC_INGEST_OPTION_MODE = create`
+
+### Phase 5: Catalog Metadata
+
+16. Implement `AdbcConnectionGetObjects` using `ListDataCatalogs`, `ListDatabases`, `ListTableMetadata`, `GetTableMetadata`
+17. Implement `AdbcConnectionGetTableSchema` via `GetTableMetadata`
+18. Implement `AdbcConnectionGetTableTypes` (returns `TABLE`, `VIEW`, `EXTERNAL_TABLE`)
+
+### Phase 6: Prepared Statements and Schema Inference
+
+19. Implement `AdbcStatementPrepare` using `PREPARE` / `EXECUTE`
+20. Implement `AdbcStatementExecuteSchema` using `LIMIT 0` probe query
+21. Implement `AdbcConnectionGetInfo`
+
+### Phase 7: Testing and Polish
+
+22. Integration tests against real Athena (requires AWS credentials, S3 bucket, Glue catalog)
+23. Unit tests for type conversion with mocked SDK responses
+24. ADBC compliance tests using `adbc-validation`
+25. Documentation and examples
+
+---
+
+## 8. Key Risks and Mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Complex types (`ARRAY`, `MAP`, `STRUCT`) returned as JSON strings by `GetQueryResults` | Parse JSON strings to nested Arrow arrays in Method A; document behavior; users can enable UNLOAD mode for correct typing |
+| UNLOAD S3 destination must be empty per query | Generate unique paths per query using `QueryExecutionId`; clean up after each query |
+| No transaction support | Document; return `ADBC_STATUS_NOT_IMPLEMENTED` for `SetAutoCommit(false)` |
+| Athena query latency (seconds to minutes) | Implement cancellation via `StopQueryExecution`; expose `QueryExecutionId` in statement metadata |
+| `INSERT INTO` performance degrades with many small files | Only support batch Arrow ingestion via Parquet; document recommendation to batch large payloads |
+| Prepared statement parameters limited to `WHERE` clause | Document limitation clearly; surface as error with helpful message for unsupported placements |
+| S3 staging bucket cleanup failures leaving orphaned data | Log warnings; provide a connection-level cleanup utility method |
+
+---
+
+## 9. Connection Options Reference
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `adbc.athena.aws_region` | string | `$AWS_DEFAULT_REGION` | AWS region |
+| `adbc.athena.aws_profile` | string | `default` | AWS credentials profile |
+| `adbc.athena.aws_access_key_id` | string | — | Explicit AWS access key ID |
+| `adbc.athena.aws_secret_access_key` | string | — | Explicit AWS secret access key |
+| `adbc.athena.aws_session_token` | string | — | Explicit session token |
+| `adbc.athena.workgroup` | string | `primary` | Athena workgroup |
+| `adbc.athena.catalog` | string | `AwsDataCatalog` | Default data catalog |
+| `adbc.athena.database` | string | `default` | Default database (schema) |
+| `adbc.athena.staging_uri` | string | — | S3 URI for UNLOAD and bulk ingestion (e.g. `s3://bucket/prefix/`) |
+| `adbc.athena.result_mode` | string | `auto` | `auto`, `api`, or `unload` — controls result retrieval method |
+| `adbc.athena.poll_interval_ms` | int | `500` | Polling interval (ms) for query completion |
+| `adbc.athena.query_timeout_s` | int | `0` | Max seconds to wait for query completion (0 = no timeout) |
+
+---
+
+## Appendix: `GetQueryResultsStream` — Future Performance Investigation
+
+`GetQueryResultsStream` is a **private Athena streaming endpoint** used internally by AWS's own JDBC v3 and ODBC v2 drivers. It is not part of the standard AWS SDK (confirmed absent from the Java v2 `service-2.json` service model and from the Go and Rust SDKs), but it is a real AWS service as evidenced by its presence as a documented IAM action:
+
+> *"Grants permission to get the query results stream."*
+> — [AWS IAM Actions Reference for Amazon Athena](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonathena.html)
+
+### How It Works (from JDBC v3 driver documentation)
+
+The JDBC v3 driver exposes a `ResultFetcher` connection parameter with four modes:
+
+| Mode | Behavior |
+|---|---|
+| `auto` (default) | Downloads the result CSV directly from S3; falls back to `GetQueryResultsStream` when S3 isn't accessible (e.g. `CSE_KMS` encryption) |
+| `S3` | Reads S3 result file directly |
+| `GetQueryResults` | Standard public API; hard-limited to 1,000 rows per page |
+| `GetQueryResultsStream` | Private streaming endpoint; supports up to 1,000,000 rows per fetch |
+
+The streaming service runs on **port 444** (separate from the standard AWS HTTPS port 443). The JDBC driver inserts this port automatically; it must be open for outbound traffic. The IAM principal also requires the `athena:GetQueryResultsStream` action explicitly.
+
+Source: [Athena JDBC v3 Advanced Connection Parameters](https://docs.aws.amazon.com/athena/latest/ug/jdbc-v3-driver-advanced-connection-parameters.html)
+
+### Why It Was Not Chosen for the Initial Implementation
+
+1. **Not exposed by any AWS SDK.** There is no public Rust, Go, Python, or Java SDK operation for this endpoint. Calling it would require constructing raw signed HTTP requests against the undocumented endpoint URL.
+2. **Wire format is undocumented.** AWS has not published the binary format returned by the streaming endpoint. Implementing a decoder would require reverse-engineering the closed-source JDBC/ODBC driver.
+3. **Extra operational requirements.** Port 444 must be open for outbound traffic, which is an additional firewall/network configuration burden for users.
+
+### Why It Is Worth Investigating
+
+- **No S3 staging bucket required** — unlike UNLOAD, the streaming endpoint works out of the box with zero extra configuration, making it a potential default high-performance mode.
+- **Higher throughput than `GetQueryResults`** — fetching up to 1,000,000 rows per request vs. the 1,000-row hard cap of the public API eliminates most of the pagination overhead for large result sets.
+- **Widely deployed** — every user of the official Athena JDBC or ODBC driver is already relying on this endpoint, so it is stable infrastructure.
+
+### Suggested Investigation Path
+
+1. Capture the raw HTTP traffic from the JDBC v3 driver using a TLS-intercepting proxy (e.g. mitmproxy with the JVM truststore configured to trust the proxy cert) to observe the endpoint URL, request/response headers, and binary payload format.
+2. Determine whether the response format is Arrow IPC stream, a Trino/Presto native protocol frame, or a proprietary encoding.
+3. If the format is Arrow IPC or another easily parseable format, implement a `GetQueryResultsStream` result fetcher in the driver as an optional `result_mode = stream` that requires only the `athena:GetQueryResultsStream` IAM permission and port 444 access.
+4. If the format is proprietary, evaluate whether the decoding complexity is justified by the performance gain over UNLOAD.
+
+---
+
+## References
+
+- [Amazon Athena — What is Athena?](https://docs.aws.amazon.com/athena/latest/ug/what-is.html)
+- [Athena UNLOAD](https://docs.aws.amazon.com/athena/latest/ug/unload.html)
+- [Athena Data Types](https://docs.aws.amazon.com/athena/latest/ug/data-types.html)
+- [Athena INSERT INTO](https://docs.aws.amazon.com/athena/latest/ug/insert-into.html)
+- [Athena GetQueryResults API](https://docs.aws.amazon.com/athena/latest/APIReference/API_GetQueryResults.html)
+- [Athena Prepared Statements](https://docs.aws.amazon.com/athena/latest/ug/querying-with-prepared-statements.html)
+- [Athena Iceberg / Transaction Support](https://docs.aws.amazon.com/athena/latest/ug/querying-iceberg.html)
+- [aws-sdk-athena Rust crate](https://docs.rs/aws-sdk-athena/latest/aws_sdk_athena/)
+- [PyAthena Python reference implementation](https://github.com/laughingman7743/PyAthena)
+- [ADBC Specification](https://arrow.apache.org/adbc/current/format/specification.html)
+- [Apache Arrow ADBC Go driver implementations](https://github.com/apache/arrow-adbc/tree/main/go/adbc/driver)
+- [Athena IAM Actions Reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonathena.html)
+- [Athena JDBC v3 Advanced Connection Parameters](https://docs.aws.amazon.com/athena/latest/ug/jdbc-v3-driver-advanced-connection-parameters.html)
