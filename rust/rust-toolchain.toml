@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
 [toolchain]
 channel = "stable"
 components = ["clippy", "rustfmt"]

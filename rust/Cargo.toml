@@ -1,5 +1,7 @@
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
 [package]
-name = "athena"
+name = "adbc_driver_athena"
 version = "0.1.0"
 edition = "2024"
 

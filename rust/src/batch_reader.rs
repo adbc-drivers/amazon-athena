@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
 

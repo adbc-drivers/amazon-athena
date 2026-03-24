@@ -1,0 +1,14 @@
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+.claude/
+
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+
+build/
+target/
+.doit.db
+
+# validation
+validation-report.xml
