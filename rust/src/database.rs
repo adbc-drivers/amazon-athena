@@ -2,10 +2,12 @@
 
 use crate::connection::AdbcConnection;
 use crate::error::ErrorHelper;
-use adbc_core::error::Result;
+use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use driverbase::error::ErrorHelper as _;
+use std::sync::Arc;
+use tokio::runtime::Runtime;
 
 pub struct AdbcDatabase {}
 
@@ -18,11 +20,36 @@ impl Database for AdbcDatabase {
 
     fn new_connection_with_opts(
         &self,
-        opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
+        _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
     ) -> Result<Self::ConnectionType> {
-        match opts {
-            _ => Ok(AdbcConnection {}),
-        }
+        let rt = Runtime::new().map_err(|e| {
+            ErrorHelper::internal("AdbcDatabase::new_connection_with_opts")
+                .message(format!("Failed to create tokio runtime: {}", e))
+                .to_adbc()
+        })?;
+
+        let client = rt.block_on(async {
+            let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+            let client = aws_sdk_athena::Client::new(&config);
+
+            client
+                .list_data_catalogs()
+                .max_results(1)
+                .send()
+                .await
+                .map_err(|e| {
+                    ErrorHelper::internal("AdbcDatabase::new_connection_with_opts")
+                        .message(format!("Failed to validate credentials: {}", e))
+                        .to_adbc()
+                })?;
+
+            Ok::<_, Error>(client)
+        })?;
+
+        Ok(AdbcConnection {
+            rt: Arc::new(rt),
+            client,
+        })
     }
 }
 

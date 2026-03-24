@@ -8,16 +8,25 @@ use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
 use adbc_core::{Connection, Optionable};
 use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
+use aws_sdk_athena::Client;
 use driverbase::error::ErrorHelper as _;
 use std::collections::HashSet;
+use std::sync::Arc;
+use tokio::runtime::Runtime;
 
-pub struct AdbcConnection {}
+pub struct AdbcConnection {
+    pub(crate) rt: Arc<Runtime>,
+    pub(crate) client: Client,
+}
 
 impl Connection for AdbcConnection {
     type StatementType = AdbcStatement;
 
     fn new_statement(&mut self) -> Result<Self::StatementType> {
-        Ok(AdbcStatement {})
+        Ok(AdbcStatement {
+            client: self.client.clone(),
+            rt_handle: self.rt.handle().clone(),
+        })
     }
 
     fn cancel(&mut self) -> Result<()> {
