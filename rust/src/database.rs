@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
 use crate::connection::AdbcConnection;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;

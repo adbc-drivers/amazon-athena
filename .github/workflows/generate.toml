@@ -1,0 +1,9 @@
+#:schema https://raw.githubusercontent.com/adbc-drivers/dev/refs/heads/main/schema/generate-schema.json
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+driver = "athena"
+private = true
+
+[lang]
+[lang.rust]
+skip-validate = true

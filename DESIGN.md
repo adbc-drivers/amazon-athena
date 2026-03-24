@@ -1,3 +1,4 @@
+<!-- Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved. -->
 # ADBC Driver for Amazon Athena — Design Document
 
 ## Overview

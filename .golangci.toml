@@ -1,0 +1,25 @@
+# Copyright (c) 2025-2026 Columnar Technologies Inc.  All rights reserved.
+
+version = "2"
+
+[formatters]
+enable = [
+  "gofmt",
+]
+
+[issues]
+max-issues-per-linter = 0
+max-same-issues = 0
+uniq-by-line = false
+
+[linters]
+enable = [
+  "errcheck",
+  "govet",
+  "ineffassign",
+  "intrange",
+  "mirror",
+  "nolintlint",
+  "staticcheck",
+  "unused",
+]
