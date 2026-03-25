@@ -10,7 +10,10 @@ adbc_core = "0.22.0"
 adbc_ffi = "0.22.0"
 arrow-array = "57.2.0"
 arrow-schema = "57.2.0"
+aws-config = "1.8.15"
+aws-sdk-athena = "1.104.0"
 driverbase = { git = "https://github.com/adbc-drivers/driverbase-rs.git", rev = "5805fd90839fe3016055c0ff62fdf24be456fac5" }
+tokio = { version = "1.50.0", features = ["rt", "macros", "rt-multi-thread"] }
 
 [lib]
 crate-type = ["lib", "cdylib"]

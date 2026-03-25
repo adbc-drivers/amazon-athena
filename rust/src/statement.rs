@@ -7,9 +7,15 @@ use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::Schema;
+use aws_sdk_athena::Client;
 use driverbase::error::ErrorHelper as _;
+use tokio::runtime::Handle;
 
-pub struct AdbcStatement {}
+#[expect(dead_code)]
+pub struct AdbcStatement {
+    pub(crate) client: Client,
+    pub(crate) rt_handle: Handle,
+}
 
 impl Statement for AdbcStatement {
     fn bind(&mut self, batch: RecordBatch) -> Result<()> {
