@@ -1,0 +1,9 @@
+# Copyright (c) 2025 Columnar Technologies Inc.  All rights reserved.
+
+name = "Columnar ADBC Driver for Amazon Athena"
+description = "An ADBC driver for Amazon Athena developed by Columnar"
+publisher = "Columnar Technologies Inc."
+license = "LicenseRef-PBL"
+
+[ADBC]
+version = "v1.1.0"
