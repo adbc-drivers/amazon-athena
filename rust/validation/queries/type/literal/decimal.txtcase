@@ -1,0 +1,8 @@
+// part: metadata
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+[tags]
+sql-type-name = "DECIMAL"
+
+// part: query
+SELECT CAST(123.45 AS DECIMAL(10,2)) AS res

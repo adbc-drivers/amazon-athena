@@ -1,0 +1,8 @@
+// part: metadata
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+[tags]
+sql-type-name = "DOUBLE"
+
+// part: query
+SELECT CAST(3.14159265358979 AS DOUBLE) AS res
