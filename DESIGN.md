@@ -86,7 +86,7 @@ WITH (format = 'PARQUET', compression = 'SNAPPY')
 
 Results are written as Parquet files to S3, then downloaded and read using the `parquet` crate, which natively produces Arrow `RecordBatch`es.
 
-- **Requires** a user-configured S3 staging bucket (connection option `adbc.athena.staging_uri`)
+- **Requires** a user-configured S3 staging bucket (connection option `athena.staging_uri`)
 - **Requires** IAM permission to write to and read from the staging bucket
 - S3 destination **must be empty** before each query; the driver generates a unique path per query using the `QueryExecutionId`
 - Results are written in parallel — **global ordering is not preserved**
@@ -165,9 +165,9 @@ Authentication is delegated entirely to the AWS SDK's standard **credential prov
 | AssumeRole / cross-account | Via profile configuration |
 
 ADBC connection options will expose:
-- `adbc.athena.aws_region` — AWS region (also reads `AWS_DEFAULT_REGION`)
-- `adbc.athena.aws_profile` — Named profile to use
-- `adbc.athena.aws_access_key_id` / `adbc.athena.aws_secret_access_key` / `adbc.athena.aws_session_token` — Explicit credentials (not recommended for production)
+- `athena.aws.region` — AWS region (also reads `AWS_DEFAULT_REGION`)
+- `athena.aws_profile` — Named profile to use
+- `athena.aws_access_key_id` / `athena.aws_secret_access_key` / `athena.aws_session_token` — Explicit credentials (not recommended for production)
 - Standard ADBC `username` / `password` will map to access key ID and secret access key respectively
 
 Required IAM permissions:
@@ -273,7 +273,7 @@ Athena supports a three-level hierarchy: **catalog → database → table**, whi
 
 The default catalog is `AwsDataCatalog` (backed by AWS Glue). Additional catalogs appear when federated query connectors (e.g., for RDS, DynamoDB, etc.) are registered.
 
-Multiple catalogs can be specified at runtime via the `adbc.athena.catalog` connection option or by using three-part names (`catalog.database.table`) in SQL.
+Multiple catalogs can be specified at runtime via the `athena.catalog` connection option or by using three-part names (`catalog.database.table`) in SQL.
 
 ### Result Set Schema Without Execution
 
@@ -298,8 +298,8 @@ The driver implements `AdbcStatementPrepare` using `PREPARE <name> FROM <sql>` a
 ### Multiple Catalogs and Schemas
 
 Yes. Multiple catalogs are supported and can be switched at runtime:
-- Default catalog set via `adbc.athena.catalog` connection option (default: `AwsDataCatalog`)
-- Default database/schema set via `adbc.athena.database` connection option
+- Default catalog set via `athena.catalog` connection option (default: `AwsDataCatalog`)
+- Default database/schema set via `athena.database` connection option
 - Per-query catalog/database set via `StartQueryExecution.QueryExecutionContext`
 
 ### Temporary Tables
@@ -308,7 +308,7 @@ Athena does **not** support temporary tables. There is no `CREATE TEMPORARY TABL
 
 ### Workgroups
 
-Athena Workgroups control query execution settings (results S3 location, data usage controls, etc.). The driver exposes `adbc.athena.workgroup` (default: `primary`).
+Athena Workgroups control query execution settings (results S3 location, data usage controls, etc.). The driver exposes `athena.workgroup` (default: `primary`).
 
 ---
 
@@ -380,18 +380,18 @@ Athena Workgroups control query execution settings (results S3 location, data us
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `adbc.athena.aws_region` | string | `$AWS_DEFAULT_REGION` | AWS region |
-| `adbc.athena.aws_profile` | string | `default` | AWS credentials profile |
-| `adbc.athena.aws_access_key_id` | string | — | Explicit AWS access key ID |
-| `adbc.athena.aws_secret_access_key` | string | — | Explicit AWS secret access key |
-| `adbc.athena.aws_session_token` | string | — | Explicit session token |
-| `adbc.athena.workgroup` | string | `primary` | Athena workgroup |
-| `adbc.athena.catalog` | string | `AwsDataCatalog` | Default data catalog |
-| `adbc.athena.database` | string | `default` | Default database (schema) |
-| `adbc.athena.staging_uri` | string | — | S3 URI for UNLOAD and bulk ingestion (e.g. `s3://bucket/prefix/`) |
-| `adbc.athena.result_mode` | string | `auto` | `auto`, `api`, or `unload` — controls result retrieval method |
-| `adbc.athena.poll_interval_ms` | int | `500` | Polling interval (ms) for query completion |
-| `adbc.athena.query_timeout_s` | int | `0` | Max seconds to wait for query completion (0 = no timeout) |
+| `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
+| `athena.aws_profile` | string | `default` | AWS credentials profile |
+| `athena.aws_access_key_id` | string | — | Explicit AWS access key ID |
+| `athena.aws_secret_access_key` | string | — | Explicit AWS secret access key |
+| `athena.aws_session_token` | string | — | Explicit session token |
+| `athena.workgroup` | string | `primary` | Athena workgroup |
+| `athena.catalog` | string | `AwsDataCatalog` | Default data catalog |
+| `athena.database` | string | `default` | Default database (schema) |
+| `athena.staging_uri` | string | — | S3 URI for UNLOAD and bulk ingestion (e.g. `s3://bucket/prefix/`) |
+| `athena.result_mode` | string | `auto` | `auto`, `api`, or `unload` — controls result retrieval method |
+| `athena.poll_interval_ms` | int | `500` | Polling interval (ms) for query completion |
+| `athena.query_timeout_s` | int | `0` | Max seconds to wait for query completion (0 = no timeout) |
 
 ---
 

@@ -34,12 +34,12 @@ impl Database for AdbcDatabase {
 
             client
                 .list_data_catalogs()
-                .max_results(1)
+                .max_results(2)
                 .send()
                 .await
                 .map_err(|e| {
                     ErrorHelper::internal("AdbcDatabase::new_connection_with_opts")
-                        .message(format!("Failed to validate credentials: {}", e))
+                        .message(format!("Failed to validate credentials: {:?}", e))
                         .to_adbc()
                 })?;
 
