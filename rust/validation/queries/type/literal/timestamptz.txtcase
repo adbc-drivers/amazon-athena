@@ -1,0 +1,8 @@
+// part: metadata
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+[tags]
+sql-type-name = "TIMESTAMP WITH TIME ZONE"
+
+// part: query
+SELECT TIMESTAMP '2023-05-15 13:45:30 UTC' AS res

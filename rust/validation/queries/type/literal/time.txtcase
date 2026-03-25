@@ -1,0 +1,8 @@
+// part: metadata
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+[tags]
+sql-type-name = "TIME"
+
+// part: query
+SELECT TIME '13:45:31.123456' AS res
