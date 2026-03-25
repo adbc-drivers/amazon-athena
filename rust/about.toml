@@ -1,0 +1,11 @@
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+# Configuration for cargo-about, used to generate license file reports.
+accepted = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "LicenseRef-PBL",
+    "MIT",
+    "Unicode-3.0",
+]
