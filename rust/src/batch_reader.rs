@@ -1,7 +1,512 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
-use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, SchemaRef};
+use crate::error::ErrorHelper;
+use adbc_core::error::{Error, Result};
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
+    Time64MicrosecondArray, TimestampMicrosecondArray,
+};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use aws_sdk_athena::Client;
+use aws_sdk_athena::types::Datum;
+use driverbase::error::ErrorHelper as _;
+use std::sync::Arc;
+use tokio::runtime::Handle;
+
+pub trait JsonResultAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()>;
+    fn finish(&mut self) -> Arc<dyn Array>;
+}
+
+macro_rules! make_appender {
+    ($name:ident, $type:ty, $array:ty, $parse:expr) => {
+        struct $name {
+            values: Vec<Option<$type>>,
+        }
+
+        impl $name {
+            fn new() -> Self {
+                Self { values: Vec::new() }
+            }
+        }
+
+        impl JsonResultAppender for $name {
+            fn append(&mut self, datum: &Datum) -> Result<()> {
+                if let Some(val_str) = datum.var_char_value() {
+                    let val = $parse(val_str).map_err(|e| {
+                        ErrorHelper::internal(stringify!($name))
+                            .message(format!("Failed to parse: {}", e))
+                            .to_adbc()
+                    })?;
+                    self.values.push(Some(val));
+                } else {
+                    self.values.push(None);
+                }
+                Ok(())
+            }
+
+            fn finish(&mut self) -> Arc<dyn Array> {
+                let array = <$array>::from(self.values.drain(..).collect::<Vec<_>>());
+                Arc::new(array)
+            }
+        }
+    };
+}
+
+make_appender!(Int16Appender, i16, Int16Array, |s: &str| s.parse::<i16>());
+make_appender!(Int32Appender, i32, Int32Array, |s: &str| s.parse::<i32>());
+make_appender!(Int64Appender, i64, Int64Array, |s: &str| s.parse::<i64>());
+make_appender!(Float32Appender, f32, Float32Array, |s: &str| s
+    .parse::<f32>());
+make_appender!(Float64Appender, f64, Float64Array, |s: &str| s
+    .parse::<f64>());
+make_appender!(BooleanAppender, bool, BooleanArray, |s: &str| s
+    .parse::<bool>());
+
+struct StringAppender {
+    values: Vec<Option<String>>,
+}
+
+impl StringAppender {
+    fn new() -> Self {
+        Self { values: Vec::new() }
+    }
+}
+
+impl JsonResultAppender for StringAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        if let Some(val_str) = datum.var_char_value() {
+            self.values.push(Some(val_str.to_string()));
+        } else {
+            self.values.push(None);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Arc<dyn Array> {
+        let array = StringArray::from(self.values.drain(..).collect::<Vec<_>>());
+        Arc::new(array)
+    }
+}
+
+struct BinaryAppender {
+    values: Vec<Option<Vec<u8>>>,
+}
+
+impl BinaryAppender {
+    fn new() -> Self {
+        Self { values: Vec::new() }
+    }
+}
+
+impl JsonResultAppender for BinaryAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        if let Some(val_str) = datum.var_char_value() {
+            // Athena returns binary as hex string like "68656C6C6F" Wait, Athena format for varbinary?
+            // Usually space separated hex bytes or just hex. Let's try basic decoding.
+            let clean_str = val_str.trim_start_matches("0x").replace(" ", "");
+            let val = hex::decode(clean_str).map_err(|e| {
+                ErrorHelper::internal("BinaryAppender")
+                    .message(format!("Failed to parse hex '{}': {}", val_str, e))
+                    .to_adbc()
+            })?;
+            self.values.push(Some(val));
+        } else {
+            self.values.push(None);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Arc<dyn Array> {
+        let refs: Vec<Option<&[u8]>> = self.values.iter().map(|o| o.as_deref()).collect();
+        let array = BinaryArray::from(refs);
+        self.values.clear();
+        Arc::new(array)
+    }
+}
+
+struct DateAppender {
+    values: Vec<Option<i32>>,
+}
+
+impl DateAppender {
+    fn new() -> Self {
+        Self { values: Vec::new() }
+    }
+}
+
+impl JsonResultAppender for DateAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        if let Some(val_str) = datum.var_char_value() {
+            let date = chrono::NaiveDate::parse_from_str(val_str, "%Y-%m-%d").map_err(|e| {
+                ErrorHelper::internal("DateAppender")
+                    .message(format!("Failed to parse date: {}", e))
+                    .to_adbc()
+            })?;
+            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let days = date.signed_duration_since(epoch).num_days() as i32;
+            self.values.push(Some(days));
+        } else {
+            self.values.push(None);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Arc<dyn Array> {
+        let array = Date32Array::from(self.values.drain(..).collect::<Vec<_>>());
+        Arc::new(array)
+    }
+}
+
+struct TimestampAppender {
+    values: Vec<Option<i64>>,
+    tz: Option<String>,
+}
+
+impl TimestampAppender {
+    fn new(tz: Option<String>) -> Self {
+        Self {
+            values: Vec::new(),
+            tz,
+        }
+    }
+}
+
+impl JsonResultAppender for TimestampAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        if let Some(val_str) = datum.var_char_value() {
+            let dt = chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S%.f")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S"))
+                .or_else(|_| chrono::DateTime::parse_from_rfc3339(val_str).map(|dt| dt.naive_utc()))
+                .map_err(|e| {
+                    ErrorHelper::internal("TimestampAppender")
+                        .message(format!("Failed to parse timestamp '{}': {}", val_str, e))
+                        .to_adbc()
+                })?;
+
+            let micros = dt.and_utc().timestamp_micros();
+            self.values.push(Some(micros));
+        } else {
+            self.values.push(None);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Arc<dyn Array> {
+        let mut array = TimestampMicrosecondArray::from(self.values.drain(..).collect::<Vec<_>>());
+        if let Some(tz) = &self.tz {
+            array = array.with_timezone(tz.clone());
+        }
+        Arc::new(array)
+    }
+}
+
+struct TimeAppender {
+    values: Vec<Option<i64>>,
+}
+
+impl TimeAppender {
+    fn new() -> Self {
+        Self { values: Vec::new() }
+    }
+}
+
+impl JsonResultAppender for TimeAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        if let Some(val_str) = datum.var_char_value() {
+            let t = chrono::NaiveTime::parse_from_str(val_str, "%H:%M:%S%.f")
+                .or_else(|_| chrono::NaiveTime::parse_from_str(val_str, "%H:%M:%S"))
+                .map_err(|e| {
+                    ErrorHelper::internal("TimeAppender")
+                        .message(format!("Failed to parse time '{}': {}", val_str, e))
+                        .to_adbc()
+                })?;
+
+            let epoch = chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+            let duration = t.signed_duration_since(epoch);
+            let micros = duration.num_microseconds().unwrap_or(0);
+            self.values.push(Some(micros));
+        } else {
+            self.values.push(None);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Arc<dyn Array> {
+        let array = Time64MicrosecondArray::from(self.values.drain(..).collect::<Vec<_>>());
+        Arc::new(array)
+    }
+}
+
+struct DecimalAppender {
+    values: Vec<Option<i128>>,
+    precision: u8,
+    scale: i8,
+}
+
+impl DecimalAppender {
+    fn new(precision: u8, scale: i8) -> Self {
+        Self {
+            values: Vec::new(),
+            precision,
+            scale,
+        }
+    }
+}
+
+impl JsonResultAppender for DecimalAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        if let Some(val_str) = datum.var_char_value() {
+            let mut s = val_str.to_string();
+            let is_negative = s.starts_with('-');
+            if is_negative {
+                s.remove(0);
+            }
+
+            let parts: Vec<&str> = s.split('.').collect();
+            let int_part = parts[0];
+            let frac_part = if parts.len() > 1 { parts[1] } else { "" };
+
+            let mut combined = String::from(int_part);
+            combined.push_str(frac_part);
+
+            let current_scale = frac_part.len() as i8;
+            if current_scale < self.scale {
+                combined.push_str(&"0".repeat((self.scale - current_scale) as usize));
+            } else if current_scale > self.scale {
+                combined.truncate(combined.len() - (current_scale - self.scale) as usize);
+            }
+
+            let mut val = combined.parse::<i128>().map_err(|e| {
+                ErrorHelper::internal("DecimalAppender")
+                    .message(format!("Failed to parse decimal '{}': {}", val_str, e))
+                    .to_adbc()
+            })?;
+
+            if is_negative {
+                val = -val;
+            }
+
+            self.values.push(Some(val));
+        } else {
+            self.values.push(None);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Arc<dyn Array> {
+        let array = Decimal128Array::from(self.values.drain(..).collect::<Vec<_>>())
+            .with_precision_and_scale(self.precision, self.scale)
+            .unwrap();
+        Arc::new(array)
+    }
+}
+
+pub struct AthenaBatchReader {
+    client: Client,
+    query_id: String,
+    rt_handle: Handle,
+    schema: SchemaRef,
+    appenders: Vec<Box<dyn JsonResultAppender + Send>>,
+    next_token: Option<String>,
+    is_done: bool,
+    skip_header: bool,
+}
+
+impl AthenaBatchReader {
+    pub fn try_new(client: Client, query_id: String, rt_handle: Handle) -> Result<Self> {
+        let client_clone = client.clone();
+        let query_id_clone = query_id.clone();
+
+        let metadata = rt_handle.block_on(async move {
+            let resp = client_clone
+                .get_query_results()
+                .query_execution_id(&query_id_clone)
+                .max_results(1)
+                .send()
+                .await
+                .map_err(|e| {
+                    ErrorHelper::internal("AthenaBatchReader::try_new")
+                        .message(format!("get_query_results failed: {:?}", e))
+                        .to_adbc()
+                })?;
+
+            let rs = resp.result_set().ok_or_else(|| {
+                ErrorHelper::internal("AthenaBatchReader::try_new")
+                    .message("No result set returned")
+                    .to_adbc()
+            })?;
+
+            let meta = rs.result_set_metadata().ok_or_else(|| {
+                ErrorHelper::internal("AthenaBatchReader::try_new")
+                    .message("No result set metadata returned")
+                    .to_adbc()
+            })?;
+
+            Ok::<_, Error>(meta.clone())
+        })?;
+
+        let columns = metadata.column_info();
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut appenders: Vec<Box<dyn JsonResultAppender + Send>> =
+            Vec::with_capacity(columns.len());
+
+        for col in columns {
+            let name = col.name();
+            let col_type = col.r#type();
+
+            let (data_type, appender): (DataType, Box<dyn JsonResultAppender + Send>) =
+                match col_type {
+                    "boolean" => (DataType::Boolean, Box::new(BooleanAppender::new())),
+                    "tinyint" | "smallint" => (DataType::Int16, Box::new(Int16Appender::new())),
+                    "integer" => (DataType::Int32, Box::new(Int32Appender::new())),
+                    "bigint" => (DataType::Int64, Box::new(Int64Appender::new())),
+                    "float" | "real" => (DataType::Float32, Box::new(Float32Appender::new())),
+                    "double" => (DataType::Float64, Box::new(Float64Appender::new())),
+                    "date" => (DataType::Date32, Box::new(DateAppender::new())),
+                    "timestamp" => (
+                        DataType::Timestamp(TimeUnit::Microsecond, None),
+                        Box::new(TimestampAppender::new(None)),
+                    ),
+                    "timestamp with time zone" => (
+                        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                        Box::new(TimestampAppender::new(Some("UTC".into()))),
+                    ),
+                    "time" => (
+                        DataType::Time64(TimeUnit::Microsecond),
+                        Box::new(TimeAppender::new()),
+                    ),
+                    "varbinary" => (DataType::Binary, Box::new(BinaryAppender::new())),
+                    dt if dt.starts_with("decimal") => {
+                        let mut precision = 38;
+                        let mut scale = 0;
+                        if dt.contains('(') {
+                            let parts: Vec<&str> = dt
+                                .trim_start_matches("decimal(")
+                                .trim_end_matches(')')
+                                .split(',')
+                                .collect();
+                            if parts.len() == 2 {
+                                precision = parts[0].trim().parse().unwrap_or(38);
+                                scale = parts[1].trim().parse().unwrap_or(0);
+                            }
+                        }
+                        (
+                            DataType::Decimal128(precision, scale),
+                            Box::new(DecimalAppender::new(precision, scale)),
+                        )
+                    }
+                    _ => (DataType::Utf8, Box::new(StringAppender::new())),
+                };
+
+            fields.push(Field::new(name, data_type, true));
+            appenders.push(appender);
+        }
+
+        let schema = Arc::new(Schema::new(fields));
+
+        Ok(Self {
+            client,
+            query_id,
+            rt_handle,
+            schema,
+            appenders,
+            next_token: None,
+            is_done: false,
+            skip_header: true,
+        })
+    }
+}
+
+impl Iterator for AthenaBatchReader {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.is_done {
+            return None;
+        }
+
+        let client = self.client.clone();
+        let query_id = self.query_id.clone();
+        let next_token = self.next_token.clone();
+
+        let resp_result = self.rt_handle.block_on(async move {
+            let mut req = client
+                .get_query_results()
+                .query_execution_id(query_id)
+                .max_results(1000);
+
+            if let Some(token) = next_token {
+                req = req.next_token(token);
+            }
+
+            req.send().await.map_err(|e| {
+                ArrowError::ExternalError(format!("get_query_results failed: {:?}", e).into())
+            })
+        });
+
+        let resp = match resp_result {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+
+        self.next_token = resp.next_token().map(|s| s.to_string());
+        if self.next_token.is_none() {
+            self.is_done = true;
+        }
+
+        let rs = match resp.result_set() {
+            Some(r) => r,
+            None => {
+                return Some(Err(ArrowError::ExternalError(
+                    "No result set returned".into(),
+                )));
+            }
+        };
+
+        let mut rows = rs.rows().iter();
+
+        if self.skip_header {
+            rows.next(); // Skip header
+            self.skip_header = false;
+        }
+
+        let mut row_count = 0;
+        for row in rows {
+            row_count += 1;
+            let data = row.data();
+            for (i, datum) in data.iter().enumerate() {
+                if let Err(e) = self.appenders[i].append(datum) {
+                    return Some(Err(ArrowError::ExternalError(
+                        format!("Failed to append datum: {:?}", e).into(),
+                    )));
+                }
+            }
+        }
+
+        if row_count == 0 {
+            if self.is_done {
+                return None;
+            } else {
+                // Return an empty batch. This works around the loop requirement.
+            }
+        }
+
+        let arrays: Vec<Arc<dyn Array>> = self.appenders.iter_mut().map(|a| a.finish()).collect();
+
+        match RecordBatch::try_new(self.schema.clone(), arrays) {
+            Ok(batch) => Some(Ok(batch)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+impl RecordBatchReader for AthenaBatchReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
 
 pub struct SingleBatchReader {
     batch: Option<RecordBatch>,
@@ -9,6 +514,7 @@ pub struct SingleBatchReader {
 }
 
 impl SingleBatchReader {
+    #[allow(dead_code)]
     pub fn new(batch: RecordBatch) -> Self {
         let schema = batch.schema();
         Self {

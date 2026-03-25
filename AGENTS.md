@@ -14,6 +14,16 @@ Adjust the year and comment syntax for the file.
 
 ---
 
+`unwrap` and `expect` are strictly forbidden. Prefer `map_err`.
+
+---
+
+When using ErrorHelper to construct errors, use the appropriate error
+category, not just `internal`. You may need to match on the error to determine
+an appropriate error category.
+
+---
+
 At the end of a task, make sure the following pass:
 
 ```

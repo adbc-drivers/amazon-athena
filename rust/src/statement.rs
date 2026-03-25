@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
-use crate::batch_reader::SingleBatchReader;
+use crate::batch_reader::AthenaBatchReader;
 use crate::error::ErrorHelper;
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -15,6 +15,37 @@ pub struct AdbcStatement {
     pub(crate) client: Client,
     pub(crate) rt_handle: Handle,
     pub(crate) query: Option<String>,
+}
+
+struct Backoff {
+    current: std::time::Duration,
+    max: std::time::Duration,
+    multiplier: f64,
+}
+
+impl Backoff {
+    fn new(initial: u64, max: u64, multiplier: f64) -> Self {
+        Self {
+            current: std::time::Duration::from_millis(initial),
+            max: std::time::Duration::from_millis(max),
+            multiplier,
+        }
+    }
+
+    fn next_delay(&mut self) -> std::time::Duration {
+        let delay = self.current;
+        let next_millis = (delay.as_millis() as f64 * self.multiplier) as u64;
+        self.current = std::cmp::min(std::time::Duration::from_millis(next_millis), self.max);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        let jitter_factor = 0.8 + ((nanos % 401) as f64 / 1000.0);
+        let jittered_millis = (delay.as_millis() as f64 * jitter_factor) as u64;
+
+        std::time::Duration::from_millis(jittered_millis)
+    }
 }
 
 impl Statement for AdbcStatement {
@@ -47,7 +78,7 @@ impl Statement for AdbcStatement {
 
         let client = self.client.clone();
 
-        let batch = self.rt_handle.block_on(async move {
+        let query_id = self.rt_handle.block_on(async move {
             let result_config = aws_sdk_athena::types::ResultConfiguration::builder()
                 .output_location("s3://columnar-lidavidm-redshift-test/athena-results/")
                 .build();
@@ -64,7 +95,12 @@ impl Statement for AdbcStatement {
                         .to_adbc()
                 })?;
 
-            let query_id = start_resp.query_execution_id().unwrap();
+            let query_id = start_resp.query_execution_id().ok_or_else(|| {
+                ErrorHelper::internal("AdbcStatement::execute")
+                    .message("No query_execution_id returned")
+                    .to_adbc()
+            })?;
+            let mut backoff = Backoff::new(100, 10000, 1.5);
 
             loop {
                 let status_resp = client
@@ -80,22 +116,32 @@ impl Statement for AdbcStatement {
 
                 let state = status_resp
                     .query_execution()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute")
+                            .message("No query_execution returned")
+                            .to_adbc()
+                    })?
                     .status()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute")
+                            .message("No status returned")
+                            .to_adbc()
+                    })?
                     .state()
-                    .unwrap();
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute")
+                            .message("No state returned")
+                            .to_adbc()
+                    })?;
 
                 match state {
                     aws_sdk_athena::types::QueryExecutionState::Succeeded => break,
                     aws_sdk_athena::types::QueryExecutionState::Failed => {
                         let reason = status_resp
                             .query_execution()
-                            .unwrap()
-                            .status()
-                            .unwrap()
-                            .state_change_reason()
-                            .unwrap_or("Unknown failure");
+                            .and_then(|qe| qe.status())
+                            .and_then(|s| s.state_change_reason().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "Unknown failure".to_string());
                         return Err(ErrorHelper::internal("AdbcStatement::execute")
                             .message(format!("Query failed: {}", reason))
                             .to_adbc());
@@ -105,75 +151,14 @@ impl Statement for AdbcStatement {
                             .message("Query cancelled")
                             .to_adbc());
                     }
-                    _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    _ => tokio::time::sleep(backoff.next_delay()).await,
                 }
             }
 
-            let results_resp = client
-                .get_query_results()
-                .query_execution_id(query_id)
-                .send()
-                .await
-                .map_err(|e| {
-                    ErrorHelper::internal("AdbcStatement::execute")
-                        .message(format!("get_query_results failed: {:?}", e))
-                        .to_adbc()
-                })?;
-
-            let rs = results_resp.result_set().unwrap();
-            let metadata = rs.result_set_metadata().unwrap();
-            let columns = metadata.column_info();
-
-            let mut rows = rs.rows().iter();
-            let _header = rows.next(); // skip header
-
-            // We implement enough to pass "SELECT 1" mapping integer to Int32
-            use arrow_array::{Int32Array, RecordBatch, StringArray};
-            use arrow_schema::{DataType, Field, Schema};
-            use std::sync::Arc;
-
-            let col_name = columns[0].name();
-            let col_type = columns[0].r#type();
-
-            let batch = if col_type == "integer" {
-                let mut values = Vec::new();
-                for row in rows {
-                    let datum = &row.data()[0];
-                    let val_str = datum.var_char_value().unwrap();
-                    values.push(val_str.parse::<i32>().unwrap());
-                }
-                let schema = Arc::new(Schema::new(vec![Field::new(
-                    col_name,
-                    DataType::Int32,
-                    true,
-                )]));
-                let array = Int32Array::from(values);
-                RecordBatch::try_new(schema, vec![Arc::new(array)])
-            } else {
-                let mut values = Vec::new();
-                for row in rows {
-                    let datum = &row.data()[0];
-                    let val_str = datum.var_char_value().unwrap_or("");
-                    values.push(val_str.to_string());
-                }
-                let schema = Arc::new(Schema::new(vec![Field::new(
-                    col_name,
-                    DataType::Utf8,
-                    true,
-                )]));
-                let array = StringArray::from(values);
-                RecordBatch::try_new(schema, vec![Arc::new(array)])
-            }
-            .map_err(|e| {
-                ErrorHelper::internal("AdbcStatement::execute")
-                    .message(format!("Failed to build RecordBatch: {:?}", e))
-                    .to_adbc()
-            })?;
-
-            Ok::<_, Error>(batch)
+            Ok::<_, Error>(query_id.to_string())
         })?;
 
-        Ok(SingleBatchReader::new(batch))
+        AthenaBatchReader::try_new(self.client.clone(), query_id, self.rt_handle.clone())
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
