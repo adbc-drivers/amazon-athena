@@ -26,6 +26,7 @@ impl Connection for AdbcConnection {
         Ok(AdbcStatement {
             client: self.client.clone(),
             rt_handle: self.rt.handle().clone(),
+            query: None,
         })
     }
 
