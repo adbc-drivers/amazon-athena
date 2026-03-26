@@ -1,0 +1,15 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+// part: setup_query
+CREATE EXTERNAL TABLE test_date (
+    idx INT,
+    res DATE
+) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/date_{uuid}/';
+
+INSERT INTO test_date (idx, res) VALUES (1, DATE '2023-05-15');
+INSERT INTO test_date (idx, res) VALUES (2, DATE '0001-01-01');
+INSERT INTO test_date (idx, res) VALUES (3, DATE '1969-07-20');
+INSERT INTO test_date (idx, res) VALUES (4, DATE '9999-12-31');
+INSERT INTO test_date (idx, res) VALUES (5, NULL);

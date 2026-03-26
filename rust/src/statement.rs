@@ -50,20 +50,16 @@ impl Backoff {
 }
 
 impl Statement for AdbcStatement {
-    fn bind(&mut self, batch: RecordBatch) -> Result<()> {
-        match batch {
-            _ => Err(ErrorHelper::not_implemented()
-                .message("bind not implemented")
-                .to_adbc()),
-        }
+    fn bind(&mut self, _batch: RecordBatch) -> Result<()> {
+        Err(ErrorHelper::not_implemented()
+            .message("bind not implemented")
+            .to_adbc())
     }
 
-    fn bind_stream(&mut self, reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
-        match reader {
-            _ => Err(ErrorHelper::not_implemented()
-                .message("bind_stream not implemented")
-                .to_adbc()),
-        }
+    fn bind_stream(&mut self, _reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
+        Err(ErrorHelper::not_implemented()
+            .message("bind_stream not implemented")
+            .to_adbc())
     }
 
     fn execute(&mut self) -> Result<impl RecordBatchReader + Send> {
@@ -166,9 +162,102 @@ impl Statement for AdbcStatement {
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
-        Err(ErrorHelper::not_implemented()
-            .message("execute_update not implemented")
-            .to_adbc())
+        let query = self
+            .query
+            .as_ref()
+            .ok_or_else(|| {
+                ErrorHelper::invalid_state()
+                    .message("No SQL query set")
+                    .to_adbc()
+            })?
+            .clone();
+
+        let client = self.client.clone();
+        let output_location = self.output_location.clone();
+
+        self.rt_handle.block_on(async move {
+            let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
+            if let Some(loc) = output_location {
+                result_config_builder = result_config_builder.output_location(loc);
+            }
+            let result_config = result_config_builder.build();
+
+            let start_resp = client
+                .start_query_execution()
+                .query_string(&query)
+                .result_configuration(result_config)
+                .send()
+                .await
+                .map_err(|e| {
+                    ErrorHelper::internal("AdbcStatement::execute_update")
+                        .message(format!("start_query_execution failed: {:?}", e))
+                        .to_adbc()
+                })?;
+
+            let query_id = start_resp.query_execution_id().ok_or_else(|| {
+                ErrorHelper::internal("AdbcStatement::execute_update")
+                    .message("No query_execution_id returned")
+                    .to_adbc()
+            })?;
+            let mut backoff = Backoff::new(100, 10000, 1.5);
+
+            loop {
+                let status_resp = client
+                    .get_query_execution()
+                    .query_execution_id(query_id)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        ErrorHelper::internal("AdbcStatement::execute_update")
+                            .message(format!("get_query_execution failed: {:?}", e))
+                            .to_adbc()
+                    })?;
+
+                let state = status_resp
+                    .query_execution()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute_update")
+                            .message("No query_execution returned")
+                            .to_adbc()
+                    })?
+                    .status()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute_update")
+                            .message("No status returned")
+                            .to_adbc()
+                    })?
+                    .state()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute_update")
+                            .message("No state returned")
+                            .to_adbc()
+                    })?;
+
+                match state {
+                    aws_sdk_athena::types::QueryExecutionState::Succeeded => {
+                        break;
+                    }
+                    aws_sdk_athena::types::QueryExecutionState::Failed => {
+                        let reason = status_resp
+                            .query_execution()
+                            .and_then(|qe| qe.status())
+                            .and_then(|s| s.state_change_reason().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "Unknown failure".to_string());
+                        return Err(ErrorHelper::internal("AdbcStatement::execute_update")
+                            .message(format!("Query failed: {}", reason))
+                            .to_adbc());
+                    }
+                    aws_sdk_athena::types::QueryExecutionState::Cancelled => {
+                        return Err(ErrorHelper::internal("AdbcStatement::execute_update")
+                            .message("Query cancelled")
+                            .to_adbc());
+                    }
+                    _ => tokio::time::sleep(backoff.next_delay()).await,
+                }
+            }
+
+            Ok::<_, Error>(None)
+        })
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
@@ -200,12 +289,10 @@ impl Statement for AdbcStatement {
         Ok(())
     }
 
-    fn set_substrait_plan(&mut self, plan: impl AsRef<[u8]>) -> Result<()> {
-        match plan {
-            _ => Err(ErrorHelper::not_implemented()
-                .message("set_substrait_plan not implemented")
-                .to_adbc()),
-        }
+    fn set_substrait_plan(&mut self, _plan: impl AsRef<[u8]>) -> Result<()> {
+        Err(ErrorHelper::not_implemented()
+            .message("set_substrait_plan not implemented")
+            .to_adbc())
     }
 
     fn cancel(&mut self) -> Result<()> {
@@ -218,10 +305,8 @@ impl Statement for AdbcStatement {
 impl Optionable for AdbcStatement {
     type Option = OptionStatement;
 
-    fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
-        match (&key, &value) {
-            _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
-        }
+    fn set_option(&mut self, key: Self::Option, _value: OptionValue) -> Result<()> {
+        Err(ErrorHelper::set_unknown_option(&key).to_adbc())
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {

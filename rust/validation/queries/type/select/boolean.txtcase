@@ -1,0 +1,13 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+// part: setup_query
+CREATE EXTERNAL TABLE test_boolean (
+    idx INT,
+    res BOOLEAN
+) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/boolean_{uuid}/';
+
+INSERT INTO test_boolean (idx, res) VALUES (1, TRUE);
+INSERT INTO test_boolean (idx, res) VALUES (2, FALSE);
+INSERT INTO test_boolean (idx, res) VALUES (3, NULL);

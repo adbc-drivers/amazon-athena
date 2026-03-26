@@ -1,0 +1,15 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+// part: setup_query
+CREATE EXTERNAL TABLE test_string (
+    idx INT,
+    res VARCHAR(1000)
+) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/string_{uuid}/';
+
+INSERT INTO test_string (idx, res) VALUES (1, 'hello');
+INSERT INTO test_string (idx, res) VALUES (2, '');
+INSERT INTO test_string (idx, res) VALUES (3, 'Special chars: !@#$%^&*()_+{}|:"<>?~`-=[]\;'',./');
+INSERT INTO test_string (idx, res) VALUES (4, 'Unicode: 你好, Привет, こんにちは, สวัสดี');
+INSERT INTO test_string (idx, res) VALUES (5, NULL);
