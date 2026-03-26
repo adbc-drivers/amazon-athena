@@ -8,8 +8,8 @@ CREATE EXTERNAL TABLE test_int32 (
     res INT
 ) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/int32_{uuid}/';
 
-INSERT INTO test_int32 (idx, res) VALUES (1, 131072);
-INSERT INTO test_int32 (idx, res) VALUES (2, 2147483647);
-INSERT INTO test_int32 (idx, res) VALUES (3, -2147483648);
-INSERT INTO test_int32 (idx, res) VALUES (4, 0);
-INSERT INTO test_int32 (idx, res) VALUES (5, NULL);
+INSERT INTO test_int32 (idx, res) VALUES (1, 131072),
+  (2, 2147483647),
+  (3, -2147483648),
+  (4, 0),
+  (5, NULL);
