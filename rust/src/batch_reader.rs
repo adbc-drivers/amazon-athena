@@ -178,6 +178,12 @@ impl JsonResultAppender for TimestampAppender {
         if let Some(val_str) = datum.var_char_value() {
             let dt = chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S%.f")
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S"))
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S%.f UTC")
+                })
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S UTC")
+                })
                 .or_else(|_| chrono::DateTime::parse_from_rfc3339(val_str).map(|dt| dt.naive_utc()))
                 .map_err(|e| {
                     ErrorHelper::internal("TimestampAppender")
@@ -378,20 +384,10 @@ impl AthenaBatchReader {
                         Box::new(TimeAppender::new()),
                     ),
                     "varbinary" => (DataType::Binary, Box::new(BinaryAppender::new())),
-                    dt if dt.starts_with("decimal") => {
-                        let mut precision = 38;
-                        let mut scale = 0;
-                        if dt.contains('(') {
-                            let parts: Vec<&str> = dt
-                                .trim_start_matches("decimal(")
-                                .trim_end_matches(')')
-                                .split(',')
-                                .collect();
-                            if parts.len() == 2 {
-                                precision = parts[0].trim().parse().unwrap_or(38);
-                                scale = parts[1].trim().parse().unwrap_or(0);
-                            }
-                        }
+                    dt if dt.starts_with("decimal") || dt == "decimal" => {
+                        // Athena returns the actual precision/scale in the column metadata
+                        let precision = col.precision() as u8;
+                        let scale = col.scale() as i8;
                         (
                             DataType::Decimal128(precision, scale),
                             Box::new(DecimalAppender::new(precision, scale)),
