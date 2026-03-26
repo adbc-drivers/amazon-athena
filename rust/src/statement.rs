@@ -15,6 +15,7 @@ pub struct AdbcStatement {
     pub(crate) client: Client,
     pub(crate) rt_handle: Handle,
     pub(crate) query: Option<String>,
+    pub(crate) output_location: Option<String>,
 }
 
 struct Backoff {
@@ -77,11 +78,14 @@ impl Statement for AdbcStatement {
             .clone();
 
         let client = self.client.clone();
+        let output_location = self.output_location.clone();
 
         let query_id = self.rt_handle.block_on(async move {
-            let result_config = aws_sdk_athena::types::ResultConfiguration::builder()
-                .output_location("s3://columnar-lidavidm-redshift-test/athena-results/")
-                .build();
+            let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
+            if let Some(loc) = output_location {
+                result_config_builder = result_config_builder.output_location(loc);
+            }
+            let result_config = result_config_builder.build();
 
             let start_resp = client
                 .start_query_execution()
