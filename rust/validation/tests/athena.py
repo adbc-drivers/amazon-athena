@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
 import functools
+import uuid
 from pathlib import Path
 
 from adbc_drivers_validation import model
@@ -30,7 +31,23 @@ class AthenaQuirks(model.DriverQuirks):
         return (Path(__file__).parent.parent / "queries",)
 
     def quote_one_identifier(self, identifier: str) -> str:
-        return f'"{identifier}"'
+        return f"`{identifier}`"
+
+    def split_statement(self, statement: str) -> list[str]:
+        """
+        Split a SQL statement into individual statements.
+        Athena can't handle multiple queries in a single statement.
+        """
+        run_id = uuid.uuid4().hex
+        import re
+
+        parts = re.split(r";(?=(?:[^']*'[^']*')*[^']*$)", statement)
+        statements = []
+        for p in parts:
+            s = p.strip().replace("{uuid}", run_id)
+            if s:
+                statements.append(s)
+        return statements
 
 
 @functools.cache

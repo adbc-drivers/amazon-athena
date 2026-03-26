@@ -1,0 +1,15 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+// part: setup_query
+CREATE EXTERNAL TABLE test_int16 (
+    idx INT,
+    res SMALLINT
+) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/int16_{uuid}/';
+
+INSERT INTO test_int16 (idx, res) VALUES (1, 16384);
+INSERT INTO test_int16 (idx, res) VALUES (2, 32767);
+INSERT INTO test_int16 (idx, res) VALUES (3, -32768);
+INSERT INTO test_int16 (idx, res) VALUES (4, 0);
+INSERT INTO test_int16 (idx, res) VALUES (5, NULL);

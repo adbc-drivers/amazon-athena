@@ -1,0 +1,16 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+// part: setup_query
+CREATE EXTERNAL TABLE test_float32 (
+    idx INT,
+    res FLOAT
+) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/float32_{uuid}/';
+
+INSERT INTO test_float32 (idx, res) VALUES (1, 3.14);
+INSERT INTO test_float32 (idx, res) VALUES (2, 0.0);
+INSERT INTO test_float32 (idx, res) VALUES (3, -3.4e38);
+INSERT INTO test_float32 (idx, res) VALUES (4, 3.4e38);
+INSERT INTO test_float32 (idx, res) VALUES (5, 1.175494351e-38);
+INSERT INTO test_float32 (idx, res) VALUES (6, NULL);

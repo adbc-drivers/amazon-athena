@@ -38,52 +38,39 @@ impl Connection for AdbcConnection {
             .to_adbc())
     }
 
-    fn get_info(&self, codes: Option<HashSet<InfoCode>>) -> Result<impl RecordBatchReader + Send> {
-        match codes {
-            _ => Err::<SingleBatchReader, Error>(
-                ErrorHelper::not_implemented()
-                    .message("get_info not implemented")
-                    .to_adbc(),
-            ),
-        }
+    fn get_info(&self, _codes: Option<HashSet<InfoCode>>) -> Result<impl RecordBatchReader + Send> {
+        Err::<SingleBatchReader, Error>(
+            ErrorHelper::not_implemented()
+                .message("get_info not implemented")
+                .to_adbc(),
+        )
     }
 
     fn get_objects(
         &self,
-        depth: ObjectDepth,
-        catalog: Option<&str>,
-        db_schema: Option<&str>,
-        table_name: Option<&str>,
-        table_type: Option<Vec<&str>>,
-        column_name: Option<&str>,
+        _depth: ObjectDepth,
+        _catalog: Option<&str>,
+        _db_schema: Option<&str>,
+        _table_name: Option<&str>,
+        _table_type: Option<Vec<&str>>,
+        _column_name: Option<&str>,
     ) -> Result<impl RecordBatchReader + Send> {
-        match (
-            depth,
-            catalog,
-            db_schema,
-            table_name,
-            table_type,
-            column_name,
-        ) {
-            _ => Err::<SingleBatchReader, Error>(
-                ErrorHelper::not_implemented()
-                    .message("get_objects not implemented")
-                    .to_adbc(),
-            ),
-        }
+        Err::<SingleBatchReader, Error>(
+            ErrorHelper::not_implemented()
+                .message("get_objects not implemented")
+                .to_adbc(),
+        )
     }
 
     fn get_table_schema(
         &self,
-        catalog: Option<&str>,
-        db_schema: Option<&str>,
-        table_name: &str,
+        _catalog: Option<&str>,
+        _db_schema: Option<&str>,
+        _table_name: &str,
     ) -> Result<Schema> {
-        match (catalog, db_schema, table_name) {
-            _ => Err(ErrorHelper::not_implemented()
-                .message("get_table_schema not implemented")
-                .to_adbc()),
-        }
+        Err(ErrorHelper::not_implemented()
+            .message("get_table_schema not implemented")
+            .to_adbc())
     }
 
     fn get_table_types(&self) -> Result<impl RecordBatchReader + Send> {
@@ -104,18 +91,16 @@ impl Connection for AdbcConnection {
 
     fn get_statistics(
         &self,
-        catalog: Option<&str>,
-        db_schema: Option<&str>,
-        table_name: Option<&str>,
-        approximate: bool,
+        _catalog: Option<&str>,
+        _db_schema: Option<&str>,
+        _table_name: Option<&str>,
+        _approximate: bool,
     ) -> Result<impl RecordBatchReader + Send> {
-        match (catalog, db_schema, table_name, approximate) {
-            _ => Err::<SingleBatchReader, Error>(
-                ErrorHelper::not_implemented()
-                    .message("get_statistics not implemented")
-                    .to_adbc(),
-            ),
-        }
+        Err::<SingleBatchReader, Error>(
+            ErrorHelper::not_implemented()
+                .message("get_statistics not implemented")
+                .to_adbc(),
+        )
     }
 
     fn commit(&mut self) -> Result<()> {
@@ -130,24 +115,23 @@ impl Connection for AdbcConnection {
             .to_adbc())
     }
 
-    fn read_partition(&self, partition: impl AsRef<[u8]>) -> Result<impl RecordBatchReader + Send> {
-        match partition {
-            _ => Err::<SingleBatchReader, Error>(
-                ErrorHelper::not_implemented()
-                    .message("read_partition not implemented")
-                    .to_adbc(),
-            ),
-        }
+    fn read_partition(
+        &self,
+        _partition: impl AsRef<[u8]>,
+    ) -> Result<impl RecordBatchReader + Send> {
+        Err::<SingleBatchReader, Error>(
+            ErrorHelper::not_implemented()
+                .message("read_partition not implemented")
+                .to_adbc(),
+        )
     }
 }
 
 impl Optionable for AdbcConnection {
     type Option = OptionConnection;
 
-    fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
-        match (&key, &value) {
-            _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
-        }
+    fn set_option(&mut self, key: Self::Option, _value: OptionValue) -> Result<()> {
+        Err(ErrorHelper::set_unknown_option(&key).to_adbc())
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
