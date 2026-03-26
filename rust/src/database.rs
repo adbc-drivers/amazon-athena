@@ -9,7 +9,9 @@ use driverbase::error::ErrorHelper as _;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-pub struct AdbcDatabase {}
+pub struct AdbcDatabase {
+    pub(crate) output_location: Option<String>,
+}
 
 impl Database for AdbcDatabase {
     type ConnectionType = AdbcConnection;
@@ -49,6 +51,7 @@ impl Database for AdbcDatabase {
         Ok(AdbcConnection {
             rt: Arc::new(rt),
             client,
+            output_location: self.output_location.clone(),
         })
     }
 }
@@ -58,6 +61,12 @@ impl Optionable for AdbcDatabase {
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
         match (&key, &value) {
+            (OptionDatabase::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.output_location" =>
+            {
+                self.output_location = Some(v.clone());
+                Ok(())
+            }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
         }
     }

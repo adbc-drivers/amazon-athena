@@ -19,8 +19,13 @@ impl Driver for AdbcDriver {
         &mut self,
         opts: impl IntoIterator<Item = (OptionDatabase, OptionValue)>,
     ) -> Result<Self::DatabaseType> {
-        match opts {
-            _ => Ok(AdbcDatabase {}),
+        let mut db = AdbcDatabase {
+            output_location: None,
+        };
+        for (key, value) in opts {
+            use adbc_core::Optionable;
+            db.set_option(key, value)?;
         }
+        Ok(db)
     }
 }

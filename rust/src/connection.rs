@@ -17,6 +17,7 @@ use tokio::runtime::Runtime;
 pub struct AdbcConnection {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) client: Client,
+    pub(crate) output_location: Option<String>,
 }
 
 impl Connection for AdbcConnection {
@@ -27,6 +28,7 @@ impl Connection for AdbcConnection {
             client: self.client.clone(),
             rt_handle: self.rt.handle().clone(),
             query: None,
+            output_location: self.output_location.clone(),
         })
     }
 

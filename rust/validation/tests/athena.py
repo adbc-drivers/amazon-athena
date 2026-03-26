@@ -15,7 +15,9 @@ class AthenaQuirks(model.DriverQuirks):
     short_version = "unknown"
     features = model.DriverFeatures()
     setup = model.DriverSetup(
-        database={},
+        database={
+            "athena.output_location": "s3://columnar-lidavidm-redshift-test/athena-results/"
+        },
         connection={},
         statement={},
     )
