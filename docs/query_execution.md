@@ -4,25 +4,19 @@
 
 Refactor and expand the implementation of query execution.
 
-In statement.rs, we should start query execution and get the query ID. We
-should then poll and wait for it to finish. We should use an exponential
-backoff with a cap and some jitter when waiting in between polls. Possibly use
-logic similar to Google's gax.Backoff.
+In `statement.rs`, we start query execution and get the query ID. We
+then poll and wait for it to finish. We use an exponential
+backoff with a cap and some jitter when waiting in between polls. This is implemented via a `Backoff` struct.
 
-Do not implement Arrow conversion in statement.rs. Move all of the logic
-starting from get_query_results to batch_reader.rs.
+We also support both `execute` (which returns a `RecordBatchReader`) and `execute_update` (which executes DDL/DML like `CREATE EXTERNAL TABLE` and `INSERT INTO` without returning a result set reader). The query configuration propagates dynamically parsed driver options like `athena.output_location`.
 
-Create a reader struct in batch_reader.rs. Give it a copy of the Athena client
-and the query ID. It should parse the result set metadata and create Arrow
-fields/builders. It should paginate through the result set and convert batches
-of data to Arrow format, emitting them.
+Arrow conversion has been entirely moved to `batch_reader.rs`.
 
-Define a trait called JsonResultAppender. It should take a Datum from the AWS
-SDK and append it to an internal builder. The reader in batch_reader.rs should
-construct a Vec of appender implementations based on the result set
-metadata. Then for each row feed the datums to the appenders, then "flush"
-each appender to get an array, which is then used to make a batch to return to
-the user.
+`AthenaBatchReader` in `batch_reader.rs` maintains a copy of the Athena client
+and the query ID. It parses the result set metadata upon initialization to correctly map Athena strings and underlying data representations into respective Arrow fields/builders (dynamically supporting integers, strings, decimals extracted with precision/scale, booleans, floating points, dates, binary data, etc.). It paginates through the result set sequentially and converts pages of rows into Arrow format, emitting them cleanly.
+
+It uses a trait called `JsonResultAppender`. It takes a `Datum` from the AWS
+SDK and appends it to an internal vector natively. The reader in `batch_reader.rs` constructs a `Vec` of `Box<dyn JsonResultAppender + Send>` implementations dynamically based on the column schemas in the `result_set_metadata`. For each row, the data is pushed onto the appenders, which are eventually flushed at the end of the batch payload to formulate final Arrays, constructing the `RecordBatch` object returned directly to the user.
 
 To test your work: in the `rust` subdirectory:
 
@@ -39,4 +33,7 @@ pixi run make
 ```
 # Test that simple SELECT queries work
 pixi run validate -k type/literal
+
+# Test broader DDL and DML operations
+pixi run validate -k type/select
 ```

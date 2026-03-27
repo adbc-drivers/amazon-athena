@@ -13,10 +13,13 @@ arrow-array = "57.2.0"
 arrow-schema = "57.2.0"
 aws-config = "1.8.15"
 aws-sdk-athena = "1.104.0"
+aws-sdk-s3 = "1.127.0"
 chrono = "0.4.44"
 driverbase = { git = "https://github.com/adbc-drivers/driverbase-rs.git", rev = "5805fd90839fe3016055c0ff62fdf24be456fac5" }
 hex = "0.4.3"
+parquet = { version = "57.2.0", features = ["arrow"] }
 tokio = { version = "1.50.0", features = ["rt", "macros", "rt-multi-thread"] }
+uuid = { version = "1.23.0", features = ["v4"] }
 
 [lib]
 crate-type = ["lib", "cdylib"]

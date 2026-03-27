@@ -8,6 +8,7 @@ use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::Schema;
 use aws_sdk_athena::Client;
+use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
 use tokio::runtime::Handle;
 
@@ -16,6 +17,10 @@ pub struct AdbcStatement {
     pub(crate) rt_handle: Handle,
     pub(crate) query: Option<String>,
     pub(crate) output_location: Option<String>,
+    pub(crate) ingest_state: BulkIngestState<ErrorHelper>,
+    pub(crate) ingest_location: Option<String>,
+    pub(crate) ingest_staging_location: Option<String>,
+    pub(crate) bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
 }
 
 struct Backoff {
@@ -49,17 +54,236 @@ impl Backoff {
     }
 }
 
+impl AdbcStatement {
+    fn execute_bulk_ingest(&mut self) -> Result<Option<i64>> {
+        // Ensure table is set
+        let table_name = self
+            .ingest_state
+            .table
+            .as_ref()
+            .ok_or_else(|| {
+                ErrorHelper::invalid_state()
+                    .message("Target table not set for bulk ingest")
+                    .to_adbc()
+            })?
+            .clone();
+
+        // Check if stream is present
+        let mut stream = self.bind_stream.take().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("Data not bound for bulk ingest")
+                .to_adbc()
+        })?;
+
+        // Extract S3 bucket and prefix
+        let location = self.ingest_location.clone().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("athena.ingest.location not set")
+                .to_adbc()
+        })?;
+
+        let schema = stream.schema();
+
+        let s3_prefix_str = location.strip_prefix("s3://").ok_or_else(|| {
+            ErrorHelper::invalid_argument()
+                .message("athena.ingest.location must start with s3://")
+                .to_adbc()
+        })?;
+
+        let mut parts = s3_prefix_str.splitn(2, '/');
+        let bucket = parts.next().unwrap().to_string();
+        let mut key_prefix = parts.next().unwrap_or("").to_string();
+        if !key_prefix.is_empty() && !key_prefix.ends_with('/') {
+            key_prefix.push('/');
+        }
+
+        let run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
+        key_prefix = format!("{}{}_{}/", key_prefix, table_name, run_id);
+
+        let file_name = format!("{}.parquet", uuid::Uuid::new_v4());
+        let full_key = format!("{}{}", key_prefix, file_name);
+
+        let client = self.client.clone();
+        let output_location = self.output_location.clone();
+
+        self.rt_handle.block_on(async move {
+            let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+            let s3_client = aws_sdk_s3::Client::new(&config);
+
+            let mut buf = vec![];
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_compression(parquet::basic::Compression::SNAPPY)
+                .build();
+
+            {
+                let mut writer = parquet::arrow::arrow_writer::ArrowWriter::try_new(
+                    &mut buf,
+                    schema.clone(),
+                    Some(props),
+                )
+                .map_err(|e| {
+                    ErrorHelper::internal("execute_bulk_ingest")
+                        .message(e.to_string())
+                        .to_adbc()
+                })?;
+
+                for batch_res in stream.by_ref() {
+                    let batch = batch_res.map_err(|e| {
+                        ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                            .message(format!("Failed to read batch: {}", e))
+                            .to_adbc()
+                    })?;
+
+                    writer.write(&batch).map_err(|e| {
+                        ErrorHelper::internal("execute_bulk_ingest")
+                            .message(e.to_string())
+                            .to_adbc()
+                    })?;
+                }
+
+                writer.close().map_err(|e| {
+                    ErrorHelper::internal("execute_bulk_ingest")
+                        .message(e.to_string())
+                        .to_adbc()
+                })?;
+            }
+
+            s3_client
+                .put_object()
+                .bucket(&bucket)
+                .key(&full_key)
+                .body(aws_sdk_s3::primitives::ByteStream::from(buf))
+                .send()
+                .await
+                .map_err(|e| {
+                    ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                        .message(format!("S3 upload failed: {:?}", e))
+                        .to_adbc()
+                })?;
+
+            // Generate CREATE EXTERNAL TABLE statement
+            let mut cols = Vec::new();
+            for field in schema.fields() {
+                let type_name = match field.data_type() {
+                    arrow_schema::DataType::Int16 => "SMALLINT",
+                    arrow_schema::DataType::Int32 => "INT",
+                    arrow_schema::DataType::Int64 => "BIGINT",
+                    arrow_schema::DataType::Float32 => "FLOAT",
+                    arrow_schema::DataType::Float64 => "DOUBLE",
+                    arrow_schema::DataType::Boolean => "BOOLEAN",
+                    arrow_schema::DataType::Utf8 | arrow_schema::DataType::LargeUtf8 => "STRING",
+                    arrow_schema::DataType::Binary | arrow_schema::DataType::LargeBinary => {
+                        "BINARY"
+                    }
+                    _ => "STRING", // fallback
+                };
+                cols.push(format!("`{}` {}", field.name(), type_name));
+            }
+
+            let create_sql = format!(
+                "CREATE EXTERNAL TABLE `{}` ({}) STORED AS PARQUET LOCATION 's3://{}/{}'",
+                table_name,
+                cols.join(", "),
+                bucket,
+                key_prefix
+            );
+
+            // Execute via Athena
+            let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
+            if let Some(loc) = output_location.clone() {
+                result_config_builder = result_config_builder.output_location(loc);
+            }
+            let result_config = result_config_builder.build();
+
+            let start_resp = client
+                .start_query_execution()
+                .query_string(&create_sql)
+                .result_configuration(result_config)
+                .send()
+                .await
+                .map_err(|e| {
+                    ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                        .message(format!("CREATE TABLE failed: {:?}", e))
+                        .to_adbc()
+                })?;
+
+            let query_id = start_resp.query_execution_id().ok_or_else(|| {
+                ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                    .message("No query_execution_id returned")
+                    .to_adbc()
+            })?;
+
+            let mut backoff = Backoff::new(100, 10000, 1.5);
+            loop {
+                let status_resp = client
+                    .get_query_execution()
+                    .query_execution_id(query_id)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                            .message(format!("get_query_execution failed: {:?}", e))
+                            .to_adbc()
+                    })?;
+
+                let state = status_resp
+                    .query_execution()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                            .message("No query_execution returned")
+                            .to_adbc()
+                    })?
+                    .status()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                            .message("No status returned")
+                            .to_adbc()
+                    })?
+                    .state()
+                    .ok_or_else(|| {
+                        ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                            .message("No state returned")
+                            .to_adbc()
+                    })?;
+
+                match state {
+                    aws_sdk_athena::types::QueryExecutionState::Succeeded => break,
+                    aws_sdk_athena::types::QueryExecutionState::Failed => {
+                        let reason = status_resp
+                            .query_execution()
+                            .and_then(|qe| qe.status())
+                            .and_then(|s| s.state_change_reason().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "Unknown failure".to_string());
+                        return Err(ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                            .message(format!("CREATE TABLE query failed: {}", reason))
+                            .to_adbc());
+                    }
+                    aws_sdk_athena::types::QueryExecutionState::Cancelled => {
+                        return Err(ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
+                            .message("Query cancelled")
+                            .to_adbc());
+                    }
+                    _ => tokio::time::sleep(backoff.next_delay()).await,
+                }
+            }
+
+            // Return number of rows inserted
+
+            Ok::<_, adbc_core::error::Error>(None)
+        })
+    }
+}
+
 impl Statement for AdbcStatement {
-    fn bind(&mut self, _batch: RecordBatch) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("bind not implemented")
-            .to_adbc())
+    fn bind(&mut self, batch: RecordBatch) -> Result<()> {
+        let reader = Box::new(crate::batch_reader::SingleBatchReader::new(batch));
+        self.bind_stream = Some(reader);
+        Ok(())
     }
 
-    fn bind_stream(&mut self, _reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("bind_stream not implemented")
-            .to_adbc())
+    fn bind_stream(&mut self, reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
+        self.bind_stream = Some(reader);
+        Ok(())
     }
 
     fn execute(&mut self) -> Result<impl RecordBatchReader + Send> {
@@ -162,6 +386,10 @@ impl Statement for AdbcStatement {
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
+        if self.ingest_state.is_set() {
+            return self.execute_bulk_ingest();
+        }
+
         let query = self
             .query
             .as_ref()
@@ -305,7 +533,29 @@ impl Statement for AdbcStatement {
 impl Optionable for AdbcStatement {
     type Option = OptionStatement;
 
-    fn set_option(&mut self, key: Self::Option, _value: OptionValue) -> Result<()> {
+    fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
+        if let adbc_core::options::OptionStatement::Other(ref k) = key {
+            if k.as_str() == "athena.ingest.location" {
+                if let adbc_core::options::OptionValue::String(ref v) = value {
+                    self.ingest_location = Some(v.clone());
+                    return Ok(());
+                }
+            } else if k.as_str() == "athena.ingest.staging_location"
+                && let adbc_core::options::OptionValue::String(ref v) = value
+            {
+                self.ingest_staging_location = Some(v.clone());
+                return Ok(());
+            }
+        }
+
+        if self
+            .ingest_state
+            .set_option(&key, &value)
+            .map_err(|e| e.to_adbc())?
+        {
+            return Ok(());
+        }
+
         Err(ErrorHelper::set_unknown_option(&key).to_adbc())
     }
 

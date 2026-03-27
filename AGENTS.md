@@ -33,6 +33,11 @@ cd rust && cargo build
 pre-commit run --all-files
 ```
 
+---
+
+Some variables may be prefixed with an underscore because they were unused. If
+you then use the variable, make sure to rename it without the underscore.
+
 ## Building the Driver
 
 From the `rust` subdirectory:

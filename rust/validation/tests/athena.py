@@ -14,14 +14,21 @@ class AthenaQuirks(model.DriverQuirks):
     vendor_name = "Athena"
     vendor_version = "unknown"
     short_version = "unknown"
-    features = model.DriverFeatures()
+    features = model.DriverFeatures(
+        statement_bulk_ingest=True,
+    )
     setup = model.DriverSetup(
         database={
             "athena.output_location": "s3://columnar-lidavidm-redshift-test/athena-results/"
         },
         connection={},
-        statement={},
+        statement={
+            "athena.ingest.location": "s3://columnar-lidavidm-redshift-test/athena-tables/ingest_cad2c508d43749699922e320c9dafad0/"
+        },
     )
+
+    def try_drop_table(self, cursor, table_name: str) -> None:
+        cursor.execute(f"DROP TABLE IF EXISTS `{table_name}`")
 
     def is_table_not_found(self, table_name: str, error: Exception) -> bool:
         raise error
@@ -31,7 +38,7 @@ class AthenaQuirks(model.DriverQuirks):
         return (Path(__file__).parent.parent / "queries",)
 
     def quote_one_identifier(self, identifier: str) -> str:
-        return f"`{identifier}`"
+        return f'"{identifier}"'
 
     def split_statement(self, statement: str) -> list[str]:
         """
