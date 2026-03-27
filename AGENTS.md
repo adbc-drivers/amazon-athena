@@ -38,6 +38,16 @@ pre-commit run --all-files
 Some variables may be prefixed with an underscore because they were unused. If
 you then use the variable, make sure to rename it without the underscore.
 
+---
+
+Clean up temporary/test files you create after using them, instead of leaving
+them behind. Also, prefix them with `temp_` to make the purpose clear.
+
+---
+
+Don't use `matches!` unnecessarily; a chain of `matches!` in an if-else or
+with subsequent if statements should just use an actual `match`.
+
 ## Building the Driver
 
 From the `rust` subdirectory:
