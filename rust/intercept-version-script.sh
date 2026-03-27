@@ -13,7 +13,7 @@ main() {
     # It seems we don't want to apply this to non-ADBC linking
     local is_adbc=0
     for i in ${!args[@]}; do
-        if [[ "${args[$i]}" == *adbc_driver_athena* ]]; then
+        if [[ "${args[$i]}" == *athena* ]]; then
             is_adbc=1
             break
         fi
