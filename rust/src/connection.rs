@@ -29,6 +29,10 @@ impl Connection for AdbcConnection {
             rt_handle: self.rt.handle().clone(),
             query: None,
             output_location: self.output_location.clone(),
+            ingest_state: Default::default(),
+            ingest_location: None,
+            ingest_staging_location: None,
+            bind_stream: None,
         })
     }
 
