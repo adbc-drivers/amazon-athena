@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
 import functools
+import re
 import uuid
 from pathlib import Path
 
@@ -10,10 +11,10 @@ from adbc_drivers_validation import model
 class AthenaQuirks(model.DriverQuirks):
     name = "athena"
     driver = "adbc_driver_athena"
-    driver_name = "ADBC Driver Foundry Driver for Athena"
-    vendor_name = "Athena"
-    vendor_version = "unknown"
-    short_version = "unknown"
+    driver_name = "Columnar ADBC Driver for Amazon Athena"
+    vendor_name = "Amazon Athena"
+    vendor_version = "Athena engine version 3"
+    short_version = "3"
     features = model.DriverFeatures(
         statement_bulk_ingest=True,
     )
@@ -47,8 +48,6 @@ class AthenaQuirks(model.DriverQuirks):
         Athena can't handle multiple queries in a single statement.
         """
         run_id = uuid.uuid4().hex
-        import re
-
         parts = re.split(r";(?=(?:[^']*'[^']*')*[^']*$)", statement)
         statements = []
         for p in parts:

@@ -1,0 +1,16 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: expected_schema
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "tsm:",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+{"res": 1684158330000}
