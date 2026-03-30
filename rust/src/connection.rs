@@ -17,6 +17,7 @@ use tokio::runtime::Runtime;
 pub struct AdbcConnection {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) client: Client,
+    pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) output_location: Option<String>,
 }
 
@@ -26,6 +27,7 @@ impl Connection for AdbcConnection {
     fn new_statement(&mut self) -> Result<Self::StatementType> {
         Ok(AdbcStatement {
             client: self.client.clone(),
+            s3_client: self.s3_client.clone(),
             rt_handle: self.rt.handle().clone(),
             query: None,
             output_location: self.output_location.clone(),
