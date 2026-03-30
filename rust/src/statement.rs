@@ -2,7 +2,7 @@
 
 use crate::batch_reader::AthenaBatchReader;
 use crate::error::ErrorHelper;
-use adbc_core::error::{Error, Result};
+use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::RecordBatchReader;
@@ -14,6 +14,7 @@ use tokio::runtime::Handle;
 
 pub struct AdbcStatement {
     pub(crate) client: Client,
+    pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) rt_handle: Handle,
     pub(crate) query: Option<String>,
     pub(crate) output_location: Option<String>,
@@ -23,89 +24,86 @@ pub struct AdbcStatement {
     pub(crate) bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
 }
 
-async fn run_query(
+/// Submit a query to Athena and poll until it completes.
+/// Returns the query execution ID on success.
+async fn submit_and_wait(
     client: &Client,
     output_location: &Option<String>,
     query: &str,
-) -> adbc_core::error::Result<()> {
+) -> Result<String> {
     let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
     if let Some(loc) = output_location {
         result_config_builder = result_config_builder.output_location(loc);
     }
-    let result_config = result_config_builder.build();
 
     let start_resp = client
         .start_query_execution()
         .query_string(query)
-        .result_configuration(result_config)
+        .result_configuration(result_config_builder.build())
         .send()
         .await
         .map_err(|e| {
-            ErrorHelper::internal("run_query")
+            ErrorHelper::internal("submit_and_wait")
                 .message(format!("start_query_execution failed: {:?}", e))
                 .to_adbc()
         })?;
 
-    let query_id = start_resp.query_execution_id().ok_or_else(|| {
-        ErrorHelper::internal("run_query")
-            .message("No query_execution_id returned")
-            .to_adbc()
-    })?;
+    let query_id = start_resp
+        .query_execution_id()
+        .ok_or_else(|| {
+            ErrorHelper::internal("submit_and_wait")
+                .message("No query_execution_id returned")
+                .to_adbc()
+        })?
+        .to_string();
 
     let mut backoff = Backoff::new(100, 10000, 1.5);
     loop {
         let status_resp = client
             .get_query_execution()
-            .query_execution_id(query_id)
+            .query_execution_id(&query_id)
             .send()
             .await
             .map_err(|e| {
-                ErrorHelper::internal("run_query")
+                ErrorHelper::internal("submit_and_wait")
                     .message(format!("get_query_execution failed: {:?}", e))
                     .to_adbc()
             })?;
 
-        let state = status_resp
-            .query_execution()
-            .ok_or_else(|| {
-                ErrorHelper::internal("run_query")
-                    .message("No query_execution returned")
-                    .to_adbc()
-            })?
-            .status()
-            .ok_or_else(|| {
-                ErrorHelper::internal("run_query")
-                    .message("No status returned")
-                    .to_adbc()
-            })?
-            .state()
-            .ok_or_else(|| {
-                ErrorHelper::internal("run_query")
-                    .message("No state returned")
-                    .to_adbc()
-            })?;
+        let execution = status_resp.query_execution().ok_or_else(|| {
+            ErrorHelper::internal("submit_and_wait")
+                .message("No query_execution returned")
+                .to_adbc()
+        })?;
+
+        let status = execution.status().ok_or_else(|| {
+            ErrorHelper::internal("submit_and_wait")
+                .message("No status returned")
+                .to_adbc()
+        })?;
+
+        let state = status.state().ok_or_else(|| {
+            ErrorHelper::internal("submit_and_wait")
+                .message("No state returned")
+                .to_adbc()
+        })?;
 
         match state {
-            aws_sdk_athena::types::QueryExecutionState::Succeeded => break,
+            aws_sdk_athena::types::QueryExecutionState::Succeeded => return Ok(query_id),
             aws_sdk_athena::types::QueryExecutionState::Failed => {
-                let reason = status_resp
-                    .query_execution()
-                    .and_then(|qe| qe.status())
-                    .and_then(|s| s.state_change_reason().map(|s| s.to_string()))
-                    .unwrap_or_else(|| "Unknown failure".to_string());
-                return Err(ErrorHelper::internal("run_query")
-                    .message(format!("query failed: {}", reason))
+                let reason = status.state_change_reason().unwrap_or("Unknown failure");
+                return Err(ErrorHelper::internal("submit_and_wait")
+                    .message(format!("Query failed: {}", reason))
                     .to_adbc());
             }
             aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                return Err(ErrorHelper::internal("run_query")
+                return Err(ErrorHelper::internal("submit_and_wait")
                     .message("Query cancelled")
                     .to_adbc());
             }
             _ => tokio::time::sleep(backoff.next_delay()).await,
         }
     }
-    Ok(())
 }
 
 struct Backoff {
@@ -187,9 +185,9 @@ impl AdbcStatement {
         }
 
         let client = self.client.clone();
+        let s3_client = self.s3_client.clone();
         let output_location = self.output_location.clone();
 
-        // Some modes require catalog and schema
         let db_schema = self
             .ingest_state
             .schema
@@ -203,9 +201,6 @@ impl AdbcStatement {
 
         let staging_loc_for_append = self.ingest_staging_location.clone();
         self.rt_handle.block_on(async move {
-            let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-            let s3_client = aws_sdk_s3::Client::new(&config);
-
             let mut resolved_mode = mode;
             let mut actual_location = location.clone();
 
@@ -228,7 +223,7 @@ impl AdbcStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    run_query(&client, &output_location, &drop_sql).await?;
+                    submit_and_wait(&client, &output_location, &drop_sql).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -252,15 +247,10 @@ impl AdbcStatement {
                     .to_adbc()
             })?;
 
-            let mut parts = s3_prefix_str.splitn(2, '/');
-            let bucket = parts.next().unwrap().to_string();
-            let mut key_prefix = parts.next().unwrap_or("").to_string();
-            if !key_prefix.is_empty() && !key_prefix.ends_with('/') {
-                key_prefix.push('/');
-            }
+            let (bucket, base_prefix) = parse_s3_prefix(s3_prefix_str)?;
 
             let run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
-            key_prefix = format!("{}{}_{}/", key_prefix, target_table_name, run_id);
+            let key_prefix = format!("{}{}_{}/", base_prefix, target_table_name, run_id);
 
             let file_name = format!("{}.parquet", uuid::Uuid::new_v4());
             let full_key = format!("{}{}", key_prefix, file_name);
@@ -316,33 +306,7 @@ impl AdbcStatement {
                         .to_adbc()
                 })?;
 
-            let mut cols = Vec::new();
-            for field in schema.fields() {
-                let type_name = match field.data_type() {
-                    arrow_schema::DataType::Int16 => "SMALLINT",
-                    arrow_schema::DataType::Int32 => "INT",
-                    arrow_schema::DataType::Int64 => "BIGINT",
-                    arrow_schema::DataType::Float32 => "FLOAT",
-                    arrow_schema::DataType::Float64 => "DOUBLE",
-                    arrow_schema::DataType::Boolean => "BOOLEAN",
-                    arrow_schema::DataType::Utf8
-                    | arrow_schema::DataType::LargeUtf8
-                    | arrow_schema::DataType::Utf8View => "STRING",
-                    arrow_schema::DataType::Binary
-                    | arrow_schema::DataType::LargeBinary
-                    | arrow_schema::DataType::BinaryView
-                    | arrow_schema::DataType::FixedSizeBinary(_) => "BINARY",
-                    arrow_schema::DataType::Time32(_) | arrow_schema::DataType::Time64(_) => "TIME",
-                    arrow_schema::DataType::Date32 | arrow_schema::DataType::Date64 => "DATE",
-                    arrow_schema::DataType::Timestamp(_, _) => "TIMESTAMP",
-                    arrow_schema::DataType::Decimal128(p, s) => {
-                        cols.push(format!("`{}` DECIMAL({}, {})", field.name(), p, s));
-                        continue;
-                    }
-                    _ => "STRING",
-                };
-                cols.push(format!("`{}` {}", field.name(), type_name));
-            }
+            let cols = arrow_schema_to_athena_columns(&schema);
 
             let create_sql = format!(
                 "CREATE EXTERNAL TABLE `{}` ({}) STORED AS PARQUET LOCATION 's3://{}/{}'",
@@ -352,29 +316,17 @@ impl AdbcStatement {
                 key_prefix
             );
 
-            run_query(&client, &output_location, &create_sql)
-                .await
-                .map_err(|e| {
-                    ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
-                        .message(format!("[athena] CREATE TABLE query failed: {}", e))
-                        .to_adbc()
-                })?;
+            submit_and_wait(&client, &output_location, &create_sql).await?;
 
             if let IngestMode::Append = resolved_mode {
                 let insert_sql = format!(
                     "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                     table_name, target_table_name
                 );
-                run_query(&client, &output_location, &insert_sql)
-                    .await
-                    .map_err(|e| {
-                        ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
-                            .message(format!("[athena] INSERT query failed: {}", e))
-                            .to_adbc()
-                    })?;
+                submit_and_wait(&client, &output_location, &insert_sql).await?;
 
                 let drop_tmp_sql = format!("DROP TABLE IF EXISTS `{}`", target_table_name);
-                run_query(&client, &output_location, &drop_tmp_sql).await?;
+                submit_and_wait(&client, &output_location, &drop_tmp_sql).await?;
 
                 // Note: design doc says "Finally, the temporary files are removed from staging_location"
                 // For now, let's just delete the file we uploaded
@@ -386,7 +338,7 @@ impl AdbcStatement {
                     .await;
             }
 
-            Ok::<_, adbc_core::error::Error>(None)
+            Ok(None)
         })
     }
 }
@@ -417,87 +369,9 @@ impl Statement for AdbcStatement {
         let client = self.client.clone();
         let output_location = self.output_location.clone();
 
-        let query_id = self.rt_handle.block_on(async move {
-            let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
-            if let Some(loc) = output_location {
-                result_config_builder = result_config_builder.output_location(loc);
-            }
-            let result_config = result_config_builder.build();
-
-            let start_resp = client
-                .start_query_execution()
-                .query_string(&query)
-                .result_configuration(result_config)
-                .send()
-                .await
-                .map_err(|e| {
-                    ErrorHelper::internal("AdbcStatement::execute")
-                        .message(format!("start_query_execution failed: {:?}", e))
-                        .to_adbc()
-                })?;
-
-            let query_id = start_resp.query_execution_id().ok_or_else(|| {
-                ErrorHelper::internal("AdbcStatement::execute")
-                    .message("No query_execution_id returned")
-                    .to_adbc()
-            })?;
-            let mut backoff = Backoff::new(100, 10000, 1.5);
-
-            loop {
-                let status_resp = client
-                    .get_query_execution()
-                    .query_execution_id(query_id)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        ErrorHelper::internal("AdbcStatement::execute")
-                            .message(format!("get_query_execution failed: {:?}", e))
-                            .to_adbc()
-                    })?;
-
-                let state = status_resp
-                    .query_execution()
-                    .ok_or_else(|| {
-                        ErrorHelper::internal("AdbcStatement::execute")
-                            .message("No query_execution returned")
-                            .to_adbc()
-                    })?
-                    .status()
-                    .ok_or_else(|| {
-                        ErrorHelper::internal("AdbcStatement::execute")
-                            .message("No status returned")
-                            .to_adbc()
-                    })?
-                    .state()
-                    .ok_or_else(|| {
-                        ErrorHelper::internal("AdbcStatement::execute")
-                            .message("No state returned")
-                            .to_adbc()
-                    })?;
-
-                match state {
-                    aws_sdk_athena::types::QueryExecutionState::Succeeded => break,
-                    aws_sdk_athena::types::QueryExecutionState::Failed => {
-                        let reason = status_resp
-                            .query_execution()
-                            .and_then(|qe| qe.status())
-                            .and_then(|s| s.state_change_reason().map(|s| s.to_string()))
-                            .unwrap_or_else(|| "Unknown failure".to_string());
-                        return Err(ErrorHelper::internal("AdbcStatement::execute")
-                            .message(format!("Query failed: {}", reason))
-                            .to_adbc());
-                    }
-                    aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                        return Err(ErrorHelper::internal("AdbcStatement::execute")
-                            .message("Query cancelled")
-                            .to_adbc());
-                    }
-                    _ => tokio::time::sleep(backoff.next_delay()).await,
-                }
-            }
-
-            Ok::<_, Error>(query_id.to_string())
-        })?;
+        let query_id =
+            self.rt_handle
+                .block_on(submit_and_wait(&client, &output_location, &query))?;
 
         AthenaBatchReader::try_new(self.client.clone(), query_id, self.rt_handle.clone())
     }
@@ -520,89 +394,9 @@ impl Statement for AdbcStatement {
         let client = self.client.clone();
         let output_location = self.output_location.clone();
 
-        self.rt_handle.block_on(async move {
-            let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
-            if let Some(loc) = output_location {
-                result_config_builder = result_config_builder.output_location(loc);
-            }
-            let result_config = result_config_builder.build();
-
-            let start_resp = client
-                .start_query_execution()
-                .query_string(&query)
-                .result_configuration(result_config)
-                .send()
-                .await
-                .map_err(|e| {
-                    ErrorHelper::internal("AdbcStatement::execute_update")
-                        .message(format!("start_query_execution failed: {:?}", e))
-                        .to_adbc()
-                })?;
-
-            let query_id = start_resp.query_execution_id().ok_or_else(|| {
-                ErrorHelper::internal("AdbcStatement::execute_update")
-                    .message("No query_execution_id returned")
-                    .to_adbc()
-            })?;
-            let mut backoff = Backoff::new(100, 10000, 1.5);
-
-            loop {
-                let status_resp = client
-                    .get_query_execution()
-                    .query_execution_id(query_id)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        ErrorHelper::internal("AdbcStatement::execute_update")
-                            .message(format!("get_query_execution failed: {:?}", e))
-                            .to_adbc()
-                    })?;
-
-                let state = status_resp
-                    .query_execution()
-                    .ok_or_else(|| {
-                        ErrorHelper::internal("AdbcStatement::execute_update")
-                            .message("No query_execution returned")
-                            .to_adbc()
-                    })?
-                    .status()
-                    .ok_or_else(|| {
-                        ErrorHelper::internal("AdbcStatement::execute_update")
-                            .message("No status returned")
-                            .to_adbc()
-                    })?
-                    .state()
-                    .ok_or_else(|| {
-                        ErrorHelper::internal("AdbcStatement::execute_update")
-                            .message("No state returned")
-                            .to_adbc()
-                    })?;
-
-                match state {
-                    aws_sdk_athena::types::QueryExecutionState::Succeeded => {
-                        break;
-                    }
-                    aws_sdk_athena::types::QueryExecutionState::Failed => {
-                        let reason = status_resp
-                            .query_execution()
-                            .and_then(|qe| qe.status())
-                            .and_then(|s| s.state_change_reason().map(|s| s.to_string()))
-                            .unwrap_or_else(|| "Unknown failure".to_string());
-                        return Err(ErrorHelper::internal("AdbcStatement::execute_update")
-                            .message(format!("Query failed: {}", reason))
-                            .to_adbc());
-                    }
-                    aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                        return Err(ErrorHelper::internal("AdbcStatement::execute_update")
-                            .message("Query cancelled")
-                            .to_adbc());
-                    }
-                    _ => tokio::time::sleep(backoff.next_delay()).await,
-                }
-            }
-
-            Ok::<_, Error>(None)
-        })
+        self.rt_handle
+            .block_on(submit_and_wait(&client, &output_location, &query))?;
+        Ok(None)
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
@@ -651,18 +445,20 @@ impl Optionable for AdbcStatement {
     type Option = OptionStatement;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
-        if let adbc_core::options::OptionStatement::Other(ref k) = key {
-            if k.as_str() == "athena.ingest.location" {
-                if let adbc_core::options::OptionValue::String(ref v) = value {
-                    self.ingest_location = Some(v.clone());
-                    return Ok(());
-                }
-            } else if k.as_str() == "athena.ingest.staging_location"
-                && let adbc_core::options::OptionValue::String(ref v) = value
+        match (&key, &value) {
+            (OptionStatement::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.ingest.location" =>
+            {
+                self.ingest_location = Some(v.clone());
+                return Ok(());
+            }
+            (OptionStatement::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.ingest.staging_location" =>
             {
                 self.ingest_staging_location = Some(v.clone());
                 return Ok(());
             }
+            _ => {}
         }
 
         if self
@@ -691,4 +487,58 @@ impl Optionable for AdbcStatement {
     fn get_option_double(&self, key: Self::Option) -> Result<f64> {
         Err(ErrorHelper::get_unknown_option(&key).to_adbc())
     }
+}
+
+/// Parse an S3 prefix string (without the "s3://" scheme) into (bucket, key_prefix).
+/// The key_prefix is guaranteed to end with '/' if non-empty.
+fn parse_s3_prefix(s3_prefix_str: &str) -> Result<(String, String)> {
+    let mut parts = s3_prefix_str.splitn(2, '/');
+    let bucket = parts
+        .next()
+        .ok_or_else(|| {
+            ErrorHelper::invalid_argument()
+                .message("location must contain a bucket name")
+                .to_adbc()
+        })?
+        .to_string();
+    let mut key_prefix = parts.next().unwrap_or("").to_string();
+    if !key_prefix.is_empty() && !key_prefix.ends_with('/') {
+        key_prefix.push('/');
+    }
+    Ok((bucket, key_prefix))
+}
+
+/// Convert an Arrow schema's fields into Athena DDL column definitions.
+fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| match field.data_type() {
+            arrow_schema::DataType::Decimal128(p, s) => {
+                format!("`{}` DECIMAL({}, {})", field.name(), p, s)
+            }
+            dt => {
+                let type_name = match dt {
+                    arrow_schema::DataType::Int16 => "SMALLINT",
+                    arrow_schema::DataType::Int32 => "INT",
+                    arrow_schema::DataType::Int64 => "BIGINT",
+                    arrow_schema::DataType::Float32 => "FLOAT",
+                    arrow_schema::DataType::Float64 => "DOUBLE",
+                    arrow_schema::DataType::Boolean => "BOOLEAN",
+                    arrow_schema::DataType::Utf8
+                    | arrow_schema::DataType::LargeUtf8
+                    | arrow_schema::DataType::Utf8View => "STRING",
+                    arrow_schema::DataType::Binary
+                    | arrow_schema::DataType::LargeBinary
+                    | arrow_schema::DataType::BinaryView
+                    | arrow_schema::DataType::FixedSizeBinary(_) => "BINARY",
+                    arrow_schema::DataType::Time32(_) | arrow_schema::DataType::Time64(_) => "TIME",
+                    arrow_schema::DataType::Date32 | arrow_schema::DataType::Date64 => "DATE",
+                    arrow_schema::DataType::Timestamp(_, _) => "TIMESTAMP",
+                    _ => "STRING",
+                };
+                format!("`{}` {}", field.name(), type_name)
+            }
+        })
+        .collect()
 }

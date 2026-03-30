@@ -30,11 +30,12 @@ impl Database for AdbcDatabase {
                 .to_adbc()
         })?;
 
-        let client = rt.block_on(async {
+        let (athena_client, s3_client) = rt.block_on(async {
             let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-            let client = aws_sdk_athena::Client::new(&config);
+            let athena_client = aws_sdk_athena::Client::new(&config);
+            let s3_client = aws_sdk_s3::Client::new(&config);
 
-            client
+            athena_client
                 .list_data_catalogs()
                 .max_results(2)
                 .send()
@@ -45,12 +46,13 @@ impl Database for AdbcDatabase {
                         .to_adbc()
                 })?;
 
-            Ok::<_, Error>(client)
+            Ok::<_, Error>((athena_client, s3_client))
         })?;
 
         Ok(AdbcConnection {
             rt: Arc::new(rt),
-            client,
+            client: athena_client,
+            s3_client,
             output_location: self.output_location.clone(),
         })
     }

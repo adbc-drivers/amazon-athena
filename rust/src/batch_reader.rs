@@ -16,7 +16,7 @@ use tokio::runtime::Handle;
 
 pub trait JsonResultAppender {
     fn append(&mut self, datum: &Datum) -> Result<()>;
-    fn finish(&mut self) -> Arc<dyn Array>;
+    fn finish(&mut self) -> Result<Arc<dyn Array>>;
 }
 
 macro_rules! make_appender {
@@ -46,9 +46,9 @@ macro_rules! make_appender {
                 Ok(())
             }
 
-            fn finish(&mut self) -> Arc<dyn Array> {
+            fn finish(&mut self) -> Result<Arc<dyn Array>> {
                 let array = <$array>::from(self.values.drain(..).collect::<Vec<_>>());
-                Arc::new(array)
+                Ok(Arc::new(array))
             }
         }
     };
@@ -84,9 +84,9 @@ impl JsonResultAppender for StringAppender {
         Ok(())
     }
 
-    fn finish(&mut self) -> Arc<dyn Array> {
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
         let array = StringArray::from(self.values.drain(..).collect::<Vec<_>>());
-        Arc::new(array)
+        Ok(Arc::new(array))
     }
 }
 
@@ -118,11 +118,11 @@ impl JsonResultAppender for BinaryAppender {
         Ok(())
     }
 
-    fn finish(&mut self) -> Arc<dyn Array> {
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
         let refs: Vec<Option<&[u8]>> = self.values.iter().map(|o| o.as_deref()).collect();
         let array = BinaryArray::from(refs);
         self.values.clear();
-        Arc::new(array)
+        Ok(Arc::new(array))
     }
 }
 
@@ -144,7 +144,11 @@ impl JsonResultAppender for DateAppender {
                     .message(format!("Failed to parse date: {}", e))
                     .to_adbc()
             })?;
-            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).ok_or_else(|| {
+                ErrorHelper::internal("DateAppender")
+                    .message("Failed to construct epoch date")
+                    .to_adbc()
+            })?;
             let days = date.signed_duration_since(epoch).num_days() as i32;
             self.values.push(Some(days));
         } else {
@@ -153,9 +157,9 @@ impl JsonResultAppender for DateAppender {
         Ok(())
     }
 
-    fn finish(&mut self) -> Arc<dyn Array> {
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
         let array = Date32Array::from(self.values.drain(..).collect::<Vec<_>>());
-        Arc::new(array)
+        Ok(Arc::new(array))
     }
 }
 
@@ -199,12 +203,12 @@ impl JsonResultAppender for TimestampAppender {
         Ok(())
     }
 
-    fn finish(&mut self) -> Arc<dyn Array> {
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
         let mut array = TimestampMillisecondArray::from(self.values.drain(..).collect::<Vec<_>>());
         if let Some(tz) = &self.tz {
             array = array.with_timezone(tz.clone());
         }
-        Arc::new(array)
+        Ok(Arc::new(array))
     }
 }
 
@@ -229,7 +233,11 @@ impl JsonResultAppender for TimeAppender {
                         .to_adbc()
                 })?;
 
-            let epoch = chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+            let epoch = chrono::NaiveTime::from_hms_opt(0, 0, 0).ok_or_else(|| {
+                ErrorHelper::internal("TimeAppender")
+                    .message("Failed to construct midnight time")
+                    .to_adbc()
+            })?;
             let duration = t.signed_duration_since(epoch);
             let micros = duration.num_microseconds().unwrap_or(0);
             self.values.push(Some(micros));
@@ -239,9 +247,9 @@ impl JsonResultAppender for TimeAppender {
         Ok(())
     }
 
-    fn finish(&mut self) -> Arc<dyn Array> {
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
         let array = Time64MicrosecondArray::from(self.values.drain(..).collect::<Vec<_>>());
-        Arc::new(array)
+        Ok(Arc::new(array))
     }
 }
 
@@ -301,11 +309,15 @@ impl JsonResultAppender for DecimalAppender {
         Ok(())
     }
 
-    fn finish(&mut self) -> Arc<dyn Array> {
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
         let array = Decimal128Array::from(self.values.drain(..).collect::<Vec<_>>())
             .with_precision_and_scale(self.precision, self.scale)
-            .unwrap();
-        Arc::new(array)
+            .map_err(|e| {
+                ErrorHelper::internal("DecimalAppender")
+                    .message(format!("Invalid precision/scale: {}", e))
+                    .to_adbc()
+            })?;
+        Ok(Arc::new(array))
     }
 }
 
@@ -489,7 +501,19 @@ impl Iterator for AthenaBatchReader {
             }
         }
 
-        let arrays: Vec<Arc<dyn Array>> = self.appenders.iter_mut().map(|a| a.finish()).collect();
+        let arrays: Vec<Arc<dyn Array>> = match self
+            .appenders
+            .iter_mut()
+            .map(|a| a.finish())
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(a) => a,
+            Err(e) => {
+                return Some(Err(ArrowError::ExternalError(
+                    format!("Failed to finish batch: {:?}", e).into(),
+                )));
+            }
+        };
 
         match RecordBatch::try_new(self.schema.clone(), arrays) {
             Ok(batch) => Some(Ok(batch)),
@@ -510,7 +534,6 @@ pub struct SingleBatchReader {
 }
 
 impl SingleBatchReader {
-    #[allow(dead_code)]
     pub fn new(batch: RecordBatch) -> Self {
         let schema = batch.schema();
         Self {
