@@ -44,12 +44,59 @@ impl Connection for AdbcConnection {
             .to_adbc())
     }
 
-    fn get_info(&self, _codes: Option<HashSet<InfoCode>>) -> Result<impl RecordBatchReader + Send> {
-        Err::<SingleBatchReader, Error>(
-            ErrorHelper::not_implemented()
-                .message("get_info not implemented")
-                .to_adbc(),
-        )
+    fn get_info(&self, codes: Option<HashSet<InfoCode>>) -> Result<impl RecordBatchReader + Send> {
+        let vendor_version = self
+            .rt
+            .block_on(async {
+                self.client
+                    .get_work_group()
+                    .work_group("primary")
+                    .send()
+                    .await
+                    .ok()
+                    .and_then(|resp| {
+                        resp.work_group()
+                            .and_then(|wg| wg.configuration())
+                            .and_then(|cfg| cfg.engine_version())
+                            .and_then(|ev| ev.effective_engine_version())
+                            .map(|s| s.to_string())
+                    })
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let mut builder = driverbase::InfoBuilder::new();
+
+        let requested = |code: InfoCode| codes.as_ref().map_or(true, |c| c.contains(&code));
+
+        if requested(InfoCode::VendorName) {
+            builder.add_string(adbc_core::constants::ADBC_INFO_VENDOR_NAME, "Amazon Athena");
+        }
+        if requested(InfoCode::VendorVersion) {
+            builder.add_string(
+                adbc_core::constants::ADBC_INFO_VENDOR_VERSION,
+                &vendor_version,
+            );
+        }
+        if requested(InfoCode::DriverName) {
+            builder.add_string(
+                adbc_core::constants::ADBC_INFO_DRIVER_NAME,
+                "Columnar ADBC Driver for Amazon Athena",
+            );
+        }
+        if requested(InfoCode::DriverVersion) {
+            builder.add_string(
+                adbc_core::constants::ADBC_INFO_DRIVER_VERSION,
+                concat!("v", env!("CARGO_PKG_VERSION")),
+            );
+        }
+        if requested(InfoCode::DriverArrowVersion) {
+            builder.add_string(
+                adbc_core::constants::ADBC_INFO_DRIVER_ARROW_VERSION,
+                concat!("v", env!("DEP_ARROW_VERSION")),
+            );
+        }
+
+        Ok(builder.build())
     }
 
     fn get_objects(
