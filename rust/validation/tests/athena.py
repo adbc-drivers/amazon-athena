@@ -23,7 +23,8 @@ class AthenaQuirks(model.DriverQuirks):
         },
         connection={},
         statement={
-            "athena.ingest.location": "s3://columnar-lidavidm-redshift-test/athena-tables/ingest_cad2c508d43749699922e320c9dafad0/"
+            "athena.ingest.location": "s3://columnar-lidavidm-redshift-test/athena-tables/ingest_53ab4153547448849b6a1607fbef1f0d/",
+            "athena.ingest.staging_location": "s3://columnar-lidavidm-redshift-test/athena-tables/staging_aad591d4bb4d4d27aa8d2e8ab912767e/",
         },
     )
 
@@ -31,7 +32,7 @@ class AthenaQuirks(model.DriverQuirks):
         cursor.execute(f"DROP TABLE IF EXISTS `{table_name}`")
 
     def is_table_not_found(self, table_name: str, error: Exception) -> bool:
-        raise error
+        return f"Table {table_name} not found" in str(error)
 
     @property
     def queries_paths(self) -> tuple[Path]:

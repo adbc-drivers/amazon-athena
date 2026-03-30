@@ -1,0 +1,32 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+// part: metadata
+
+[tags]
+sql-type-name = "TIMESTAMP"
+
+// part: expected_schema
+
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "idx",
+            "format": "l",
+            "flags": ["nullable"]
+        },
+        {
+            "name": "value",
+            "format": "tsm:",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+
+{"idx": 0, "value": null}
+{"idx": 1, "value": 0}
+{"idx": 2, "value": 946684800123}
+{"idx": 3, "value": 1684158330123}
+{"idx": 4, "value": -62135596800000}
+{"idx": 5, "value": 253402300799999}
