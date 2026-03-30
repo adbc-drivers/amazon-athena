@@ -1,0 +1,5 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+// part: metadata
+
+[tags]
+broken-vendor = "Athena uses Trino's Parquet reader which does not support TIMESTAMP(NANOS)."

@@ -5,7 +5,7 @@ use adbc_core::error::{Error, Result};
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
     Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
-    Time64MicrosecondArray, TimestampMicrosecondArray,
+    Time64MicrosecondArray, TimestampMillisecondArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use aws_sdk_athena::Client;
@@ -191,8 +191,8 @@ impl JsonResultAppender for TimestampAppender {
                         .to_adbc()
                 })?;
 
-            let micros = dt.and_utc().timestamp_micros();
-            self.values.push(Some(micros));
+            let millis = dt.and_utc().timestamp_millis();
+            self.values.push(Some(millis));
         } else {
             self.values.push(None);
         }
@@ -200,7 +200,7 @@ impl JsonResultAppender for TimestampAppender {
     }
 
     fn finish(&mut self) -> Arc<dyn Array> {
-        let mut array = TimestampMicrosecondArray::from(self.values.drain(..).collect::<Vec<_>>());
+        let mut array = TimestampMillisecondArray::from(self.values.drain(..).collect::<Vec<_>>());
         if let Some(tz) = &self.tz {
             array = array.with_timezone(tz.clone());
         }
@@ -372,18 +372,18 @@ impl AthenaBatchReader {
                     "double" => (DataType::Float64, Box::new(Float64Appender::new())),
                     "date" => (DataType::Date32, Box::new(DateAppender::new())),
                     "timestamp" => (
-                        DataType::Timestamp(TimeUnit::Microsecond, None),
+                        DataType::Timestamp(TimeUnit::Millisecond, None),
                         Box::new(TimestampAppender::new(None)),
                     ),
                     "timestamp with time zone" => (
-                        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                        DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
                         Box::new(TimestampAppender::new(Some("UTC".into()))),
                     ),
                     "time" => (
                         DataType::Time64(TimeUnit::Microsecond),
                         Box::new(TimeAppender::new()),
                     ),
-                    "varbinary" => (DataType::Binary, Box::new(BinaryAppender::new())),
+                    "binary" | "varbinary" => (DataType::Binary, Box::new(BinaryAppender::new())),
                     dt if dt.starts_with("decimal") || dt == "decimal" => {
                         // Athena returns the actual precision/scale in the column metadata
                         let precision = col.precision() as u8;
