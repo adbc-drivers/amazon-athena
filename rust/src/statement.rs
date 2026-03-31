@@ -169,28 +169,16 @@ impl AdbcStatement {
         let schema = stream.schema();
         let mode = &self.ingest_state.mode;
 
-        let location = match mode {
-            IngestMode::Append => self.ingest_staging_location.clone().ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("athena.ingest.staging_location not set for Append")
-                    .to_adbc()
-            })?,
-            IngestMode::CreateAppend => self
-                .ingest_staging_location
-                .clone()
-                .unwrap_or_else(|| self.ingest_location.clone().unwrap_or_default()),
-            _ => self.ingest_location.clone().ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("athena.ingest.location not set for Create/Replace")
-                    .to_adbc()
-            })?,
-        };
-
-        if location.is_empty() {
-            return Err(ErrorHelper::invalid_state()
-                .message("Location not set")
-                .to_adbc());
-        }
+        // Staging location is required for all ingest modes.
+        // - For Create/Replace: parquet is uploaded to staging, then CTAS creates a
+        //   managed table at ingest_location (managed tables support INSERT INTO).
+        // - For Append: parquet is uploaded to staging, then INSERT INTO target.
+        let staging_location = self.ingest_staging_location.clone().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("athena.ingest.staging_location not set")
+                .to_adbc()
+        })?;
+        let ingest_location = self.ingest_location.clone();
 
         let client = self.client.clone();
         let s3_client = self.s3_client.clone();
@@ -207,14 +195,12 @@ impl AdbcStatement {
             .clone()
             .unwrap_or_else(|| "AwsDataCatalog".to_string());
 
-        let staging_loc_for_append = self.ingest_staging_location.clone();
         self.rt_handle.block_on(async move {
             let mut resolved_mode = mode;
-            let mut actual_location = location.clone();
 
             match resolved_mode {
                 IngestMode::CreateAppend => {
-                    // Determine if table exists
+                    // Determine if table exists; resolve to Create or Append.
                     let metadata_resp = client
                         .get_table_metadata()
                         .catalog_name(&catalog)
@@ -237,33 +223,22 @@ impl AdbcStatement {
                 _ => {}
             }
 
-            let mut target_table_name = table_name.clone();
-
-            if let IngestMode::Append = resolved_mode {
-                actual_location = staging_loc_for_append.clone().ok_or_else(|| {
-                    ErrorHelper::invalid_state()
-                        .message("athena.ingest.staging_location not set for Append")
-                        .to_adbc()
-                })?;
-                let run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
-                target_table_name = format!("{}_{}", table_name, run_id);
-            }
-
-            let s3_prefix_str = actual_location.strip_prefix("s3://").ok_or_else(|| {
+            // Always upload parquet to the staging location.
+            let staging_s3_str = staging_location.strip_prefix("s3://").ok_or_else(|| {
                 ErrorHelper::invalid_argument()
-                    .message("location must start with s3://")
+                    .message("athena.ingest.staging_location must start with s3://")
                     .to_adbc()
             })?;
+            let (staging_bucket, staging_base_prefix) = parse_s3_prefix(staging_s3_str)?;
 
-            let (bucket, base_prefix) = parse_s3_prefix(s3_prefix_str)?;
+            let staging_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
+            let staging_table_name = format!("staging_{}", staging_run_id);
+            let staging_key_prefix =
+                format!("{}{}/", staging_base_prefix, staging_table_name);
+            let staging_file_name = format!("{}.parquet", uuid::Uuid::new_v4());
+            let staging_full_key = format!("{}{}", staging_key_prefix, staging_file_name);
 
-            let run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
-            let key_prefix = format!("{}{}_{}/", base_prefix, target_table_name, run_id);
-
-            let file_name = format!("{}.parquet", uuid::Uuid::new_v4());
-            let full_key = format!("{}{}", key_prefix, file_name);
-
-            // Stream and write to S3
+            // Serialize Arrow data to Parquet and upload to staging.
             let mut buf = vec![];
             let props = parquet::file::properties::WriterProperties::builder()
                 .set_compression(parquet::basic::Compression::SNAPPY)
@@ -307,8 +282,8 @@ impl AdbcStatement {
 
             s3_client
                 .put_object()
-                .bucket(&bucket)
-                .key(&full_key)
+                .bucket(&staging_bucket)
+                .key(&staging_full_key)
                 .body(aws_sdk_s3::primitives::ByteStream::from(buf))
                 .send()
                 .await
@@ -321,35 +296,64 @@ impl AdbcStatement {
 
             let cols = arrow_schema_to_athena_columns(&schema);
 
-            let create_sql = format!(
+            // Create an EXTERNAL staging table so Athena can read the uploaded parquet.
+            let create_staging_sql = format!(
                 "CREATE EXTERNAL TABLE `{}` ({}) STORED AS PARQUET LOCATION 's3://{}/{}'",
-                target_table_name,
+                staging_table_name,
                 cols.join(", "),
-                bucket,
-                key_prefix
+                staging_bucket,
+                staging_key_prefix
             );
+            submit_and_wait(&client, &output_location, &create_staging_sql).await?;
 
-            submit_and_wait(&client, &output_location, &create_sql).await?;
-
-            if let IngestMode::Append = resolved_mode {
-                let insert_sql = format!(
-                    "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
-                    table_name, target_table_name
-                );
-                submit_and_wait(&client, &output_location, &insert_sql).await?;
-
-                let drop_tmp_sql = format!("DROP TABLE IF EXISTS `{}`", target_table_name);
-                submit_and_wait(&client, &output_location, &drop_tmp_sql).await?;
-
-                // Note: design doc says "Finally, the temporary files are removed from staging_location"
-                // For now, let's just delete the file we uploaded
-                let _ = s3_client
-                    .delete_object()
-                    .bucket(&bucket)
-                    .key(&full_key)
-                    .send()
-                    .await;
+            match resolved_mode {
+                IngestMode::Create => {
+                    // CTAS creates a managed table that supports subsequent INSERT INTO.
+                    // Athena DDL (Hive) uses backtick-quoted identifiers; see DESIGN.md §5.
+                    let loc = ingest_location.ok_or_else(|| {
+                        ErrorHelper::invalid_state()
+                            .message("athena.ingest.location not set for Create")
+                            .to_adbc()
+                    })?;
+                    let s3_prefix_str = loc.strip_prefix("s3://").ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .message("athena.ingest.location must start with s3://")
+                            .to_adbc()
+                    })?;
+                    let (final_bucket, final_base_prefix) = parse_s3_prefix(s3_prefix_str)?;
+                    let final_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
+                    let final_prefix =
+                        format!("{}{}/", final_base_prefix, final_run_id);
+                    // CTAS uses Trino DML syntax; double-quoted identifiers required.
+                    // See DESIGN.md §5 for the DDL vs DML quoting split.
+                    let ctas_sql = format!(
+                        "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
+                        table_name, final_bucket, final_prefix, staging_table_name
+                    );
+                    submit_and_wait(&client, &output_location, &ctas_sql).await?;
+                }
+                IngestMode::Append => {
+                    // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
+                    // See DESIGN.md §5 for the DDL vs DML quoting split.
+                    let insert_sql = format!(
+                        "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
+                        table_name, staging_table_name
+                    );
+                    submit_and_wait(&client, &output_location, &insert_sql).await?;
+                }
+                _ => unreachable!("CreateAppend and Replace are resolved above"),
             }
+
+            // Clean up the staging table and uploaded parquet file.
+            let drop_staging_sql =
+                format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
+            submit_and_wait(&client, &output_location, &drop_staging_sql).await?;
+            let _ = s3_client
+                .delete_object()
+                .bucket(&staging_bucket)
+                .key(&staging_full_key)
+                .send()
+                .await;
 
             Ok(None)
         })

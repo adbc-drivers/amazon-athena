@@ -61,6 +61,23 @@ them behind. Also, prefix them with `temp_` to make the purpose clear.
 Don't use `matches!` unnecessarily; a chain of `matches!` in an if-else or
 with subsequent if statements should just use an actual `match`.
 
+---
+
+Athena has two SQL parsers with **different identifier quoting rules**:
+
+- **DDL (Hive SQL)** — `CREATE TABLE`, `DROP TABLE`, etc.: use **backticks** (`` ` ``).
+  Using double-quotes in DDL causes a `MALFORMED_QUERY` error.
+- **DML (Trino SQL)** — `SELECT`, `INSERT INTO`, etc.: use **double-quotes** (`"`).
+  Using backticks in DML causes a `MALFORMED_QUERY` error.
+
+In the Rust driver (`execute_bulk_ingest`):
+- `CREATE EXTERNAL TABLE`, `DROP TABLE` (Hive DDL) → backtick-quoted
+- `CREATE TABLE ... AS SELECT` (CTAS, Trino DML), `INSERT INTO` (Trino DML) → double-quoted
+
+In the validation framework (`athena.py`), `quote_one_identifier` returns
+double-quotes (for DML), while `drop_table` is overridden to use backticks
+(for DDL). Do not "fix" this apparent inconsistency — it is intentional.
+
 ## Building the Driver
 
 From the `rust` subdirectory:
