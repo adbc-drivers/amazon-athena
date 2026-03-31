@@ -35,8 +35,9 @@ macro_rules! make_appender {
             fn append(&mut self, datum: &Datum) -> Result<()> {
                 if let Some(val_str) = datum.var_char_value() {
                     let val = $parse(val_str).map_err(|e| {
-                        ErrorHelper::internal(stringify!($name))
-                            .message(format!("Failed to parse: {}", e))
+                        ErrorHelper::internal(driverbase::location!())
+                            .context(concat!("parse ", stringify!($name), " value"))
+                            .message(format!("{e}"))
                             .to_adbc()
                     })?;
                     self.values.push(Some(val));
@@ -107,8 +108,9 @@ impl JsonResultAppender for BinaryAppender {
             // Usually space separated hex bytes or just hex. Let's try basic decoding.
             let clean_str = val_str.trim_start_matches("0x").replace(" ", "");
             let val = hex::decode(clean_str).map_err(|e| {
-                ErrorHelper::internal("BinaryAppender")
-                    .message(format!("Failed to parse hex '{}': {}", val_str, e))
+                ErrorHelper::internal(driverbase::location!())
+                    .context("parse binary value")
+                    .message(format!("{e}"))
                     .to_adbc()
             })?;
             self.values.push(Some(val));
@@ -140,13 +142,15 @@ impl JsonResultAppender for DateAppender {
     fn append(&mut self, datum: &Datum) -> Result<()> {
         if let Some(val_str) = datum.var_char_value() {
             let date = chrono::NaiveDate::parse_from_str(val_str, "%Y-%m-%d").map_err(|e| {
-                ErrorHelper::internal("DateAppender")
-                    .message(format!("Failed to parse date: {}", e))
+                ErrorHelper::internal(driverbase::location!())
+                    .context("parse date value")
+                    .message(format!("{e}"))
                     .to_adbc()
             })?;
             let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).ok_or_else(|| {
-                ErrorHelper::internal("DateAppender")
-                    .message("Failed to construct epoch date")
+                ErrorHelper::internal(driverbase::location!())
+                    .context("parse date value")
+                    .message("could not construct epoch date")
                     .to_adbc()
             })?;
             let days = date.signed_duration_since(epoch).num_days() as i32;
@@ -190,8 +194,9 @@ impl JsonResultAppender for TimestampAppender {
                 })
                 .or_else(|_| chrono::DateTime::parse_from_rfc3339(val_str).map(|dt| dt.naive_utc()))
                 .map_err(|e| {
-                    ErrorHelper::internal("TimestampAppender")
-                        .message(format!("Failed to parse timestamp '{}': {}", val_str, e))
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("parse timestamp value")
+                        .message(format!("{e}"))
                         .to_adbc()
                 })?;
 
@@ -228,14 +233,16 @@ impl JsonResultAppender for TimeAppender {
             let t = chrono::NaiveTime::parse_from_str(val_str, "%H:%M:%S%.f")
                 .or_else(|_| chrono::NaiveTime::parse_from_str(val_str, "%H:%M:%S"))
                 .map_err(|e| {
-                    ErrorHelper::internal("TimeAppender")
-                        .message(format!("Failed to parse time '{}': {}", val_str, e))
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("parse time value")
+                        .message(format!("{e}"))
                         .to_adbc()
                 })?;
 
             let epoch = chrono::NaiveTime::from_hms_opt(0, 0, 0).ok_or_else(|| {
-                ErrorHelper::internal("TimeAppender")
-                    .message("Failed to construct midnight time")
+                ErrorHelper::internal(driverbase::location!())
+                    .context("parse time value")
+                    .message("could not construct midnight time")
                     .to_adbc()
             })?;
             let duration = t.signed_duration_since(epoch);
@@ -293,8 +300,9 @@ impl JsonResultAppender for DecimalAppender {
             }
 
             let mut val = combined.parse::<i128>().map_err(|e| {
-                ErrorHelper::internal("DecimalAppender")
-                    .message(format!("Failed to parse decimal '{}': {}", val_str, e))
+                ErrorHelper::internal(driverbase::location!())
+                    .context("parse decimal value")
+                    .message(format!("{e}"))
                     .to_adbc()
             })?;
 
@@ -313,8 +321,9 @@ impl JsonResultAppender for DecimalAppender {
         let array = Decimal128Array::from(self.values.drain(..).collect::<Vec<_>>())
             .with_precision_and_scale(self.precision, self.scale)
             .map_err(|e| {
-                ErrorHelper::internal("DecimalAppender")
-                    .message(format!("Invalid precision/scale: {}", e))
+                ErrorHelper::internal(driverbase::location!())
+                    .context("build decimal array")
+                    .message(format!("{e}"))
                     .to_adbc()
             })?;
         Ok(Arc::new(array))
@@ -345,20 +354,23 @@ impl AthenaBatchReader {
                 .send()
                 .await
                 .map_err(|e| {
-                    ErrorHelper::internal("AthenaBatchReader::try_new")
-                        .message(format!("get_query_results failed: {:?}", e))
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("fetch query results")
+                        .message(format!("{e:?}"))
                         .to_adbc()
                 })?;
 
             let rs = resp.result_set().ok_or_else(|| {
-                ErrorHelper::internal("AthenaBatchReader::try_new")
-                    .message("No result set returned")
+                ErrorHelper::internal(driverbase::location!())
+                    .context("fetch query results")
+                    .message("no result set returned")
                     .to_adbc()
             })?;
 
             let meta = rs.result_set_metadata().ok_or_else(|| {
-                ErrorHelper::internal("AthenaBatchReader::try_new")
-                    .message("No result set metadata returned")
+                ErrorHelper::internal(driverbase::location!())
+                    .context("fetch query results")
+                    .message("no result set metadata returned")
                     .to_adbc()
             })?;
 
