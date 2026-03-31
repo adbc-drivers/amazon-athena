@@ -32,9 +32,6 @@ class AthenaQuirks(model.DriverQuirks):
         },
     )
 
-    def try_drop_table(self, cursor, table_name: str) -> None:
-        cursor.execute(f"DROP TABLE IF EXISTS `{table_name}`")
-
     def is_table_not_found(self, table_name: str, error: Exception) -> bool:
         return f"Table {table_name} not found" in str(error)
 
@@ -42,8 +39,37 @@ class AthenaQuirks(model.DriverQuirks):
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries",)
 
+    # Athena has two SQL parsers with different quoting rules:
+    #   - DDL (Hive SQL): CREATE EXTERNAL TABLE, DROP TABLE → backtick-quoted
+    #   - DML (Trino SQL): SELECT, INSERT INTO, CTAS        → double-quoted (ANSI)
+    # Using the wrong quote style in either context produces MALFORMED_QUERY.
+    # quote_one_identifier is used for DML (verification SELECTs, etc.),
+    # while drop_table is overridden below to emit Hive-style DDL with backticks.
+    # See DESIGN.md §5 for the full explanation.
+
     def quote_one_identifier(self, identifier: str) -> str:
+        # Double-quotes for DML (Trino SQL engine).
+        identifier = identifier.replace('"', '""')
         return f'"{identifier}"'
+
+    def drop_table(
+        self,
+        *,
+        table_name: str,
+        schema_name: str | None = None,
+        catalog_name: str | None = None,
+        if_exists: bool = True,
+        temporary: bool = False,
+    ) -> str:
+        # Backticks for DDL (Hive SQL parser). The base class uses
+        # quote_one_identifier here, which would produce double-quotes that
+        # Athena's DDL parser rejects.
+        if temporary:
+            raise NotImplementedError
+        name = "`" + table_name.replace("`", "``") + "`"
+        if if_exists:
+            return f"DROP TABLE IF EXISTS {name}"
+        return f"DROP TABLE {name}"
 
     def split_statement(self, statement: str) -> list[str]:
         """

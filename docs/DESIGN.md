@@ -115,23 +115,38 @@ The driver detects non-SELECT queries by inspecting `UpdateCount` in the `GetQue
 
 Athena does not have a `COPY INTO` command. Bulk ingestion options are:
 
-### Recommended Approach: Arrow → Parquet → S3 → External Table → INSERT INTO
+### Recommended Approach: Arrow → Parquet → S3 → Staging External Table → CTAS or INSERT INTO
 
-1. Convert Arrow `RecordBatch`es to Parquet using the `parquet` crate (Arrow-native in Rust)
-2. Upload the Parquet file(s) to a staging S3 path (requires `staging_uri` to be configured)
-3. Create a temporary external table pointing to the staging path:
-   ```sql
-   CREATE EXTERNAL TABLE _adbc_staging_<uuid> (col1 type1, ...)
-   STORED AS PARQUET
-   LOCATION 's3://<staging-bucket>/<uuid>/'
-   ```
-4. Execute:
-   ```sql
-   INSERT INTO target_table SELECT * FROM _adbc_staging_<uuid>
-   ```
-5. Drop the staging table and (optionally) clean up the staging S3 path
+All ingest modes upload data to `staging_location` first, then use CTAS (for Create) or `INSERT INTO` (for Append). Both paths require `athena.ingest.staging_location` to be set.
 
-**Alternative for new tables:** Use CTAS (`CREATE TABLE AS SELECT * FROM _adbc_staging_<uuid>`), which creates a new Athena-managed table in Parquet format. This is used when the ADBC `ADBC_INGEST_OPTION_MODE` is `create`.
+**Create / Replace mode:**
+1. Serialize Arrow `RecordBatch`es to Parquet (SNAPPY compressed) and upload to `staging_location/<staging_uuid>/`.
+2. Create a temporary external table pointing to the staging path (Hive DDL, backtick-quoted):
+   ```sql
+   CREATE EXTERNAL TABLE `staging_<uuid>` (col1 type1, ...)
+   STORED AS PARQUET LOCATION 's3://<staging-bucket>/<staging_uuid>/'
+   ```
+3. CTAS to create the final **managed** table at `athena.ingest.location` (Trino DML, double-quoted):
+   ```sql
+   CREATE TABLE "target_table"
+   WITH (format = 'PARQUET', write_compression = 'SNAPPY',
+         external_location = 's3://<ingest-bucket>/<run_uuid>/')
+   AS SELECT * FROM "staging_<uuid>"
+   ```
+4. Drop the staging table (Hive DDL) and delete the staging Parquet file from S3.
+
+Using CTAS (rather than `CREATE EXTERNAL TABLE`) is critical: only managed tables support subsequent `INSERT INTO` operations. `INSERT INTO` on `EXTERNAL` tables returns `MALFORMED_QUERY: Queries of this type are not supported`.
+
+**Append mode:**
+1. Upload Parquet to `staging_location/<staging_uuid>/`.
+2. Create staging external table (same as above).
+3. Insert into the target (Trino DML, double-quoted):
+   ```sql
+   INSERT INTO "target_table" SELECT * FROM "staging_<uuid>"
+   ```
+4. Drop staging table and delete staging Parquet.
+
+**Note on identifier quoting:** CTAS and `INSERT INTO` are Trino DML and require double-quoted identifiers. `CREATE EXTERNAL TABLE` and `DROP TABLE` are Hive DDL and require backtick-quoted identifiers. See §5 (SQL Identifier Quoting) for details.
 
 ### Format Choice
 
@@ -182,7 +197,27 @@ Required IAM permissions:
 
 ---
 
-## 5. Apache Arrow Type Mappings
+## 5. SQL Identifier Quoting
+
+Athena's SQL engine is split into two parsers with **different identifier quoting rules**:
+
+| Context | Syntax | Quote character | Examples |
+|---|---|---|---|
+| DDL (Hive SQL) | `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` | Backtick `` ` `` | `` CREATE EXTERNAL TABLE `my_table` `` |
+| DML (Trino SQL) | `SELECT`, `INSERT INTO`, `UPDATE`, `DELETE` | Double-quote `"` (ANSI SQL) | `SELECT "col" FROM "my_table"` |
+
+Using double-quotes in DDL or backticks in DML results in a `MALFORMED_QUERY` error from Athena.
+
+**Practical implications for the driver:**
+
+- All DDL queries issued by the Rust driver (inside `execute_bulk_ingest`) use backtick-quoted identifiers.
+- The validation framework's `quote_one_identifier` (used for verification SELECTs and other DML) uses double-quotes.
+- The validation framework's `drop_table` override (DDL) uses backticks.
+- Unquoted lowercase identifiers work in both contexts for simple names, but quoting is required for reserved words or names with special characters.
+
+---
+
+## 6. Apache Arrow Type Mappings
 
 ### Athena → Arrow Type Mapping
 

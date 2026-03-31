@@ -10,10 +10,29 @@ from adbc_drivers_validation.tests.conftest import (  # noqa: F401
     conn,
     conn_factory,
     manual_test,
-    pytest_collection_modifyitems,
+)
+from adbc_drivers_validation.tests.conftest import (
+    pytest_collection_modifyitems as _base_pytest_collection_modifyitems,
 )
 
 from . import athena
+
+
+def pytest_collection_modifyitems(
+    session: pytest.Session, config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    _base_pytest_collection_modifyitems(session, config, items)
+    for item in items:
+        # Athena does not support CREATE TABLE ... (id INT) without a LOCATION
+        # or Iceberg/managed table format. test_rows_affected uses this pattern
+        # and is fundamentally incompatible with Athena.
+        if "test_rows_affected" in item.nodeid:
+            item.add_marker(
+                pytest.mark.xfail(
+                    reason="Athena does not support CREATE TABLE without LOCATION or Iceberg format",
+                    strict=False,
+                )
+            )
 
 
 def pytest_addoption(parser):

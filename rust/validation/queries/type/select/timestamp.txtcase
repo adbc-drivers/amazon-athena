@@ -2,6 +2,25 @@
 
 // part: metadata
 
+// part: expected_schema
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "tsm:",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+{"res": 1684158330000}
+{"res": 946684800000}
+{"res": -14182940000}
+{"res": 253402300799000}
+{"res": null}
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_timestamp (
     idx INT,

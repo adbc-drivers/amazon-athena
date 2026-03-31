@@ -196,7 +196,11 @@ impl Optionable for AdbcConnection {
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
-        Err(ErrorHelper::get_unknown_option(&key).to_adbc())
+        match key {
+            OptionConnection::CurrentCatalog => Ok("AwsDataCatalog".to_string()),
+            OptionConnection::CurrentSchema => Ok("default".to_string()),
+            _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
+        }
     }
 
     fn get_option_bytes(&self, key: Self::Option) -> Result<Vec<u8>> {
