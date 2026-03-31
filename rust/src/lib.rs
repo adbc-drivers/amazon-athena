@@ -5,6 +5,7 @@ mod connection;
 mod database;
 mod driver;
 mod error;
+mod get_objects;
 mod statement;
 
 use adbc_ffi::export_driver;

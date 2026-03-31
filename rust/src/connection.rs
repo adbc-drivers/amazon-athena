@@ -101,18 +101,26 @@ impl Connection for AdbcConnection {
 
     fn get_objects(
         &self,
-        _depth: ObjectDepth,
-        _catalog: Option<&str>,
-        _db_schema: Option<&str>,
-        _table_name: Option<&str>,
-        _table_type: Option<Vec<&str>>,
-        _column_name: Option<&str>,
+        depth: ObjectDepth,
+        catalog: Option<&str>,
+        db_schema: Option<&str>,
+        table_name: Option<&str>,
+        table_type: Option<Vec<&str>>,
+        column_name: Option<&str>,
     ) -> Result<impl RecordBatchReader + Send> {
-        Err::<SingleBatchReader, Error>(
-            ErrorHelper::not_implemented()
-                .message("get_objects not implemented")
-                .to_adbc(),
-        )
+        let inner = crate::get_objects::AthenaGetObjects {
+            client: self.client.clone(),
+            rt_handle: self.rt.handle().clone(),
+        };
+        Ok(driverbase::get_objects::get_objects(
+            inner,
+            depth,
+            catalog,
+            db_schema,
+            table_name,
+            table_type,
+            column_name,
+        ))
     }
 
     fn get_table_schema(

@@ -16,7 +16,10 @@ class AthenaQuirks(model.DriverQuirks):
     vendor_version = "Athena engine version 3"
     short_version = "3"
     features = model.DriverFeatures(
+        get_objects=True,
         statement_bulk_ingest=True,
+        current_catalog="AwsDataCatalog",
+        current_schema="default",
     )
     setup = model.DriverSetup(
         database={
