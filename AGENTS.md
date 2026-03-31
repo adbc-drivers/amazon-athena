@@ -24,6 +24,19 @@ an appropriate error category.
 
 ---
 
+When using ErrorHelper's `.context()`, the argument should be a verb phrase
+describing the action that failed, since it gets templated into an error
+message like "could not <context>: <message>". For example:
+`.context("list data catalogs")`, `.context("parse timestamp value")`. The
+`.message()` should then just be the stringified underlying error, not a
+redundant "Failed to X" prefix.
+
+For `ErrorHelper::internal()`, which requires a location argument, use the
+`driverbase::location!()` macro to automatically capture the file and line
+number: `ErrorHelper::internal(driverbase::location!())`.
+
+---
+
 At the end of a task, make sure the following pass:
 
 ```

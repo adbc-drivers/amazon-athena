@@ -25,8 +25,9 @@ impl Database for AdbcDatabase {
         _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
     ) -> Result<Self::ConnectionType> {
         let rt = Runtime::new().map_err(|e| {
-            ErrorHelper::internal("AdbcDatabase::new_connection_with_opts")
-                .message(format!("Failed to create tokio runtime: {}", e))
+            ErrorHelper::internal(driverbase::location!())
+                .context("create tokio runtime")
+                .message(format!("{e}"))
                 .to_adbc()
         })?;
 
@@ -41,8 +42,9 @@ impl Database for AdbcDatabase {
                 .send()
                 .await
                 .map_err(|e| {
-                    ErrorHelper::internal("AdbcDatabase::new_connection_with_opts")
-                        .message(format!("Failed to validate credentials: {:?}", e))
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("validate credentials")
+                        .message(format!("{e:?}"))
                         .to_adbc()
                 })?;
 

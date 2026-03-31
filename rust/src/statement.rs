@@ -43,16 +43,18 @@ async fn submit_and_wait(
         .send()
         .await
         .map_err(|e| {
-            ErrorHelper::internal("submit_and_wait")
-                .message(format!("start_query_execution failed: {:?}", e))
+            ErrorHelper::internal(driverbase::location!())
+                .context("start query execution")
+                .message(format!("{e:?}"))
                 .to_adbc()
         })?;
 
     let query_id = start_resp
         .query_execution_id()
         .ok_or_else(|| {
-            ErrorHelper::internal("submit_and_wait")
-                .message("No query_execution_id returned")
+            ErrorHelper::internal(driverbase::location!())
+                .context("submit query")
+                .message("no query_execution_id returned")
                 .to_adbc()
         })?
         .to_string();
@@ -65,26 +67,30 @@ async fn submit_and_wait(
             .send()
             .await
             .map_err(|e| {
-                ErrorHelper::internal("submit_and_wait")
-                    .message(format!("get_query_execution failed: {:?}", e))
+                ErrorHelper::internal(driverbase::location!())
+                    .context("poll query execution")
+                    .message(format!("{e:?}"))
                     .to_adbc()
             })?;
 
         let execution = status_resp.query_execution().ok_or_else(|| {
-            ErrorHelper::internal("submit_and_wait")
-                .message("No query_execution returned")
+            ErrorHelper::internal(driverbase::location!())
+                .context("poll query execution")
+                .message("no query_execution returned")
                 .to_adbc()
         })?;
 
         let status = execution.status().ok_or_else(|| {
-            ErrorHelper::internal("submit_and_wait")
-                .message("No status returned")
+            ErrorHelper::internal(driverbase::location!())
+                .context("poll query execution")
+                .message("no status returned")
                 .to_adbc()
         })?;
 
         let state = status.state().ok_or_else(|| {
-            ErrorHelper::internal("submit_and_wait")
-                .message("No state returned")
+            ErrorHelper::internal(driverbase::location!())
+                .context("poll query execution")
+                .message("no state returned")
                 .to_adbc()
         })?;
 
@@ -92,13 +98,15 @@ async fn submit_and_wait(
             aws_sdk_athena::types::QueryExecutionState::Succeeded => return Ok(query_id),
             aws_sdk_athena::types::QueryExecutionState::Failed => {
                 let reason = status.state_change_reason().unwrap_or("Unknown failure");
-                return Err(ErrorHelper::internal("submit_and_wait")
-                    .message(format!("Query failed: {}", reason))
+                return Err(ErrorHelper::internal(driverbase::location!())
+                    .context("execute query")
+                    .message(format!("query failed: {reason}"))
                     .to_adbc());
             }
             aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                return Err(ErrorHelper::internal("submit_and_wait")
-                    .message("Query cancelled")
+                return Err(ErrorHelper::internal(driverbase::location!())
+                    .context("execute query")
+                    .message("query cancelled")
                     .to_adbc());
             }
             _ => tokio::time::sleep(backoff.next_delay()).await,
@@ -268,27 +276,31 @@ impl AdbcStatement {
                     Some(props),
                 )
                 .map_err(|e| {
-                    ErrorHelper::internal("execute_bulk_ingest")
-                        .message(e.to_string())
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("create parquet writer")
+                        .message(format!("{e}"))
                         .to_adbc()
                 })?;
 
                 for batch_res in stream.by_ref() {
                     let batch = batch_res.map_err(|e| {
-                        ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
-                            .message(format!("Failed to read batch: {}", e))
+                        ErrorHelper::internal(driverbase::location!())
+                            .context("read batch for ingest")
+                            .message(format!("{e}"))
                             .to_adbc()
                     })?;
                     writer.write(&batch).map_err(|e| {
-                        ErrorHelper::internal("execute_bulk_ingest")
-                            .message(e.to_string())
+                        ErrorHelper::internal(driverbase::location!())
+                            .context("write parquet batch")
+                            .message(format!("{e}"))
                             .to_adbc()
                     })?;
                 }
 
                 writer.close().map_err(|e| {
-                    ErrorHelper::internal("execute_bulk_ingest")
-                        .message(e.to_string())
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("close parquet writer")
+                        .message(format!("{e}"))
                         .to_adbc()
                 })?;
             }
@@ -301,8 +313,9 @@ impl AdbcStatement {
                 .send()
                 .await
                 .map_err(|e| {
-                    ErrorHelper::internal("AdbcStatement::execute_bulk_ingest")
-                        .message(format!("S3 upload failed: {:?}", e))
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("upload to S3")
+                        .message(format!("{e:?}"))
                         .to_adbc()
                 })?;
 
