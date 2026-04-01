@@ -29,6 +29,7 @@ defaults:
 
 permissions:
   contents: read
+  id-token: write
   packages: read
   pull-requests: read
 
@@ -60,6 +61,8 @@ jobs:
       ref: ${{ inputs.ref }}
     secrets:
       # https://github.com/orgs/community/discussions/25238#discussioncomment-3247035
+      AWS_ROLE: ${{ secrets.AWS_ROLE }}
+      AWS_ROLE_SESSION_NAME: ${{ secrets.AWS_ROLE_SESSION_NAME }}
       COLUMNAR_CLOUD_API_TOKEN: ${{ secrets.COLUMNAR_CLOUD_API_TOKEN }}
 
   report:
