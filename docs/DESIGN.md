@@ -86,7 +86,7 @@ WITH (format = 'PARQUET', compression = 'SNAPPY')
 
 Results are written as Parquet files to S3, then downloaded and read using the `parquet` crate, which natively produces Arrow `RecordBatch`es.
 
-- **Requires** a user-configured S3 staging bucket (connection option `athena.staging_uri`)
+- **Requires** a user-configured S3 staging bucket (connection option `athena.output_location`)
 - **Requires** IAM permission to write to and read from the staging bucket
 - S3 destination **must be empty** before each query; the driver generates a unique path per query using the `QueryExecutionId`
 - Results are written in parallel — **global ordering is not preserved**

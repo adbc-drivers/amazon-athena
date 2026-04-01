@@ -6,6 +6,7 @@ mod database;
 mod driver;
 mod error;
 mod get_objects;
+mod parquet_reader;
 mod statement;
 
 use adbc_ffi::export_driver;

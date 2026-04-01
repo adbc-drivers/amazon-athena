@@ -2,11 +2,12 @@
 
 use crate::batch_reader::AthenaBatchReader;
 use crate::error::ErrorHelper;
+use crate::parquet_reader::AthenaParquetReader;
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
-use arrow_array::RecordBatchReader;
-use arrow_schema::Schema;
+use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_schema::{ArrowError, Schema, SchemaRef};
 use aws_sdk_athena::Client;
 use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
@@ -18,6 +19,7 @@ pub struct AdbcStatement {
     pub(crate) rt_handle: Handle,
     pub(crate) query: Option<String>,
     pub(crate) output_location: Option<String>,
+    pub(crate) unload_select: bool,
     pub(crate) ingest_state: BulkIngestState<ErrorHelper>,
     pub(crate) ingest_location: Option<String>,
     pub(crate) ingest_staging_location: Option<String>,
@@ -145,7 +147,71 @@ impl Backoff {
     }
 }
 
+/// Wrapper so that `execute()` can return either reader type.
+enum ExecuteResult {
+    Api(AthenaBatchReader),
+    Parquet(AthenaParquetReader),
+}
+
+impl Iterator for ExecuteResult {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Api(r) => r.next(),
+            Self::Parquet(r) => r.next(),
+        }
+    }
+}
+
+impl RecordBatchReader for ExecuteResult {
+    fn schema(&self) -> SchemaRef {
+        match self {
+            Self::Api(r) => r.schema(),
+            Self::Parquet(r) => r.schema(),
+        }
+    }
+}
+
 impl AdbcStatement {
+    fn execute_unload(&self, query: &str) -> Result<ExecuteResult> {
+        let output_location = self.output_location.as_ref().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("athena.output_location must be set to use athena.unload_select")
+                .to_adbc()
+        })?;
+
+        let output_s3_str = output_location.strip_prefix("s3://").ok_or_else(|| {
+            ErrorHelper::invalid_argument()
+                .message("athena.output_location must start with s3://")
+                .to_adbc()
+        })?;
+        let (bucket, base_prefix) = parse_s3_prefix(output_s3_str)?;
+
+        let unload_id = uuid::Uuid::new_v4().to_string().replace("-", "");
+        let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
+        let unload_s3_uri = format!("s3://{}/{}", bucket, unload_prefix);
+
+        let unload_sql = format!(
+            "UNLOAD ({}) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
+            query, unload_s3_uri
+        );
+
+        let client = self.client.clone();
+        let output_loc = self.output_location.clone();
+        self.rt_handle
+            .block_on(submit_and_wait(&client, &output_loc, &unload_sql))?;
+
+        let reader = AthenaParquetReader::try_new(
+            self.s3_client.clone(),
+            self.rt_handle.clone(),
+            bucket,
+            unload_prefix,
+        )?;
+
+        Ok(ExecuteResult::Parquet(reader))
+    }
+
     fn execute_bulk_ingest(&mut self) -> Result<Option<i64>> {
         use adbc_core::options::IngestMode;
 
@@ -383,14 +449,28 @@ impl Statement for AdbcStatement {
             })?
             .clone();
 
-        let client = self.client.clone();
-        let output_location = self.output_location.clone();
+        let should_unload = self.unload_select
+            && query
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("SELECT");
 
-        let query_id =
-            self.rt_handle
-                .block_on(submit_and_wait(&client, &output_location, &query))?;
+        if should_unload {
+            self.execute_unload(&query)
+        } else {
+            let client = self.client.clone();
+            let output_location = self.output_location.clone();
 
-        AthenaBatchReader::try_new(self.client.clone(), query_id, self.rt_handle.clone())
+            let query_id =
+                self.rt_handle
+                    .block_on(submit_and_wait(&client, &output_location, &query))?;
+
+            Ok(ExecuteResult::Api(AthenaBatchReader::try_new(
+                self.client.clone(),
+                query_id,
+                self.rt_handle.clone(),
+            )?))
+        }
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
@@ -473,6 +553,12 @@ impl Optionable for AdbcStatement {
                 if k.as_str() == "athena.ingest.staging_location" =>
             {
                 self.ingest_staging_location = Some(v.clone());
+                return Ok(());
+            }
+            (OptionStatement::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.unload_select" =>
+            {
+                self.unload_select = v == "true";
                 return Ok(());
             }
             _ => {}
