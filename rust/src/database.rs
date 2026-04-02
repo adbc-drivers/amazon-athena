@@ -42,7 +42,7 @@ impl Database for AdbcDatabase {
                 .send()
                 .await
                 .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
+                    ErrorHelper::unauthenticated()
                         .context("validate credentials")
                         .message(format!("{e:?}"))
                         .to_adbc()
