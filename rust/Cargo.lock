@@ -23,6 +23,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-athena",
  "aws-sdk-s3",
+ "bytes",
  "chrono",
  "driverbase",
  "hex",

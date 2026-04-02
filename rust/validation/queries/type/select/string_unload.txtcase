@@ -1,0 +1,46 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+[setup]
+drop = "test_string"
+
+[setup.statement.options]
+"athena.unload_select" = { apply = "true", revert = "false" }
+
+[tags]
+sql-type-name = "VARCHAR"
+
+// part: setup_query
+CREATE EXTERNAL TABLE test_string (
+    idx INT,
+    res VARCHAR(1000)
+) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/string_{uuid}/';
+
+INSERT INTO test_string (idx, res) VALUES (1, 'hello'),
+  (2, ''),
+  (3, 'Special chars: !@#$%^&*()_+{}|:"<>?~`-=[]\;'',./'),
+  (4, 'Unicode: 你好, Привет, こんにちは, สวัสดี'),
+  (5, NULL);
+
+// part: query
+SELECT res FROM test_string ORDER BY idx
+
+// part: expected_schema
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "u",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+{"res": "hello"}
+{"res": ""}
+{"res": "Special chars: !@#$%^&*()_+{}|:\"<>?~`-=[]\\;',./"}
+{"res": "Unicode: 你好, Привет, こんにちは, สวัสดี"}
+{"res": null}
