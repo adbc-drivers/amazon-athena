@@ -62,5 +62,9 @@ def test_profile_name(driver: model.DriverQuirks, driver_path: str) -> None:
         match="profile",
     ):
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            with adbc_driver_manager.AdbcConnection(db):
-                pass
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                    stmt.set_sql_query("SELECT 1")
+                    handle, _ = stmt.execute_query()
+                    with handle:
+                        pass
