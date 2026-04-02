@@ -21,6 +21,11 @@ impl Driver for AdbcDriver {
     ) -> Result<Self::DatabaseType> {
         let mut db = AdbcDatabase {
             output_location: None,
+            aws_region: None,
+            aws_profile: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
         };
         for (key, value) in opts {
             use adbc_core::Optionable;

@@ -11,6 +11,11 @@ use tokio::runtime::Runtime;
 
 pub struct AdbcDatabase {
     pub(crate) output_location: Option<String>,
+    pub(crate) aws_region: Option<String>,
+    pub(crate) aws_profile: Option<String>,
+    pub(crate) aws_access_key_id: Option<String>,
+    pub(crate) aws_secret_access_key: Option<String>,
+    pub(crate) aws_session_token: Option<String>,
 }
 
 impl Database for AdbcDatabase {
@@ -31,8 +36,32 @@ impl Database for AdbcDatabase {
                 .to_adbc()
         })?;
 
+        let aws_region = self.aws_region.clone();
+        let aws_profile = self.aws_profile.clone();
+        let aws_access_key_id = self.aws_access_key_id.clone();
+        let aws_secret_access_key = self.aws_secret_access_key.clone();
+        let aws_session_token = self.aws_session_token.clone();
+
         let (athena_client, s3_client) = rt.block_on(async {
-            let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+            let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest());
+            if let Some(region) = aws_region {
+                builder = builder.region(aws_sdk_athena::config::Region::new(region));
+            }
+            if let Some(profile) = aws_profile {
+                builder = builder.profile_name(profile);
+            }
+            if let Some(key_id) = aws_access_key_id {
+                let secret = aws_secret_access_key.unwrap_or_default();
+                let creds = aws_sdk_athena::config::Credentials::new(
+                    key_id,
+                    secret,
+                    aws_session_token,
+                    None,
+                    "explicit",
+                );
+                builder = builder.credentials_provider(creds);
+            }
+            let config = builder.load().await;
             let athena_client = aws_sdk_athena::Client::new(&config);
             let s3_client = aws_sdk_s3::Client::new(&config);
 
@@ -69,6 +98,36 @@ impl Optionable for AdbcDatabase {
                 if k.as_str() == "athena.output_location" =>
             {
                 self.output_location = Some(v.clone());
+                Ok(())
+            }
+            (OptionDatabase::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.aws.region" =>
+            {
+                self.aws_region = Some(v.clone());
+                Ok(())
+            }
+            (OptionDatabase::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.aws.profile" =>
+            {
+                self.aws_profile = Some(v.clone());
+                Ok(())
+            }
+            (OptionDatabase::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.aws.access_key_id" =>
+            {
+                self.aws_access_key_id = Some(v.clone());
+                Ok(())
+            }
+            (OptionDatabase::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.aws.secret_access_key" =>
+            {
+                self.aws_secret_access_key = Some(v.clone());
+                Ok(())
+            }
+            (OptionDatabase::Other(k), OptionValue::String(v))
+                if k.as_str() == "athena.aws.session_token" =>
+            {
+                self.aws_session_token = Some(v.clone());
                 Ok(())
             }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),

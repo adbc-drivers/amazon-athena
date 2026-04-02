@@ -80,6 +80,41 @@ Note: The example above is for Python using the [adbc-driver-manager](https://py
   back. This provides better type fidelity for complex Athena types such as
   arrays, maps, and structs. Requires `athena.output_location` to be set.
 
+### Options Affecting AWS Authentication
+
+``athena.aws.region``
+: Type: string. Default: not set (uses AWS SDK default, e.g. the `AWS_REGION`
+  environment variable).
+
+  AWS region to use when making requests, overriding the AWS SDK's default
+  region resolution.
+
+``athena.aws.profile``
+: Type: string. Default: not set (uses the AWS SDK default, e.g. the
+  `AWS_PROFILE` environment variable).
+
+  AWS credentials profile name to use, overriding the AWS SDK's default
+  profile.
+
+``athena.aws.access_key_id``
+: Type: string. Default: not set (uses the AWS SDK default credential chain).
+
+  AWS access key ID, overriding the AWS SDK's default credential resolution.
+  Must be set together with `athena.aws.secret_access_key`.
+
+``athena.aws.secret_access_key``
+: Type: string. Default: not set (uses the AWS SDK default credential chain).
+
+  AWS secret access key, overriding the AWS SDK's default credential
+  resolution. Must be set together with `athena.aws.access_key_id`.
+
+``athena.aws.session_token``
+: Type: string. Default: not set.
+
+  AWS session token for temporary credentials, overriding the AWS SDK default.
+  Used in conjunction with `athena.aws.access_key_id` and
+  `athena.aws.secret_access_key` when using short-lived credentials.
+
 ### Options Affecting Bulk Ingest
 
 ``athena.ingest.location``
