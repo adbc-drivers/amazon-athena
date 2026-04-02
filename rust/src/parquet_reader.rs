@@ -3,9 +3,9 @@
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use driverbase::error::ErrorHelper as _;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -46,22 +46,23 @@ impl AthenaParquetReader {
                 .to_adbc());
         }
 
-        // Read schema from the first file.
+        // Read the first file to discover the schema, then coerce timestamp
+        // fields to millisecond precision (Athena's actual precision).
         let first_bytes = rt_handle.block_on(download_s3_object(&s3_client, &bucket, &keys[0]))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(first_bytes))
-            .map_err(|e| {
-                ErrorHelper::io()
-                    .context("read Parquet schema")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })?;
-        let schema = builder.schema().clone();
-        let first_reader = builder.build().map_err(|e| {
-            ErrorHelper::io()
-                .context("build Parquet reader")
-                .message(format!("{e}"))
-                .to_adbc()
-        })?;
+        let probe =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(first_bytes.clone()))
+                .map_err(|e| {
+                    ErrorHelper::io()
+                        .context("read Parquet schema")
+                        .message(format!("{e}"))
+                        .to_adbc()
+                })?;
+        let schema = coerce_schema(&probe.schema().clone());
+
+        // Re-open the first file with the coerced schema so the reader
+        // produces millisecond timestamps directly (avoids overflow for
+        // extreme dates like 9999-12-31).
+        let first_reader = open_parquet_reader(bytes::Bytes::from(first_bytes), &schema)?;
 
         let pending_keys: VecDeque<String> = keys.iter().skip(1).cloned().collect();
 
@@ -93,10 +94,8 @@ impl AthenaParquetReader {
             .block_on(download_s3_object(&self.s3_client, &self.bucket, &key))
             .map_err(|e| ArrowError::ExternalError(format!("{e:?}").into()))?;
 
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(file_bytes))
-            .map_err(|e| ArrowError::ExternalError(format!("read Parquet file: {e}").into()))?
-            .build()
-            .map_err(|e| ArrowError::ExternalError(format!("build Parquet reader: {e}").into()))?;
+        let reader = open_parquet_reader(bytes::Bytes::from(file_bytes), &self.schema)
+            .map_err(|e| ArrowError::ExternalError(format!("{e:?}").into()))?;
 
         Ok(Some(reader))
     }
@@ -163,7 +162,50 @@ impl RecordBatchReader for AthenaParquetReader {
     }
 }
 
-/// List all S3 keys with a `.parquet` suffix under the given prefix.
+/// Coerce any Timestamp fields with non-Millisecond resolution to Millisecond,
+/// since Athena timestamps have millisecond precision regardless of what the
+/// Parquet file metadata says.
+fn coerce_schema(schema: &SchemaRef) -> SchemaRef {
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|f| match f.data_type() {
+            DataType::Timestamp(unit, tz) if *unit != TimeUnit::Millisecond => Arc::new(
+                Field::new(
+                    f.name(),
+                    DataType::Timestamp(TimeUnit::Millisecond, tz.clone()),
+                    f.is_nullable(),
+                )
+                .with_metadata(f.metadata().clone()),
+            ),
+            _ => Arc::clone(f),
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// Open a Parquet file with the given Arrow schema override.
+fn open_parquet_reader(
+    data: bytes::Bytes,
+    schema: &SchemaRef,
+) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
+    let options = ArrowReaderOptions::new().with_schema(Arc::clone(schema));
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(data, options).map_err(|e| {
+            ErrorHelper::io()
+                .context("read Parquet file")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+    builder.build().map_err(|e| {
+        ErrorHelper::io()
+            .context("build Parquet reader")
+            .message(format!("{e}"))
+            .to_adbc()
+    })
+}
+
+/// List all S3 keys under the given prefix.
 async fn list_parquet_keys(
     s3_client: &aws_sdk_s3::Client,
     bucket: &str,

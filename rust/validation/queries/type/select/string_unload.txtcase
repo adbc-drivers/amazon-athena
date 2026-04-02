@@ -10,6 +10,7 @@ drop = "test_string"
 
 [tags]
 sql-type-name = "VARCHAR"
+variant = "UNLOAD WITH (format = 'PARQUET')"
 
 // part: setup_query
 CREATE EXTERNAL TABLE test_string (
