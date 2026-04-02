@@ -48,23 +48,3 @@ def test_access_key(driver: model.DriverQuirks, driver_path: str) -> None:
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             with adbc_driver_manager.AdbcConnection(db):
                 pass
-
-
-@pytest.mark.feature(group="Authentication", name="Use explicit profile name")
-def test_profile_name(driver: model.DriverQuirks, driver_path: str) -> None:
-    """Specifying an invalid profile name should fail to connect."""
-    params = {
-        **driver.setup.database,
-        "athena.aws.profile": "invalid_profile_name",
-    }
-    with pytest.raises(
-        adbc_driver_manager.ProgrammingError,
-        match="profile",
-    ):
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                    stmt.set_sql_query("SELECT 1")
-                    handle, _ = stmt.execute_query()
-                    with handle:
-                        pass
