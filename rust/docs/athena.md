@@ -60,3 +60,43 @@ Note: The example above is for Python using the [adbc-driver-manager](https://py
 {{ types|safe }}
 
 {{ footnotes|safe }}
+
+## Options
+
+### Options Affecting Queries
+
+``athena.output_location``
+: Type: string. Default: not set.
+
+  S3 URI where Athena writes query results (e.g., `s3://my-bucket/prefix/`).
+  Required when using `athena.unload_select` and for all bulk ingest
+  operations. Must start with `s3://`.
+
+``athena.unload_select``
+: Type: string (`"true"` or `"false"`). Default: `"false"`.
+
+  When set to `"true"`, SELECT queries are executed via Athena's `UNLOAD`
+  statement, which writes results as Parquet files to S3 and then reads them
+  back. This provides better type fidelity for complex Athena types such as
+  arrays, maps, and structs. Requires `athena.output_location` to be set.
+
+### Options Affecting Bulk Ingest
+
+``athena.ingest.location``
+: Type: string. Default: not set.
+
+  S3 URI for the managed table created during ingest (e.g.,
+  `s3://my-bucket/tables/my-table/`). Required for `create`, `replace`, and
+  `create_append` (when the table does not yet exist) ingest modes. Must
+  start with `s3://`.
+
+``athena.ingest.staging_location``
+: Type: string. Default: not set.
+
+  S3 URI used as a temporary staging area for Parquet files during ingest
+  (e.g., `s3://my-bucket/staging/`). Required for all ingest modes. Must
+  start with `s3://`. Staging files are removed after ingest completes.
+
+## Compatibility
+
+{{ compatibility_info|safe }}
