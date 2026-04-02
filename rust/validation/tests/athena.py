@@ -39,6 +39,48 @@ class AthenaQuirks(model.DriverQuirks):
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries",)
 
+    @functools.cached_property
+    def query_set(self) -> model.QuerySet:
+        queries = super().query_set.queries.copy()
+
+        new_queries = {}
+        for name, query in queries.items():
+            if not name.startswith("type/select/"):
+                continue
+            if name.endswith("_unload"):
+                continue
+            statement = query.metadata().setup.statement
+            if statement and "athena.unload_select" in statement.options:
+                continue
+
+            new_name = f"{name}_unload"
+            metadata = [
+                {
+                    "setup": {
+                        "statement": {
+                            "options": {
+                                "athena.unload_select": {
+                                    "apply": "true",
+                                    "revert": "false",
+                                }
+                            }
+                        }
+                    },
+                    "tags": {
+                        "variant": "UNLOAD WITH (format = 'PARQUET')",
+                    },
+                }
+            ]
+            metadata.extend(query.metadata_paths or [])
+            new_queries[new_name] = model.Query(
+                name=new_name,
+                query=query.query,
+                metadata_paths=metadata,
+            )
+
+        queries.update(new_queries)
+        return model.QuerySet(queries=queries)
+
     # Athena has two SQL parsers with different quoting rules:
     #   - DDL (Hive SQL): CREATE EXTERNAL TABLE, DROP TABLE → backtick-quoted
     #   - DML (Trino SQL): SELECT, INSERT INTO, CTAS        → double-quoted (ANSI)
@@ -76,6 +118,7 @@ class AthenaQuirks(model.DriverQuirks):
         Split a SQL statement into individual statements.
         Athena can't handle multiple queries in a single statement.
         """
+        # Can't use quirks.split_statement; sqlglot appears to mangle '' escapes
         run_id = uuid.uuid4().hex
         parts = re.split(r";(?=(?:[^']*'[^']*')*[^']*$)", statement)
         statements = []
