@@ -2,7 +2,7 @@
 
 use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
-use crate::state::AthenaState;
+use crate::state::{AthenaState, validate_output_location};
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
@@ -101,6 +101,7 @@ impl Optionable for AthenaDatabase {
             (OptionDatabase::Other(k), OptionValue::String(v))
                 if k.as_str() == "athena.output_location" =>
             {
+                validate_output_location(v)?;
                 self.output_location = Some(v.clone());
                 Ok(())
             }
@@ -139,7 +140,13 @@ impl Optionable for AthenaDatabase {
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
-        Err(ErrorHelper::get_unknown_option(&key).to_adbc())
+        match &key {
+            OptionDatabase::Other(k) if k.as_str() == "athena.output_location" => self
+                .output_location
+                .clone()
+                .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
+            _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
+        }
     }
 
     fn get_option_bytes(&self, key: Self::Option) -> Result<Vec<u8>> {
