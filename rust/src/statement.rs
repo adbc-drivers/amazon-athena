@@ -559,6 +559,12 @@ impl Optionable for AthenaStatement {
     type Option = OptionStatement;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
+        if let OptionStatement::Other(k) = &key {
+            if self.state.try_set_option(k.as_str(), &value)? {
+                return Ok(());
+            }
+        }
+
         match (&key, &value) {
             (OptionStatement::Other(k), OptionValue::String(v))
                 if k.as_str() == "athena.ingest.location" =>
@@ -593,7 +599,13 @@ impl Optionable for AthenaStatement {
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
-        Err(ErrorHelper::get_unknown_option(&key).to_adbc())
+        match &key {
+            OptionStatement::Other(k) => self
+                .state
+                .try_get_option(k.as_str())
+                .unwrap_or_else(|| Err(ErrorHelper::get_unknown_option(&key).to_adbc())),
+            _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
+        }
     }
 
     fn get_option_bytes(&self, key: Self::Option) -> Result<Vec<u8>> {

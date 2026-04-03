@@ -184,14 +184,23 @@ impl Connection for AthenaConnection {
 impl Optionable for AthenaConnection {
     type Option = OptionConnection;
 
-    fn set_option(&mut self, key: Self::Option, _value: OptionValue) -> Result<()> {
+    fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
+        if let OptionConnection::Other(k) = &key {
+            if self.state.try_set_option(k.as_str(), &value)? {
+                return Ok(());
+            }
+        }
         Err(ErrorHelper::set_unknown_option(&key).to_adbc())
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
-        match key {
+        match &key {
             OptionConnection::CurrentCatalog => Ok("AwsDataCatalog".to_string()),
             OptionConnection::CurrentSchema => Ok("default".to_string()),
+            OptionConnection::Other(k) => self
+                .state
+                .try_get_option(k.as_str())
+                .unwrap_or_else(|| Err(ErrorHelper::get_unknown_option(&key).to_adbc())),
             _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
         }
     }
