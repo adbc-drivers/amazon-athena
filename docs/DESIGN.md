@@ -29,7 +29,7 @@ AthenaDriver::new_database_with_opts()
 
 AthenaDatabase::new_connection_with_opts()
   → builds AWS config, creates Athena + S3 SDK clients, tokio Runtime
-  → wraps in AthenaState { rt: Arc<Runtime>, client, s3_client, output_location }
+  → wraps in AthenaState { rt: Arc<Runtime>, client, s3_client, output_location, ingest_location, ingest_staging_location, execution_mode }
   → AthenaConnection { state: AthenaState }
 
 AthenaConnection::new_statement()
@@ -49,9 +49,9 @@ The runtime is created once per connection and shared via `Arc<Runtime>`.
 
 `AthenaState::try_set_option(key: &str, value: &OptionValue) -> Result<bool>`
 and `try_get_option(key: &str) -> Option<Result<String>>` centralise handling
-for options that live on state (currently just `athena.output_location`).
-Connection and statement `Optionable` impls delegate to these methods first.
-Database uses the standalone `validate_output_location` from `state.rs`.
+for options that live on state. Connection and statement `Optionable` impls
+delegate to these methods first. Database has its own parallel fields and
+delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 
 ### Implemented options
 
@@ -63,9 +63,9 @@ Database uses the standalone `validate_output_location` from `state.rs`.
 | `athena.aws.access_key_id` | database only | Explicit access key |
 | `athena.aws.secret_access_key` | database only | Explicit secret key |
 | `athena.aws.session_token` | database only | Session token |
-| `athena.unload_select` | statement | `"true"` / `"false"` |
-| `athena.ingest.location` | statement | Target table S3 location |
-| `athena.ingest.staging_location` | statement | Staging S3 location |
+| `athena.statement.execution_mode` | database, connection, statement | `"getqueryresults"` (default) or `"unload_parquet"`; case-insensitive |
+| `athena.ingest.location` | database, connection, statement | Target table S3 location; must start with `s3://` |
+| `athena.ingest.staging_location` | database, connection, statement | Staging S3 location; must start with `s3://` |
 
 ### Validation tests (`rust/validation/`)
 
@@ -75,7 +75,7 @@ Key files:
 - `tests/conftest.py` — pytest fixtures and collection hooks
 - `tests/athena.py` — `AthenaQuirks` (driver-specific overrides, S3 locations)
 - `tests/test_aws_config.py` — authentication / credential tests
-- `tests/test_athena.py` — Athena-specific option tests (output_location)
+- `tests/test_athena.py` — Athena-specific option tests (output_location, ingest locations, execution_mode)
 - `queries/` — `.txtcase` files with SQL + expected Arrow output
 
 ---
