@@ -7,9 +7,15 @@ use driverbase::get_objects::{ColumnInfo, GetObjectsImpl, TableAndColumnInfo, Ta
 use regex::Regex;
 use tokio::runtime::Handle;
 
-pub struct AthenaGetObjects {
-    pub(crate) client: Client,
-    pub(crate) rt_handle: Handle,
+pub(crate) struct AthenaGetObjects {
+    client: Client,
+    rt_handle: Handle,
+}
+
+impl AthenaGetObjects {
+    pub(crate) fn new(client: Client, rt_handle: Handle) -> Self {
+        Self { client, rt_handle }
+    }
 }
 
 /// Compile a SQL LIKE pattern into a [`Regex`].

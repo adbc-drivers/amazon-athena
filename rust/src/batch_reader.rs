@@ -14,7 +14,7 @@ use driverbase::error::ErrorHelper as _;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
-pub trait JsonResultAppender {
+trait JsonResultAppender {
     fn append(&mut self, datum: &Datum) -> Result<()>;
     fn finish(&mut self) -> Result<Arc<dyn Array>>;
 }
@@ -330,7 +330,7 @@ impl JsonResultAppender for DecimalAppender {
     }
 }
 
-pub struct AthenaBatchReader {
+pub(crate) struct AthenaBatchReader {
     client: Client,
     query_id: String,
     rt_handle: Handle,
@@ -342,7 +342,7 @@ pub struct AthenaBatchReader {
 }
 
 impl AthenaBatchReader {
-    pub fn try_new(client: Client, query_id: String, rt_handle: Handle) -> Result<Self> {
+    pub(crate) fn try_new(client: Client, query_id: String, rt_handle: Handle) -> Result<Self> {
         let client_clone = client.clone();
         let query_id_clone = query_id.clone();
 
@@ -540,13 +540,13 @@ impl RecordBatchReader for AthenaBatchReader {
     }
 }
 
-pub struct SingleBatchReader {
+pub(crate) struct SingleBatchReader {
     batch: Option<RecordBatch>,
     schema: SchemaRef,
 }
 
 impl SingleBatchReader {
-    pub fn new(batch: RecordBatch) -> Self {
+    pub(crate) fn new(batch: RecordBatch) -> Self {
         let schema = batch.schema();
         Self {
             batch: Some(batch),

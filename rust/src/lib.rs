@@ -11,4 +11,4 @@ mod statement;
 
 use adbc_ffi::export_driver;
 
-export_driver!(AdbcDriverAthenaInit, driver::AdbcDriver);
+export_driver!(AdbcDriverAthenaInit, driver::AthenaDriver);

@@ -12,7 +12,7 @@ use tokio::runtime::Handle;
 
 /// A RecordBatchReader that lazily downloads and reads Parquet files written by
 /// an Athena UNLOAD query.
-pub struct AthenaParquetReader {
+pub(crate) struct AthenaParquetReader {
     s3_client: aws_sdk_s3::Client,
     rt_handle: Handle,
     schema: SchemaRef,
@@ -28,7 +28,7 @@ pub struct AthenaParquetReader {
 impl AthenaParquetReader {
     /// Create a new reader by listing Parquet files under the given S3 prefix.
     /// Reads the schema from the first file.
-    pub fn try_new(
+    pub(crate) fn try_new(
         s3_client: aws_sdk_s3::Client,
         rt_handle: Handle,
         bucket: String,

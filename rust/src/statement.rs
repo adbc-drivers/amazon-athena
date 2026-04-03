@@ -13,7 +13,7 @@ use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
 use tokio::runtime::Handle;
 
-pub struct AdbcStatement {
+pub struct AthenaStatement {
     pub(crate) client: Client,
     pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) rt_handle: Handle,
@@ -173,7 +173,7 @@ impl RecordBatchReader for ExecuteResult {
     }
 }
 
-impl AdbcStatement {
+impl AthenaStatement {
     fn execute_unload(&self, query: &str) -> Result<ExecuteResult> {
         let output_location = self.output_location.as_ref().ok_or_else(|| {
             ErrorHelper::invalid_state()
@@ -426,7 +426,7 @@ impl AdbcStatement {
     }
 }
 
-impl Statement for AdbcStatement {
+impl Statement for AthenaStatement {
     fn bind(&mut self, batch: arrow_array::RecordBatch) -> Result<()> {
         let reader = Box::new(crate::batch_reader::SingleBatchReader::new(batch));
         self.bind_stream = Some(reader);
@@ -538,7 +538,7 @@ impl Statement for AdbcStatement {
     }
 }
 
-impl Optionable for AdbcStatement {
+impl Optionable for AthenaStatement {
     type Option = OptionStatement;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {

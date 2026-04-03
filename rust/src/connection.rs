@@ -2,7 +2,7 @@
 
 use crate::batch_reader::SingleBatchReader;
 use crate::error::ErrorHelper;
-use crate::statement::AdbcStatement;
+use crate::statement::AthenaStatement;
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
 use adbc_core::{Connection, Optionable};
@@ -14,18 +14,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-pub struct AdbcConnection {
+pub struct AthenaConnection {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) client: Client,
     pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) output_location: Option<String>,
 }
 
-impl Connection for AdbcConnection {
-    type StatementType = AdbcStatement;
+impl Connection for AthenaConnection {
+    type StatementType = AthenaStatement;
 
     fn new_statement(&mut self) -> Result<Self::StatementType> {
-        Ok(AdbcStatement {
+        Ok(AthenaStatement {
             client: self.client.clone(),
             s3_client: self.s3_client.clone(),
             rt_handle: self.rt.handle().clone(),
@@ -109,10 +109,10 @@ impl Connection for AdbcConnection {
         table_type: Option<Vec<&str>>,
         column_name: Option<&str>,
     ) -> Result<impl RecordBatchReader + Send> {
-        let inner = crate::get_objects::AthenaGetObjects {
-            client: self.client.clone(),
-            rt_handle: self.rt.handle().clone(),
-        };
+        let inner = crate::get_objects::AthenaGetObjects::new(
+            self.client.clone(),
+            self.rt.handle().clone(),
+        );
         Ok(driverbase::get_objects::get_objects(
             inner,
             depth,
@@ -189,7 +189,7 @@ impl Connection for AdbcConnection {
     }
 }
 
-impl Optionable for AdbcConnection {
+impl Optionable for AthenaConnection {
     type Option = OptionConnection;
 
     fn set_option(&mut self, key: Self::Option, _value: OptionValue) -> Result<()> {
