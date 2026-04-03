@@ -2,41 +2,31 @@
 
 use crate::batch_reader::SingleBatchReader;
 use crate::error::ErrorHelper;
+use crate::state::AthenaState;
 use crate::statement::AthenaStatement;
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
 use adbc_core::{Connection, Optionable};
 use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
-use aws_sdk_athena::Client;
 use driverbase::error::ErrorHelper as _;
 use std::collections::HashSet;
-use std::sync::Arc;
-use tokio::runtime::Runtime;
 
 pub struct AthenaConnection {
-    pub(crate) rt: Arc<Runtime>,
-    pub(crate) client: Client,
-    pub(crate) s3_client: aws_sdk_s3::Client,
-    pub(crate) output_location: Option<String>,
+    state: AthenaState,
+}
+
+impl AthenaConnection {
+    pub(crate) fn new(state: AthenaState) -> Self {
+        Self { state }
+    }
 }
 
 impl Connection for AthenaConnection {
     type StatementType = AthenaStatement;
 
     fn new_statement(&mut self) -> Result<Self::StatementType> {
-        Ok(AthenaStatement {
-            client: self.client.clone(),
-            s3_client: self.s3_client.clone(),
-            rt_handle: self.rt.handle().clone(),
-            query: None,
-            output_location: self.output_location.clone(),
-            unload_select: false,
-            ingest_state: Default::default(),
-            ingest_location: None,
-            ingest_staging_location: None,
-            bind_stream: None,
-        })
+        Ok(AthenaStatement::new(self.state.clone()))
     }
 
     fn cancel(&mut self) -> Result<()> {
@@ -47,9 +37,11 @@ impl Connection for AthenaConnection {
 
     fn get_info(&self, codes: Option<HashSet<InfoCode>>) -> Result<impl RecordBatchReader + Send> {
         let vendor_version = self
+            .state
             .rt
             .block_on(async {
-                self.client
+                self.state
+                    .client
                     .get_work_group()
                     .work_group("primary")
                     .send()
@@ -110,8 +102,8 @@ impl Connection for AthenaConnection {
         column_name: Option<&str>,
     ) -> Result<impl RecordBatchReader + Send> {
         let inner = crate::get_objects::AthenaGetObjects::new(
-            self.client.clone(),
-            self.rt.handle().clone(),
+            self.state.client.clone(),
+            self.state.rt.handle().clone(),
         );
         Ok(driverbase::get_objects::get_objects(
             inner,
