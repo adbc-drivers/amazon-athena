@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
-use crate::connection::AdbcConnection;
+use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
@@ -9,17 +9,18 @@ use driverbase::error::ErrorHelper as _;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-pub struct AdbcDatabase {
-    pub(crate) output_location: Option<String>,
-    pub(crate) aws_region: Option<String>,
-    pub(crate) aws_profile: Option<String>,
-    pub(crate) aws_access_key_id: Option<String>,
-    pub(crate) aws_secret_access_key: Option<String>,
-    pub(crate) aws_session_token: Option<String>,
+#[derive(Default)]
+pub struct AthenaDatabase {
+    output_location: Option<String>,
+    aws_region: Option<String>,
+    aws_profile: Option<String>,
+    aws_access_key_id: Option<String>,
+    aws_secret_access_key: Option<String>,
+    aws_session_token: Option<String>,
 }
 
-impl Database for AdbcDatabase {
-    type ConnectionType = AdbcConnection;
+impl Database for AthenaDatabase {
+    type ConnectionType = AthenaConnection;
 
     fn new_connection(&self) -> Result<Self::ConnectionType> {
         self.new_connection_with_opts(vec![])
@@ -80,7 +81,7 @@ impl Database for AdbcDatabase {
             Ok::<_, Error>((athena_client, s3_client))
         })?;
 
-        Ok(AdbcConnection {
+        Ok(AthenaConnection {
             rt: Arc::new(rt),
             client: athena_client,
             s3_client,
@@ -89,7 +90,7 @@ impl Database for AdbcDatabase {
     }
 }
 
-impl Optionable for AdbcDatabase {
+impl Optionable for AthenaDatabase {
     type Option = OptionDatabase;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
