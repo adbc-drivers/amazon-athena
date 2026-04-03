@@ -2,6 +2,7 @@
 
 use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
+use crate::state::AthenaState;
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
@@ -42,6 +43,7 @@ impl Database for AthenaDatabase {
         let aws_access_key_id = self.aws_access_key_id.clone();
         let aws_secret_access_key = self.aws_secret_access_key.clone();
         let aws_session_token = self.aws_session_token.clone();
+        let output_location = self.output_location.clone();
 
         let (athena_client, s3_client) = rt.block_on(async {
             let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest());
@@ -81,12 +83,13 @@ impl Database for AthenaDatabase {
             Ok::<_, Error>((athena_client, s3_client))
         })?;
 
-        Ok(AthenaConnection {
+        let state = AthenaState {
             rt: Arc::new(rt),
             client: athena_client,
             s3_client,
-            output_location: self.output_location.clone(),
-        })
+            output_location,
+        };
+        Ok(AthenaConnection::new(state))
     }
 }
 

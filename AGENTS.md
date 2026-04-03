@@ -63,6 +63,13 @@ with subsequent if statements should just use an actual `match`.
 
 ---
 
+Do not commit or stage files unless explicitly requested. Even if you do,
+explicitly add files and do not commit or stage temporary files or other files
+that happen to be in the repository. Also, make sure you stage the files
+before running pre-commit.
+
+---
+
 Athena has two SQL parsers with **different identifier quoting rules**:
 
 - **DDL (Hive SQL)** — `CREATE TABLE`, `DROP TABLE`, etc.: use **backticks** (`` ` ``).

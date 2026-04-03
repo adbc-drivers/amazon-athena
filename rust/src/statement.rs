@@ -3,6 +3,7 @@
 use crate::batch_reader::AthenaBatchReader;
 use crate::error::ErrorHelper;
 use crate::parquet_reader::AthenaParquetReader;
+use crate::state::AthenaState;
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
@@ -11,19 +12,29 @@ use arrow_schema::{ArrowError, Schema, SchemaRef};
 use aws_sdk_athena::Client;
 use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
-use tokio::runtime::Handle;
 
 pub struct AthenaStatement {
-    pub(crate) client: Client,
-    pub(crate) s3_client: aws_sdk_s3::Client,
-    pub(crate) rt_handle: Handle,
-    pub(crate) query: Option<String>,
-    pub(crate) output_location: Option<String>,
-    pub(crate) unload_select: bool,
-    pub(crate) ingest_state: BulkIngestState<ErrorHelper>,
-    pub(crate) ingest_location: Option<String>,
-    pub(crate) ingest_staging_location: Option<String>,
-    pub(crate) bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
+    state: AthenaState,
+    query: Option<String>,
+    unload_select: bool,
+    ingest_state: BulkIngestState<ErrorHelper>,
+    ingest_location: Option<String>,
+    ingest_staging_location: Option<String>,
+    bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
+}
+
+impl AthenaStatement {
+    pub(crate) fn new(state: AthenaState) -> Self {
+        Self {
+            state,
+            query: None,
+            unload_select: false,
+            ingest_state: Default::default(),
+            ingest_location: None,
+            ingest_staging_location: None,
+            bind_stream: None,
+        }
+    }
 }
 
 /// Submit a query to Athena and poll until it completes.
@@ -175,7 +186,7 @@ impl RecordBatchReader for ExecuteResult {
 
 impl AthenaStatement {
     fn execute_unload(&self, query: &str) -> Result<ExecuteResult> {
-        let output_location = self.output_location.as_ref().ok_or_else(|| {
+        let output_location = self.state.output_location.as_ref().ok_or_else(|| {
             ErrorHelper::invalid_state()
                 .message("athena.output_location must be set to use athena.unload_select")
                 .to_adbc()
@@ -197,14 +208,16 @@ impl AthenaStatement {
             query, unload_s3_uri
         );
 
-        let client = self.client.clone();
-        let output_loc = self.output_location.clone();
-        self.rt_handle
+        let client = self.state.client.clone();
+        let output_loc = self.state.output_location.clone();
+        self.state
+            .rt
+            .handle()
             .block_on(submit_and_wait(&client, &output_loc, &unload_sql))?;
 
         let reader = AthenaParquetReader::try_new(
-            self.s3_client.clone(),
-            self.rt_handle.clone(),
+            self.state.s3_client.clone(),
+            self.state.rt.handle().clone(),
             bucket,
             unload_prefix,
         )?;
@@ -246,9 +259,9 @@ impl AthenaStatement {
         })?;
         let ingest_location = self.ingest_location.clone();
 
-        let client = self.client.clone();
-        let s3_client = self.s3_client.clone();
-        let output_location = self.output_location.clone();
+        let client = self.state.client.clone();
+        let s3_client = self.state.s3_client.clone();
+        let output_location = self.state.output_location.clone();
 
         let db_schema = self
             .ingest_state
@@ -261,7 +274,7 @@ impl AthenaStatement {
             .clone()
             .unwrap_or_else(|| "AwsDataCatalog".to_string());
 
-        self.rt_handle.block_on(async move {
+        self.state.rt.handle().block_on(async move {
             let mut resolved_mode = mode;
 
             match resolved_mode {
@@ -458,17 +471,19 @@ impl Statement for AthenaStatement {
         if should_unload {
             self.execute_unload(&query)
         } else {
-            let client = self.client.clone();
-            let output_location = self.output_location.clone();
+            let client = self.state.client.clone();
+            let output_location = self.state.output_location.clone();
 
-            let query_id =
-                self.rt_handle
-                    .block_on(submit_and_wait(&client, &output_location, &query))?;
+            let query_id = self.state.rt.handle().block_on(submit_and_wait(
+                &client,
+                &output_location,
+                &query,
+            ))?;
 
             Ok(ExecuteResult::Api(AthenaBatchReader::try_new(
-                self.client.clone(),
+                self.state.client.clone(),
                 query_id,
-                self.rt_handle.clone(),
+                self.state.rt.handle().clone(),
             )?))
         }
     }
@@ -488,10 +503,12 @@ impl Statement for AthenaStatement {
             })?
             .clone();
 
-        let client = self.client.clone();
-        let output_location = self.output_location.clone();
+        let client = self.state.client.clone();
+        let output_location = self.state.output_location.clone();
 
-        self.rt_handle
+        self.state
+            .rt
+            .handle()
             .block_on(submit_and_wait(&client, &output_location, &query))?;
         Ok(None)
     }
