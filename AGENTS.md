@@ -2,6 +2,11 @@
 
 # AGENTS.md
 
+Read @docs/DESIGN.md before exploring the source tree. It documents the
+module layout, object lifecycle, shared state design, and implemented
+options. The "Current Implementation" section at the top is the most
+useful starting point.
+
 ## General Guidelines
 
 Use the correct copyright header:
