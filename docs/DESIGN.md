@@ -1,6 +1,85 @@
 <!-- Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved. -->
 # ADBC Driver for Amazon Athena — Design Document
 
+## Current Implementation (read this first)
+
+### Module layout (`rust/src/`)
+
+| File | Purpose |
+|---|---|
+| `lib.rs` | Crate root; declares all private modules; calls `export_driver!` |
+| `driver.rs` | `AthenaDriver` — implements `adbc_core::Driver` |
+| `database.rs` | `AthenaDatabase` — implements `adbc_core::Database` |
+| `connection.rs` | `AthenaConnection` — implements `adbc_core::Connection` |
+| `statement.rs` | `AthenaStatement` — implements `adbc_core::Statement` |
+| `state.rs` | `AthenaState` — shared state cloned from connection into each statement |
+| `batch_reader.rs` | `AthenaBatchReader` (JSON API path) and `SingleBatchReader` |
+| `parquet_reader.rs` | `AthenaParquetReader` (UNLOAD / Parquet path) |
+| `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
+| `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
+
+All modules are private (`mod`, not `pub mod`). Only `AthenaDriver` is `pub`;
+everything else is `pub(crate)` at most.
+
+### Object lifecycle
+
+```
+AthenaDriver::new_database_with_opts()
+  → AthenaDatabase  (stores AWS credential options; no live connections yet)
+
+AthenaDatabase::new_connection_with_opts()
+  → builds AWS config, creates Athena + S3 SDK clients, tokio Runtime
+  → wraps in AthenaState { rt: Arc<Runtime>, client, s3_client, output_location }
+  → AthenaConnection { state: AthenaState }
+
+AthenaConnection::new_statement()
+  → AthenaStatement::new(state.clone())   // cheap: Arc + SDK client clones
+```
+
+`AthenaState` is the single source of truth for the shared runtime and AWS
+clients. Cloning is cheap: `Arc<Runtime>` shares the tokio runtime, and the
+SDK clients use internal `Arc`s that share the underlying HTTP connection pool.
+
+### Async / sync bridge
+
+Every async call is executed with `self.state.rt.handle().block_on(async { … })`.
+The runtime is created once per connection and shared via `Arc<Runtime>`.
+
+### Option handling
+
+`AthenaState::try_set_option(key: &str, value: &OptionValue) -> Result<bool>`
+and `try_get_option(key: &str) -> Option<Result<String>>` centralise handling
+for options that live on state (currently just `athena.output_location`).
+Connection and statement `Optionable` impls delegate to these methods first.
+Database uses the standalone `validate_output_location` from `state.rs`.
+
+### Implemented options
+
+| Option | Levels | Notes |
+|---|---|---|
+| `athena.output_location` | database, connection, statement | Must start with `s3://` |
+| `athena.aws.region` | database only | AWS region |
+| `athena.aws.profile` | database only | Named credentials profile |
+| `athena.aws.access_key_id` | database only | Explicit access key |
+| `athena.aws.secret_access_key` | database only | Explicit secret key |
+| `athena.aws.session_token` | database only | Session token |
+| `athena.unload_select` | statement | `"true"` / `"false"` |
+| `athena.ingest.location` | statement | Target table S3 location |
+| `athena.ingest.staging_location` | statement | Staging S3 location |
+
+### Validation tests (`rust/validation/`)
+
+Python-based, using `adbc_drivers_validation`. Run with `pixi run validate`.
+Key files:
+
+- `tests/conftest.py` — pytest fixtures and collection hooks
+- `tests/athena.py` — `AthenaQuirks` (driver-specific overrides, S3 locations)
+- `tests/test_aws_config.py` — authentication / credential tests
+- `tests/test_athena.py` — Athena-specific option tests (output_location)
+- `queries/` — `.txtcase` files with SQL + expected Arrow output
+
+---
+
 ## Overview
 
 Amazon Athena is a **serverless, interactive SQL query service** that analyzes data stored in Amazon S3 using a SQL engine based on Trino (formerly Presto). It is inherently relational in terms of its query interface — users write standard SQL and receive tabular results — so no additional relational modeling layer is needed. The primary non-standard aspect is its **asynchronous execution model**: queries are submitted and polled for completion, and results are materialized in S3 before being retrieved.
