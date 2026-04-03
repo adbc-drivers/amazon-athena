@@ -50,7 +50,7 @@ class AthenaQuirks(model.DriverQuirks):
             if name.endswith("_unload"):
                 continue
             statement = query.metadata().setup.statement
-            if statement and "athena.unload_select" in statement.options:
+            if statement and "athena.statement.execution_mode" in statement.options:
                 continue
 
             new_name = f"{name}_unload"
@@ -59,9 +59,9 @@ class AthenaQuirks(model.DriverQuirks):
                     "setup": {
                         "statement": {
                             "options": {
-                                "athena.unload_select": {
-                                    "apply": "true",
-                                    "revert": "false",
+                                "athena.statement.execution_mode": {
+                                    "apply": "unload_parquet",
+                                    "revert": "getqueryresults",
                                 }
                             }
                         }

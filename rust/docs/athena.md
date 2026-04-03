@@ -72,13 +72,16 @@ Note: The example above is for Python using the [adbc-driver-manager](https://py
   Required when using `athena.unload_select` and for all bulk ingest
   operations. Must start with `s3://`.
 
-``athena.unload_select``
-: Type: string (`"true"` or `"false"`). Default: `"false"`.
+``athena.statement.execution_mode``
+: Type: string (`"getqueryresults"` or `"unload_parquet"`). Default: `"getqueryresults"`.
 
-  When set to `"true"`, SELECT queries are executed via Athena's `UNLOAD`
-  statement, which writes results as Parquet files to S3 and then reads them
-  back. This provides better type fidelity for complex Athena types such as
-  arrays, maps, and structs. Requires `athena.output_location` to be set.
+  Controls how SELECT query results are retrieved. `"getqueryresults"` uses
+  the standard paginated `GetQueryResults` API. `"unload_parquet"` wraps
+  SELECT queries in an `UNLOAD` statement, writing results as Parquet files
+  to S3 and reading them back. The `unload_parquet` mode provides better type
+  fidelity for complex Athena types such as arrays, maps, and structs, but
+  requires `athena.output_location` to be set. Values are accepted
+  case-insensitively and stored in lowercase.
 
 ### Options Affecting AWS Authentication
 

@@ -3,7 +3,7 @@
 use crate::batch_reader::AthenaBatchReader;
 use crate::error::ErrorHelper;
 use crate::parquet_reader::AthenaParquetReader;
-use crate::state::AthenaState;
+use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
@@ -16,10 +16,7 @@ use driverbase::error::ErrorHelper as _;
 pub struct AthenaStatement {
     state: AthenaState,
     query: Option<String>,
-    unload_select: bool,
     ingest_state: BulkIngestState<ErrorHelper>,
-    ingest_location: Option<String>,
-    ingest_staging_location: Option<String>,
     bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
 }
 
@@ -28,10 +25,7 @@ impl AthenaStatement {
         Self {
             state,
             query: None,
-            unload_select: false,
             ingest_state: Default::default(),
-            ingest_location: None,
-            ingest_staging_location: None,
             bind_stream: None,
         }
     }
@@ -188,7 +182,7 @@ impl AthenaStatement {
     fn execute_unload(&self, query: &str) -> Result<ExecuteResult> {
         let output_location = self.state.output_location.as_ref().ok_or_else(|| {
             ErrorHelper::invalid_state()
-                .message("athena.output_location must be set to use athena.unload_select")
+                .message("athena.output_location must be set to use unload_parquet execution mode")
                 .to_adbc()
         })?;
 
@@ -252,12 +246,12 @@ impl AthenaStatement {
         // - For Create/Replace: parquet is uploaded to staging, then CTAS creates a
         //   managed table at ingest_location (managed tables support INSERT INTO).
         // - For Append: parquet is uploaded to staging, then INSERT INTO target.
-        let staging_location = self.ingest_staging_location.clone().ok_or_else(|| {
+        let staging_location = self.state.ingest_staging_location.clone().ok_or_else(|| {
             ErrorHelper::invalid_state()
                 .message("athena.ingest.staging_location not set")
                 .to_adbc()
         })?;
-        let ingest_location = self.ingest_location.clone();
+        let ingest_location = self.state.ingest_location.clone();
 
         let client = self.state.client.clone();
         let s3_client = self.state.s3_client.clone();
@@ -462,7 +456,7 @@ impl Statement for AthenaStatement {
             })?
             .clone();
 
-        let should_unload = self.unload_select
+        let should_unload = self.state.execution_mode == ExecutionMode::UnloadParquet
             && query
                 .trim_start()
                 .to_ascii_uppercase()
@@ -563,28 +557,6 @@ impl Optionable for AthenaStatement {
             if self.state.try_set_option(k.as_str(), &value)? {
                 return Ok(());
             }
-        }
-
-        match (&key, &value) {
-            (OptionStatement::Other(k), OptionValue::String(v))
-                if k.as_str() == "athena.ingest.location" =>
-            {
-                self.ingest_location = Some(v.clone());
-                return Ok(());
-            }
-            (OptionStatement::Other(k), OptionValue::String(v))
-                if k.as_str() == "athena.ingest.staging_location" =>
-            {
-                self.ingest_staging_location = Some(v.clone());
-                return Ok(());
-            }
-            (OptionStatement::Other(k), OptionValue::String(v))
-                if k.as_str() == "athena.unload_select" =>
-            {
-                self.unload_select = v == "true";
-                return Ok(());
-            }
-            _ => {}
         }
 
         if self

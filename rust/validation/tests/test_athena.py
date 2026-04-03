@@ -18,6 +18,11 @@ def pytest_generate_tests(metafunc) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# athena.output_location
+# ---------------------------------------------------------------------------
+
+
 def test_output_location_database(driver: model.DriverQuirks, driver_path: str) -> None:
     """athena.output_location set on the database should be retrievable."""
     location = "s3://example-bucket/prefix/"
@@ -69,3 +74,172 @@ def test_output_location_validation(
     params["athena.output_location"] = "not-s3://bucket/"
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
+
+
+@pytest.mark.parametrize(
+    "level,location",
+    [
+        ("database", "s3://example-bucket/ingest-db/"),
+        ("connection", "s3://example-bucket/ingest-conn/"),
+        ("statement", "s3://example-bucket/ingest-stmt/"),
+    ],
+)
+def test_ingest_location(
+    driver: model.DriverQuirks, driver_path: str, level: str, location: str
+) -> None:
+    """athena.ingest.location should be settable and retrievable at all levels."""
+    option = "athena.ingest.location"
+    if level == "database":
+        params = {**driver.setup.database, option: location}
+        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+            assert db.get_option(option) == location
+    elif level == "connection":
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                conn.set_options(**{option: location})
+                assert conn.get_option(option) == location
+    else:
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                    stmt.set_options(**{option: location})
+                    assert stmt.get_option(option) == location
+
+
+def test_ingest_location_validation(
+    driver: model.DriverQuirks, driver_path: str
+) -> None:
+    """Setting athena.ingest.location to a non-s3:// value should fail."""
+    with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path,
+            **driver.setup.database,
+            **{"athena.ingest.location": "not-s3://bucket/"},
+        )
+
+
+@pytest.mark.parametrize(
+    "level,location",
+    [
+        ("database", "s3://example-bucket/staging-db/"),
+        ("connection", "s3://example-bucket/staging-conn/"),
+        ("statement", "s3://example-bucket/staging-stmt/"),
+    ],
+)
+def test_ingest_staging_location(
+    driver: model.DriverQuirks, driver_path: str, level: str, location: str
+) -> None:
+    """athena.ingest.staging_location should be settable and retrievable at all levels."""
+    option = "athena.ingest.staging_location"
+    if level == "database":
+        params = {**driver.setup.database, option: location}
+        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+            assert db.get_option(option) == location
+    elif level == "connection":
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                conn.set_options(**{option: location})
+                assert conn.get_option(option) == location
+    else:
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                    stmt.set_options(**{option: location})
+                    assert stmt.get_option(option) == location
+
+
+def test_ingest_staging_location_validation(
+    driver: model.DriverQuirks, driver_path: str
+) -> None:
+    """Setting athena.ingest.staging_location to a non-s3:// value should fail."""
+    with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path,
+            **driver.setup.database,
+            **{"athena.ingest.staging_location": "not-s3://bucket/"},
+        )
+
+
+@pytest.mark.parametrize(
+    "level,mode",
+    [
+        ("database", "getqueryresults"),
+        ("database", "unload_parquet"),
+        ("connection", "getqueryresults"),
+        ("connection", "unload_parquet"),
+        ("statement", "getqueryresults"),
+        ("statement", "unload_parquet"),
+    ],
+)
+def test_execution_mode(
+    driver: model.DriverQuirks, driver_path: str, level: str, mode: str
+) -> None:
+    """athena.statement.execution_mode should be settable and retrievable at all levels."""
+    option = "athena.statement.execution_mode"
+    if level == "database":
+        params = {**driver.setup.database, option: mode}
+        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+            assert db.get_option(option) == mode
+    elif level == "connection":
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                conn.set_options(**{option: mode})
+                assert conn.get_option(option) == mode
+    else:
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                    stmt.set_options(**{option: mode})
+                    assert stmt.get_option(option) == mode
+
+
+@pytest.mark.parametrize(
+    "mode", ["GETQUERYRESULTS", "UNLOAD_PARQUET", "GetQueryResults"]
+)
+def test_execution_mode_case_insensitive(
+    driver: model.DriverQuirks, driver_path: str, mode: str
+) -> None:
+    """athena.statement.execution_mode values should be accepted case-insensitively."""
+    option = "athena.statement.execution_mode"
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                stmt.set_options(**{option: mode})
+                got = stmt.get_option(option)
+                assert got == mode.lower()
+
+
+def test_execution_mode_invalid(driver: model.DriverQuirks, driver_path: str) -> None:
+    """Setting athena.statement.execution_mode to an unknown value should fail."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                with pytest.raises(adbc_driver_manager.ProgrammingError):
+                    stmt.set_options(**{"athena.statement.execution_mode": "true"})
+
+
+def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) -> None:
+    """The default athena.statement.execution_mode should be getqueryresults."""
+    option = "athena.statement.execution_mode"
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                assert stmt.get_option(option) == "getqueryresults"
