@@ -258,7 +258,9 @@ def test_workgroup_default(driver: model.DriverQuirks, driver_path: str) -> None
         assert db.get_option("athena.workgroup") == "primary"
 
 
-def test_workgroup_set_on_database(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_workgroup_set_on_database(
+    driver: model.DriverQuirks, driver_path: str
+) -> None:
     """athena.workgroup set on the database should be readable from db and connection."""
     params = {**driver.setup.database, "athena.workgroup": "my-workgroup"}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
