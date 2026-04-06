@@ -75,13 +75,21 @@ Note: The example above is for Python using the [adbc-driver-manager](https://py
 ``athena.statement.execution_mode``
 : Type: string (`"getqueryresults"` or `"unload_parquet"`). Default: `"getqueryresults"`.
 
-  Controls how SELECT query results are retrieved. `"getqueryresults"` uses
-  the standard paginated `GetQueryResults` API. `"unload_parquet"` wraps
-  SELECT queries in an `UNLOAD` statement, writing results as Parquet files
-  to S3 and reading them back. The `unload_parquet` mode provides better type
-  fidelity for complex Athena types such as arrays, maps, and structs, but
-  requires `athena.output_location` to be set. Values are accepted
-  case-insensitively and stored in lowercase.
+  Controls how SELECT query results are retrieved. `getqueryresults` uses the
+  standard paginated `GetQueryResults` API. `unload_parquet` wraps SELECT
+  queries in an `UNLOAD` statement, writing results as Parquet files to S3 and
+  reading them back. Values are case-insensitive.
+
+  `unload_parquet` provides better support for nested types (e.g. arrays,
+  maps, and structs), but requires `athena.output_location` to be set. It only
+  applies to queries beginning with `SELECT` (case-insensitive), but this
+  detection is not aware of actual SQL syntax and may get things
+  wrong. Additionally, certain types (TIME, TIMESTAMP WITH TIME ZONE) are not
+  properly supported by Athena and UNLOAD.
+
+  `getqueryresults` tends to be very slow and is not recommended for more than
+  a few thousand rows of data. It cannot query nested types, however it does
+  properly handle TIME and TIMESTAMP WITH TIME ZONE.
 
 ### Options Affecting AWS Authentication
 
