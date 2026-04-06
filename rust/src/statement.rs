@@ -18,6 +18,7 @@ pub struct AthenaStatement {
     query: Option<String>,
     ingest_state: BulkIngestState<ErrorHelper>,
     bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
+    last_execution_mode: Option<ExecutionMode>,
 }
 
 impl AthenaStatement {
@@ -27,6 +28,7 @@ impl AthenaStatement {
             query: None,
             ingest_state: Default::default(),
             bind_stream: None,
+            last_execution_mode: None,
         }
     }
 }
@@ -486,11 +488,17 @@ impl Statement for AthenaStatement {
             })?
             .clone();
 
-        let should_unload = self.state.execution_mode == ExecutionMode::UnloadParquet
-            && query
-                .trim_start()
-                .to_ascii_uppercase()
-                .starts_with("SELECT");
+        let trimmed_upper = query.trim_start().to_ascii_uppercase();
+        let is_select_query = trimmed_upper.starts_with("SELECT")
+            || (trimmed_upper.starts_with("WITH") && trimmed_upper.contains("SELECT"));
+        let should_unload =
+            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query;
+
+        self.last_execution_mode = Some(if should_unload {
+            ExecutionMode::UnloadParquet
+        } else {
+            ExecutionMode::GetQueryResults
+        });
 
         if should_unload {
             self.execute_unload(&query)
@@ -605,6 +613,15 @@ impl Optionable for AthenaStatement {
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
         match &key {
+            OptionStatement::Other(k) if k.as_str() == "athena.statement.last_execution_mode" => {
+                match &self.last_execution_mode {
+                    Some(ExecutionMode::GetQueryResults) => Ok("getqueryresults".to_string()),
+                    Some(ExecutionMode::UnloadParquet) => Ok("unload_parquet".to_string()),
+                    None => Err(ErrorHelper::invalid_state()
+                        .message("no query has been executed yet")
+                        .to_adbc()),
+                }
+            }
             OptionStatement::Other(k) => self
                 .state
                 .try_get_option(k.as_str())
