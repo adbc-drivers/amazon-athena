@@ -36,6 +36,7 @@ impl AthenaStatement {
 async fn submit_and_wait(
     client: &Client,
     output_location: &Option<String>,
+    workgroup: &str,
     query: &str,
 ) -> Result<String> {
     let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
@@ -50,6 +51,7 @@ async fn submit_and_wait(
     let start_resp = client
         .start_query_execution()
         .query_string(query)
+        .work_group(workgroup)
         .result_configuration(result_config_builder.build())
         .send()
         .await
@@ -229,10 +231,12 @@ impl AthenaStatement {
 
         let client = self.state.client.clone();
         let output_loc = self.state.output_location.clone();
-        self.state
-            .rt
-            .handle()
-            .block_on(submit_and_wait(&client, &output_loc, &unload_sql))?;
+        self.state.rt.handle().block_on(submit_and_wait(
+            &client,
+            &output_loc,
+            &self.state.workgroup,
+            &unload_sql,
+        ))?;
 
         let reader = AthenaParquetReader::try_new(
             self.state.s3_client.clone(),
@@ -281,6 +285,7 @@ impl AthenaStatement {
         let client = self.state.client.clone();
         let s3_client = self.state.s3_client.clone();
         let output_location = self.state.output_location.clone();
+        let workgroup = self.state.workgroup.clone();
 
         let db_schema = self
             .ingest_state
@@ -315,7 +320,7 @@ impl AthenaStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &output_location, &drop_sql).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &drop_sql).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -402,7 +407,7 @@ impl AthenaStatement {
                 staging_bucket,
                 staging_key_prefix
             );
-            submit_and_wait(&client, &output_location, &create_staging_sql).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &create_staging_sql).await?;
 
             match resolved_mode {
                 IngestMode::Create => {
@@ -428,7 +433,7 @@ impl AthenaStatement {
                         "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
                         table_name, final_bucket, final_prefix, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &ctas_sql).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &ctas_sql).await?;
                 }
                 IngestMode::Append => {
                     // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
@@ -437,7 +442,7 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &insert_sql).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &insert_sql).await?;
                 }
                 _ => unreachable!("CreateAppend and Replace are resolved above"),
             }
@@ -445,7 +450,7 @@ impl AthenaStatement {
             // Clean up the staging table and uploaded parquet file.
             let drop_staging_sql =
                 format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &output_location, &drop_staging_sql).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &drop_staging_sql).await?;
             let _ = s3_client
                 .delete_object()
                 .bucket(&staging_bucket)
@@ -496,6 +501,7 @@ impl Statement for AthenaStatement {
             let query_id = self.state.rt.handle().block_on(submit_and_wait(
                 &client,
                 &output_location,
+                &self.state.workgroup,
                 &query,
             ))?;
 
@@ -525,10 +531,12 @@ impl Statement for AthenaStatement {
         let client = self.state.client.clone();
         let output_location = self.state.output_location.clone();
 
-        self.state
-            .rt
-            .handle()
-            .block_on(submit_and_wait(&client, &output_location, &query))?;
+        self.state.rt.handle().block_on(submit_and_wait(
+            &client,
+            &output_location,
+            &self.state.workgroup,
+            &query,
+        ))?;
         Ok(None)
     }
 

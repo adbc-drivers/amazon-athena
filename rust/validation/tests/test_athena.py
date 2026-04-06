@@ -243,3 +243,40 @@ def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) ->
         with adbc_driver_manager.AdbcConnection(db) as conn:
             with adbc_driver_manager.AdbcStatement(conn) as stmt:
                 assert stmt.get_option(option) == "unload_parquet"
+
+
+# ---------------------------------------------------------------------------
+# athena.workgroup
+# ---------------------------------------------------------------------------
+
+
+def test_workgroup_default(driver: model.DriverQuirks, driver_path: str) -> None:
+    """The default athena.workgroup should be 'primary'."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        assert db.get_option("athena.workgroup") == "primary"
+
+
+def test_workgroup_set_on_database(
+    driver: model.DriverQuirks, driver_path: str
+) -> None:
+    """athena.workgroup set on the database should be readable from db and connection."""
+    params = {**driver.setup.database, "athena.workgroup": "my-workgroup"}
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        assert db.get_option("athena.workgroup") == "my-workgroup"
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            assert conn.get_option("athena.workgroup") == "my-workgroup"
+
+
+def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) -> None:
+    """athena.workgroup must not be settable on a connection or statement."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with pytest.raises(adbc_driver_manager.NotSupportedError):
+                conn.set_options(**{"athena.workgroup": "primary"})
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                with pytest.raises(adbc_driver_manager.NotSupportedError):
+                    stmt.set_options(**{"athena.workgroup": "primary"})

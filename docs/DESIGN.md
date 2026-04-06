@@ -64,6 +64,7 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.aws.secret_access_key` | database only | Explicit secret key |
 | `athena.aws.session_token` | database only | Session token |
 | `athena.statement.execution_mode` | database, connection, statement | `"getqueryresults"` (default) or `"unload_parquet"`; case-insensitive |
+| `athena.workgroup` | database only | Athena workgroup name; default `"primary"` |
 | `athena.ingest.location` | database, connection, statement | Target table S3 location; must start with `s3://` |
 | `athena.ingest.staging_location` | database, connection, statement | Staging S3 location; must start with `s3://` |
 

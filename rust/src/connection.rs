@@ -43,7 +43,7 @@ impl Connection for AthenaConnection {
                 self.state
                     .client
                     .get_work_group()
-                    .work_group("primary")
+                    .work_group(&self.state.workgroup)
                     .send()
                     .await
                     .ok()
