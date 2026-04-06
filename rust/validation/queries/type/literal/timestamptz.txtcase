@@ -1,24 +1,10 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
-
 // part: metadata
+
+# Athena UNLOAD does not support TIMESTAMP WITH TIME ZONE as a Hive type
+# (error: "Unsupported Hive type: timestamp(3) with time zone").
+# https://docs.aws.amazon.com/athena/latest/ug/data-types.html
+skip = "Athena UNLOAD does not support TIMESTAMP WITH TIME ZONE as a Hive type"
 
 [tags]
 sql-type-name = "TIMESTAMP WITH TIME ZONE"
-
-// part: query
-SELECT CAST('2023-05-15 13:45:30 UTC' AS TIMESTAMP WITH TIME ZONE) AS res
-
-// part: expected_schema
-{
-    "format": "+s",
-    "children": [
-        {
-            "name": "res",
-            "format": "tsm:UTC",
-            "flags": ["nullable"]
-        }
-    ]
-}
-
-// part: expected
-{"res": 1684158330000}

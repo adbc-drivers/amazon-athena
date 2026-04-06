@@ -235,11 +235,11 @@ def test_execution_mode_invalid(driver: model.DriverQuirks, driver_path: str) ->
 
 
 def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) -> None:
-    """The default athena.statement.execution_mode should be getqueryresults."""
+    """The default athena.statement.execution_mode should be unload_parquet."""
     option = "athena.statement.execution_mode"
     with adbc_driver_manager.AdbcDatabase(
         driver=driver_path, **driver.setup.database
     ) as db:
         with adbc_driver_manager.AdbcConnection(db) as conn:
             with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                assert stmt.get_option(option) == "getqueryresults"
+                assert stmt.get_option(option) == "unload_parquet"

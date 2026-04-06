@@ -9,6 +9,7 @@ use crate::state::{
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
+use aws_sdk_s3::config::IdentityCache;
 use driverbase::error::ErrorHelper as _;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -73,6 +74,14 @@ impl Database for AthenaDatabase {
                 );
                 builder = builder.credentials_provider(creds);
             }
+            // XXX: it seems getting credentials can be very slow, and leads
+            // to confusing errors:
+            // https://github.com/awslabs/aws-sdk-rust/issues/1118
+            builder = builder.identity_cache(
+                IdentityCache::lazy()
+                    .load_timeout(std::time::Duration::from_secs(30))
+                    .build(),
+            );
             let config = builder.load().await;
             let athena_client = aws_sdk_athena::Client::new(&config);
             let s3_client = aws_sdk_s3::Client::new(&config);

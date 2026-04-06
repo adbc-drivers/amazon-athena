@@ -1,8 +1,25 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 // part: metadata
 
+skip = "Athena UNLOAD does not support TIME as a Hive type"
+
 [tags]
 sql-type-name = "TIME"
 
 // part: query
-SELECT TIME '13:45:31.123456' AS res
+SELECT TIME '13:45:31.123' AS res
+
+// part: expected_schema
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "ttm",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+{"res": 49531123}

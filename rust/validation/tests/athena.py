@@ -47,27 +47,27 @@ class AthenaQuirks(model.DriverQuirks):
         for name, query in queries.items():
             if not name.startswith("type/select/"):
                 continue
-            if name.endswith("_unload"):
+            if name.endswith("_getqueryresults"):
                 continue
             statement = query.metadata().setup.statement
             if statement and "athena.statement.execution_mode" in statement.options:
                 continue
 
-            new_name = f"{name}_unload"
+            new_name = f"{name}_getqueryresults"
             metadata = [
                 {
                     "setup": {
                         "statement": {
                             "options": {
                                 "athena.statement.execution_mode": {
-                                    "apply": "unload_parquet",
-                                    "revert": "getqueryresults",
+                                    "apply": "getqueryresults",
+                                    "revert": "unload_parquet",
                                 }
                             }
                         }
                     },
                     "tags": {
-                        "variant": "UNLOAD WITH (format = 'PARQUET')",
+                        "variant": "GetQueryResults",
                     },
                 }
             ]
@@ -80,6 +80,11 @@ class AthenaQuirks(model.DriverQuirks):
 
         queries.update(new_queries)
         return model.QuerySet(queries=queries)
+
+    def query_override(self, context: str, default: str) -> str:
+        if context == "TestIngest.test_many_columns":
+            return default.replace("COUNT(*)", "COUNT(*) AS count")
+        return super().query_override(context, default)
 
     # Athena has two SQL parsers with different quoting rules:
     #   - DDL (Hive SQL): CREATE EXTERNAL TABLE, DROP TABLE → backtick-quoted
