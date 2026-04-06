@@ -81,6 +81,11 @@ class AthenaQuirks(model.DriverQuirks):
         queries.update(new_queries)
         return model.QuerySet(queries=queries)
 
+    def query_override(self, context: str, default: str) -> str:
+        if context == "TestIngest.test_many_columns":
+            return default.replace("COUNT(*)", "COUNT(*) AS count")
+        return super().query_override(context, default)
+
     # Athena has two SQL parsers with different quoting rules:
     #   - DDL (Hive SQL): CREATE EXTERNAL TABLE, DROP TABLE → backtick-quoted
     #   - DML (Trino SQL): SELECT, INSERT INTO, CTAS        → double-quoted (ANSI)
