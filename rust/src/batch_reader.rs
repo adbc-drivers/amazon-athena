@@ -12,6 +12,7 @@ use aws_sdk_athena::Client;
 use aws_sdk_athena::types::Datum;
 use driverbase::error::ErrorHelper as _;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::runtime::Handle;
 
 trait JsonResultAppender {
@@ -339,6 +340,7 @@ pub(crate) struct AthenaBatchReader {
     next_token: Option<String>,
     is_done: bool,
     skip_header: bool,
+    page: u32,
 }
 
 impl AthenaBatchReader {
@@ -435,6 +437,7 @@ impl AthenaBatchReader {
             next_token: None,
             is_done: false,
             skip_header: true,
+            page: 0,
         })
     }
 }
@@ -447,10 +450,18 @@ impl Iterator for AthenaBatchReader {
             return None;
         }
 
+        let span = tracing::debug_span!(
+            "athena.get_query_results",
+            query_id = %self.query_id,
+            page = self.page,
+        );
+        let _guard = span.enter();
+
         let client = self.client.clone();
         let query_id = self.query_id.clone();
         let next_token = self.next_token.clone();
 
+        let api_start = Instant::now();
         let resp_result = self.rt_handle.block_on(async move {
             let mut req = client
                 .get_query_results()
@@ -465,6 +476,10 @@ impl Iterator for AthenaBatchReader {
                 ArrowError::ExternalError(format!("get_query_results failed: {:?}", e).into())
             })
         });
+        tracing::debug!(
+            elapsed_ms = api_start.elapsed().as_millis(),
+            "api call complete"
+        );
 
         let resp = match resp_result {
             Ok(r) => r,
@@ -492,6 +507,7 @@ impl Iterator for AthenaBatchReader {
             self.skip_header = false;
         }
 
+        let process_start = Instant::now();
         let mut row_count = 0;
         for row in rows {
             row_count += 1;
@@ -504,6 +520,13 @@ impl Iterator for AthenaBatchReader {
                 }
             }
         }
+        tracing::debug!(
+            elapsed_ms = process_start.elapsed().as_millis(),
+            rows = row_count,
+            "batch processed",
+        );
+
+        self.page += 1;
 
         if row_count == 0 {
             if self.is_done {

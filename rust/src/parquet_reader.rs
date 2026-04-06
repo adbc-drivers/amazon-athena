@@ -8,6 +8,7 @@ use driverbase::error::ErrorHelper as _;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::runtime::Handle;
 
 /// A RecordBatchReader that lazily downloads and reads Parquet files written by
@@ -89,10 +90,21 @@ impl AthenaParquetReader {
             None => return Ok(None),
         };
 
+        let span = tracing::debug_span!("athena.download_parquet", key = %key);
+        let _guard = span.enter();
+
+        let download_start = Instant::now();
         let file_bytes = self
             .rt_handle
             .block_on(download_s3_object(&self.s3_client, &self.bucket, &key))
             .map_err(|e| ArrowError::ExternalError(format!("{e:?}").into()))?;
+
+        tracing::debug!(
+            key = %key,
+            bytes = file_bytes.len(),
+            elapsed_ms = download_start.elapsed().as_millis(),
+            "parquet file downloaded",
+        );
 
         let reader = open_parquet_reader(bytes::Bytes::from(file_bytes), &self.schema)
             .map_err(|e| ArrowError::ExternalError(format!("{e:?}").into()))?;

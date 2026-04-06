@@ -38,11 +38,15 @@ async fn submit_and_wait(
     output_location: &Option<String>,
     query: &str,
 ) -> Result<String> {
+    let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
+    let _guard = span.enter();
+
     let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
     if let Some(loc) = output_location {
         result_config_builder = result_config_builder.output_location(loc);
     }
 
+    let submit_start = std::time::Instant::now();
     let start_resp = client
         .start_query_execution()
         .query_string(query)
@@ -66,7 +70,14 @@ async fn submit_and_wait(
         })?
         .to_string();
 
+    span.record("query_id", &query_id);
+    tracing::debug!(
+        elapsed_ms = submit_start.elapsed().as_millis(),
+        "query submitted",
+    );
+
     let mut backoff = Backoff::new(100, 10000, 1.5);
+    let mut poll_count: u32 = 0;
     loop {
         let status_resp = client
             .get_query_execution()
@@ -101,8 +112,22 @@ async fn submit_and_wait(
                 .to_adbc()
         })?;
 
+        tracing::trace!(
+            poll = poll_count,
+            state = ?state,
+            "poll response",
+        );
+        poll_count += 1;
+
         match state {
-            aws_sdk_athena::types::QueryExecutionState::Succeeded => return Ok(query_id),
+            aws_sdk_athena::types::QueryExecutionState::Succeeded => {
+                tracing::debug!(
+                    elapsed_ms = submit_start.elapsed().as_millis(),
+                    polls = poll_count,
+                    "query succeeded",
+                );
+                return Ok(query_id);
+            }
             aws_sdk_athena::types::QueryExecutionState::Failed => {
                 let reason = status.state_change_reason().unwrap_or("Unknown failure");
                 return Err(ErrorHelper::internal(driverbase::location!())

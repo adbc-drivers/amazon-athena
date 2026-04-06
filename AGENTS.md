@@ -98,6 +98,9 @@ From the `rust` subdirectory:
 pixi run make
 ```
 
+You can use `cargo build` to check if it compiles and if there are warnings,
+but you must `pixi run make` before running tests.
+
 ## Testing: Validation Suite
 
 Read the guidance here:
