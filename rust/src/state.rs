@@ -31,6 +31,7 @@ pub(crate) struct AthenaState {
     pub(crate) ingest_location: Option<String>,
     pub(crate) ingest_staging_location: Option<String>,
     pub(crate) execution_mode: ExecutionMode,
+    pub(crate) workgroup: String,
 }
 
 /// Validate an S3 URI for a named option.
@@ -106,6 +107,7 @@ impl AthenaState {
                 ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
                 ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
             })),
+            "athena.workgroup" => Some(Ok(self.workgroup.clone())),
             _ => None,
         }
     }

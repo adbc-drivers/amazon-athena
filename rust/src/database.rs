@@ -14,7 +14,6 @@ use driverbase::error::ErrorHelper as _;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-#[derive(Default)]
 pub struct AthenaDatabase {
     output_location: Option<String>,
     ingest_location: Option<String>,
@@ -25,6 +24,24 @@ pub struct AthenaDatabase {
     aws_access_key_id: Option<String>,
     aws_secret_access_key: Option<String>,
     aws_session_token: Option<String>,
+    workgroup: String,
+}
+
+impl Default for AthenaDatabase {
+    fn default() -> Self {
+        Self {
+            output_location: None,
+            ingest_location: None,
+            ingest_staging_location: None,
+            execution_mode: ExecutionMode::default(),
+            aws_region: None,
+            aws_profile: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            workgroup: "primary".to_string(),
+        }
+    }
 }
 
 impl Database for AthenaDatabase {
@@ -54,6 +71,7 @@ impl Database for AthenaDatabase {
         let ingest_location = self.ingest_location.clone();
         let ingest_staging_location = self.ingest_staging_location.clone();
         let execution_mode = self.execution_mode.clone();
+        let workgroup = self.workgroup.clone();
 
         let (athena_client, s3_client) = rt.block_on(async {
             let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest());
@@ -109,6 +127,7 @@ impl Database for AthenaDatabase {
             ingest_location,
             ingest_staging_location,
             execution_mode,
+            workgroup,
         };
         Ok(AthenaConnection::new(state))
     }
@@ -167,6 +186,11 @@ impl Optionable for AthenaDatabase {
                 self.aws_session_token = Some(v.to_string());
                 Ok(())
             }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.workgroup" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.workgroup = v.to_string();
+                Ok(())
+            }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
         }
     }
@@ -190,6 +214,7 @@ impl Optionable for AthenaDatabase {
                     ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
                     ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
                 }),
+                "athena.workgroup" => Ok(self.workgroup.clone()),
                 _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
             },
             _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
