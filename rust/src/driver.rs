@@ -19,6 +19,7 @@ impl Driver for AthenaDriver {
         &mut self,
         opts: impl IntoIterator<Item = (OptionDatabase, OptionValue)>,
     ) -> Result<Self::DatabaseType> {
+        crate::init_tracing();
         let mut db = AthenaDatabase::default();
         for (key, value) in opts {
             use adbc_core::Optionable;
