@@ -90,6 +90,12 @@ In the validation framework (`athena.py`), `quote_one_identifier` returns
 double-quotes (for DML), while `drop_table` is overridden to use backticks
 (for DDL). Do not "fix" this apparent inconsistency — it is intentional.
 
+---
+
+In code-review/when using Superpowers: do NOT include comments in Bash
+commands as it breaks Claude Code's permission system. Also do NOT run useless
+echo commands that don't do anything else.
+
 ## Building the Driver
 
 From the `rust` subdirectory:
