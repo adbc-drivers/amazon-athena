@@ -4,6 +4,8 @@ use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use adbc_core::options::OptionValue;
 use driverbase::error::ErrorHelper as _;
+use object_store::ObjectStore;
+use object_store::aws::AmazonS3Builder;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
@@ -26,12 +28,19 @@ pub(crate) enum ExecutionMode {
 pub(crate) struct AthenaState {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) client: aws_sdk_athena::Client,
+    // TODO (Approach C): consolidate all S3 operations onto ObjectStore,
+    // eliminating aws_sdk_s3::Client from AthenaState entirely.
     pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) output_location: Option<String>,
     pub(crate) ingest_location: Option<String>,
     pub(crate) ingest_staging_location: Option<String>,
     pub(crate) execution_mode: ExecutionMode,
     pub(crate) workgroup: String,
+    // Credential fields used by build_object_store:
+    pub(crate) aws_region: Option<String>,
+    pub(crate) aws_access_key_id: Option<String>,
+    pub(crate) aws_secret_access_key: Option<String>,
+    pub(crate) aws_session_token: Option<String>,
 }
 
 /// Validate an S3 URI for a named option.
@@ -110,5 +119,37 @@ impl AthenaState {
             "athena.workgroup" => Some(Ok(self.workgroup.clone())),
             _ => None,
         }
+    }
+
+    /// Build an ObjectStore for the given S3 bucket, starting from environment
+    /// variables and applying any explicitly configured credential options on top.
+    ///
+    /// Note: `athena.aws.profile` is not forwarded here because `object_store` 0.11's
+    /// `AmazonS3Builder` has no named-profile API. When no explicit credentials are set,
+    /// `from_env()` still honours the `AWS_PROFILE` environment variable.
+    pub(crate) fn build_object_store(
+        &self,
+        bucket: &str,
+    ) -> Result<Arc<dyn ObjectStore>> {
+        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        if let Some(region) = &self.aws_region {
+            builder = builder.with_region(region);
+        }
+        if let Some(key_id) = &self.aws_access_key_id {
+            builder = builder.with_access_key_id(key_id);
+        }
+        if let Some(secret) = &self.aws_secret_access_key {
+            builder = builder.with_secret_access_key(secret);
+        }
+        if let Some(token) = &self.aws_session_token {
+            builder = builder.with_token(token);
+        }
+        let store = builder.build().map_err(|e| {
+            ErrorHelper::io()
+                .context("build S3 object store")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+        Ok(Arc::new(store))
     }
 }

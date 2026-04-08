@@ -185,6 +185,10 @@ impl Database for AthenaDatabase {
             ingest_staging_location,
             execution_mode,
             workgroup,
+            aws_region: self.aws_region.clone(),
+            aws_access_key_id: self.aws_access_key_id.clone(),
+            aws_secret_access_key: self.aws_secret_access_key.clone(),
+            aws_session_token: self.aws_session_token.clone(),
         };
         Ok(AthenaConnection::new(state))
     }
