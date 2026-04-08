@@ -233,7 +233,6 @@ impl Worker {
             }
         };
 
-        let mut backoff = Backoff::new(10, 500, 2.0);
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 return false;
@@ -247,6 +246,7 @@ impl Worker {
                     return false;
                 }
                 Some(Ok(batch)) => {
+                    let mut backoff = Backoff::new(10, 500, 2.0);
                     let mut to_send = Ok(batch);
                     loop {
                         if self.cancelled.load(Ordering::Relaxed) {
@@ -304,6 +304,7 @@ async fn list_parquet_metas(
     let prefix_path = Path::from(prefix);
     store
         .list(Some(&prefix_path))
+        .try_filter(|m| futures::future::ready(m.location.extension() == Some("parquet")))
         .try_collect::<Vec<_>>()
         .await
         .map_err(|e| {

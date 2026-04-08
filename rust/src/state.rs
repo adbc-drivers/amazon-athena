@@ -124,13 +124,10 @@ impl AthenaState {
     /// Build an ObjectStore for the given S3 bucket, starting from environment
     /// variables and applying any explicitly configured credential options on top.
     ///
-    /// Note: `athena.aws.profile` is not forwarded here because `object_store` 0.11's
+    /// Note: `athena.aws.profile` is not forwarded here because `object_store` 0.12's
     /// `AmazonS3Builder` has no named-profile API. When no explicit credentials are set,
     /// `from_env()` still honours the `AWS_PROFILE` environment variable.
-    pub(crate) fn build_object_store(
-        &self,
-        bucket: &str,
-    ) -> Result<Arc<dyn ObjectStore>> {
+    pub(crate) fn build_object_store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
         if let Some(region) = &self.aws_region {
             builder = builder.with_region(region);
