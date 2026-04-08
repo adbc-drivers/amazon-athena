@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
+mod backoff;
 mod batch_reader;
 mod connection;
 mod database;
