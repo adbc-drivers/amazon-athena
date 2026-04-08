@@ -47,8 +47,7 @@ impl AthenaParquetReader {
         rt_handle: Handle,
         prefix: &str,
     ) -> Result<Self> {
-        let object_metas =
-            rt_handle.block_on(list_parquet_metas(Arc::clone(&store), prefix))?;
+        let object_metas = rt_handle.block_on(list_parquet_metas(Arc::clone(&store), prefix))?;
 
         if object_metas.is_empty() {
             return Err(ErrorHelper::io()
@@ -64,8 +63,9 @@ impl AthenaParquetReader {
         // timestamp fields to millisecond precision (Athena's actual precision).
         let schema = rt_handle.block_on(async {
             let first_meta = &object_metas[0];
-            let first_reader = ParquetObjectReader::new(Arc::clone(&store), first_meta.location.clone())
-                .with_file_size(first_meta.size as u64);
+            let first_reader =
+                ParquetObjectReader::new(Arc::clone(&store), first_meta.location.clone())
+                    .with_file_size(first_meta.size as u64);
             let builder: ParquetRecordBatchStreamBuilder<ParquetObjectReader> =
                 ParquetRecordBatchStreamBuilder::new(first_reader)
                     .await
@@ -312,4 +312,106 @@ async fn list_parquet_metas(
                 .message(format!("{e}"))
                 .to_adbc()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+
+    /// Serialize `batch` to Parquet bytes using default settings.
+    fn to_parquet_bytes(batch: &RecordBatch) -> Bytes {
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    fn make_batch(values: &[i32]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int32, false)]));
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(values.to_vec()))],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_single_file_roundtrip() {
+        let store = Arc::new(InMemory::new());
+        let batch = make_batch(&[1, 2, 3]);
+        let parquet_bytes = to_parquet_bytes(&batch);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            store
+                .put(&Path::from("prefix/part-0.parquet"), parquet_bytes.into())
+                .await
+                .unwrap();
+        });
+
+        let reader = AthenaParquetReader::try_new(store, rt.handle().clone(), "prefix/").unwrap();
+
+        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values(),
+            &[1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn test_multiple_files_all_read() {
+        let store = Arc::new(InMemory::new());
+        let batch_a = make_batch(&[10, 20]);
+        let batch_b = make_batch(&[30, 40, 50]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            store
+                .put(
+                    &Path::from("multi/part-0.parquet"),
+                    to_parquet_bytes(&batch_a).into(),
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    &Path::from("multi/part-1.parquet"),
+                    to_parquet_bytes(&batch_b).into(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let reader = AthenaParquetReader::try_new(store, rt.handle().clone(), "multi/").unwrap();
+
+        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 5);
+    }
+
+    #[test]
+    fn test_empty_prefix_returns_error() {
+        let store = Arc::new(InMemory::new());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let result = AthenaParquetReader::try_new(store, rt.handle().clone(), "empty/");
+
+        assert!(result.is_err());
+        let msg = format!("{:?}", result.err().unwrap());
+        assert!(msg.contains("no Parquet files found"));
+    }
 }
