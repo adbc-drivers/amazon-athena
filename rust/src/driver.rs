@@ -21,8 +21,16 @@ impl Driver for AthenaDriver {
     ) -> Result<Self::DatabaseType> {
         crate::init_tracing();
         let mut db = AthenaDatabase::default();
-        for (key, value) in opts {
-            use adbc_core::Optionable;
+        use adbc_core::Optionable;
+        // Apply the URI option first so that subsequent options can override
+        // individual fields it sets (e.g. athena.workgroup after a URI).
+        let (uri_opts, other_opts): (Vec<_>, Vec<_>) = opts
+            .into_iter()
+            .partition(|(k, _)| matches!(k, OptionDatabase::Uri));
+        for (key, value) in uri_opts {
+            db.set_option(key, value)?;
+        }
+        for (key, value) in other_opts {
             db.set_option(key, value)?;
         }
         Ok(db)

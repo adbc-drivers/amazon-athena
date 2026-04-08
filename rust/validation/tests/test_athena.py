@@ -283,6 +283,28 @@ def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) ->
                     stmt.set_options(**{"athena.workgroup": "primary"})
 
 
+def test_workgroup_set_via_uri(driver: model.DriverQuirks, driver_path: str) -> None:
+    """Setting the URI to athena://workgroup should set athena.workgroup."""
+    workgroup = "gha-integration-athena"
+    params = {**driver.setup.database, "uri": f"athena://{workgroup}"}
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        assert db.get_option("athena.workgroup") == workgroup
+
+
+def test_workgroup_option_overrides_uri(
+    driver: model.DriverQuirks, driver_path: str
+) -> None:
+    """An explicit athena.workgroup option should take precedence over the URI."""
+    workgroup = "gha-integration-athena"
+    params = {
+        **driver.setup.database,
+        "uri": "athena://some-other-workgroup",
+        "athena.workgroup": workgroup,
+    }
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        assert db.get_option("athena.workgroup") == workgroup
+
+
 def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None:
     with pytest.raises(
         adbc_driver_manager.ProgrammingError, match="could not validate workgroup"

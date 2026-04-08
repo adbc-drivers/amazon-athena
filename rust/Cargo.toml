@@ -24,6 +24,7 @@ tokio = { version = "1.50.0", features = ["rt", "macros", "rt-multi-thread", "ti
 uuid = { version = "1.23.0", features = ["v4"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+iref = "4.0.0"
 
 [lib]
 crate-type = ["lib", "cdylib"]
