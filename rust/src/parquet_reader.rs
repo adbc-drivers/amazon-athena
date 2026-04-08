@@ -4,6 +4,7 @@ use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use driverbase::error::ErrorHelper as _;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use std::collections::VecDeque;
@@ -118,14 +119,29 @@ impl AthenaParquetReader {
             return;
         }
 
-        // Delete files one by one to avoid builder API complexity.
         let _ = self.rt_handle.block_on(async {
-            for key in &self.all_keys {
+            // S3 DeleteObjects accepts at most 1000 keys per request.
+            for chunk in self.all_keys.chunks(1000) {
+                let objects: Vec<ObjectIdentifier> = chunk
+                    .iter()
+                    .filter_map(|key| ObjectIdentifier::builder().key(key).build().ok())
+                    .collect();
+                if objects.is_empty() {
+                    continue;
+                }
+                let delete = match Delete::builder()
+                    .set_objects(Some(objects))
+                    .quiet(true)
+                    .build()
+                {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
                 let _ = self
                     .s3_client
-                    .delete_object()
+                    .delete_objects()
                     .bucket(&self.bucket)
-                    .key(key)
+                    .delete(delete)
                     .send()
                     .await;
             }
