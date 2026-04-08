@@ -11,7 +11,7 @@ use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use aws_sdk_s3::config::IdentityCache;
 use driverbase::error::ErrorHelper as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 
 pub struct AthenaDatabase {
@@ -25,6 +25,7 @@ pub struct AthenaDatabase {
     aws_secret_access_key: Option<String>,
     aws_session_token: Option<String>,
     workgroup: String,
+    rt: Mutex<Option<Arc<Runtime>>>,
 }
 
 impl Default for AthenaDatabase {
@@ -40,6 +41,7 @@ impl Default for AthenaDatabase {
             aws_secret_access_key: None,
             aws_session_token: None,
             workgroup: "primary".to_string(),
+            rt: Mutex::new(None),
         }
     }
 }
@@ -55,12 +57,26 @@ impl Database for AthenaDatabase {
         &self,
         _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
     ) -> Result<Self::ConnectionType> {
-        let rt = Runtime::new().map_err(|e| {
-            ErrorHelper::internal(driverbase::location!())
-                .context("create tokio runtime")
-                .message(format!("{e}"))
-                .to_adbc()
-        })?;
+        let rt = {
+            let mut guard = self.rt.lock().map_err(|e| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("lock tokio runtime")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })?;
+            if guard.is_none() {
+                *guard = Some(Arc::new(Runtime::new().map_err(|e| {
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("create tokio runtime")
+                        .message(format!("{e}"))
+                        .to_adbc()
+                })?));
+            }
+            guard
+                .as_ref()
+                .expect("runtime was just initialised")
+                .clone()
+        };
 
         let aws_region = self.aws_region.clone();
         let aws_profile = self.aws_profile.clone();
@@ -129,7 +145,7 @@ impl Database for AthenaDatabase {
         })?;
 
         let state = AthenaState {
-            rt: Arc::new(rt),
+            rt,
             client: athena_client,
             s3_client,
             output_location,
