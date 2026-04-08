@@ -51,6 +51,42 @@ dbapi.connect(
 
 Note: The example above is for Python using the [adbc-driver-manager](https://pypi.org/project/adbc-driver-manager) package but the process will be similar for other driver managers.  See [adbc-quickstarts](https://github.com/columnar-tech/adbc-quickstarts).
 
+## Connection String Format
+
+Athena URI syntax:
+
+```
+athena://[Workgroup]
+```
+
+Components:
+
+- `Scheme`: `athena://` (required)
+- `Workgroup`: Athena workgroup name (optional, defaults to `primary`)
+
+Examples:
+
+- `athena://` (connects using the `primary` workgroup)
+- `athena://my-workgroup` (connects using `my-workgroup`)
+
+The URI sets the workgroup. All other connection options (AWS credentials,
+S3 locations, execution mode, etc.) must be supplied as separate driver
+options. Options provided alongside the URI take precedence over values
+derived from it — for example, setting both `athena://my-workgroup` and
+`athena.workgroup` will use the value from `athena.workgroup`.
+
+```python
+from adbc_driver_manager import dbapi
+
+dbapi.connect(
+  driver="athena",
+  uri="athena://my-workgroup",
+  db_kwargs={
+      "athena.output_location": "s3://my-example-bucket/"
+  }
+)
+```
+
 ## Feature & Type Support
 
 {{ features|safe }}

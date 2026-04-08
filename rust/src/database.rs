@@ -11,6 +11,7 @@ use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use aws_sdk_s3::config::IdentityCache;
 use driverbase::error::ErrorHelper as _;
+use iref::Uri;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 
@@ -43,6 +44,37 @@ impl Default for AthenaDatabase {
             workgroup: "primary".to_string(),
             rt: Mutex::new(None),
         }
+    }
+}
+
+/// Parse an ADBC URI of the form `athena://[workgroup]`.
+///
+/// Returns the workgroup name, defaulting to `"primary"` when the host is
+/// absent or empty.  Returns an error if the scheme is not `athena`.
+fn parse_uri(uri: &str) -> Result<String> {
+    let parsed = Uri::new(uri).map_err(|e| {
+        ErrorHelper::invalid_argument()
+            .context("parse URI")
+            .message(format!("{e}"))
+            .to_adbc()
+    })?;
+
+    if parsed.scheme().as_str() != "athena" {
+        return Err(ErrorHelper::invalid_argument()
+            .context("parse URI")
+            .message(format!(
+                "URI scheme must be \"athena\" (got {:?})",
+                parsed.scheme().as_str()
+            ))
+            .to_adbc());
+    }
+
+    let host = parsed.host().map(|h| h.as_str()).unwrap_or("").trim();
+
+    if host.is_empty() {
+        Ok("primary".to_string())
+    } else {
+        Ok(host.to_string())
     }
 }
 
@@ -163,6 +195,11 @@ impl Optionable for AthenaDatabase {
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
         match (&key, &value) {
+            (OptionDatabase::Uri, _) => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.workgroup = parse_uri(v)?;
+                Ok(())
+            }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.output_location" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 validate_output_location(v)?;
@@ -256,5 +293,28 @@ impl Optionable for AthenaDatabase {
 
     fn get_option_double(&self, key: Self::Option) -> Result<f64> {
         Err(ErrorHelper::get_unknown_option(&key).to_adbc())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_uri;
+
+    #[test]
+    fn test_parse_uri_with_workgroup() {
+        let result = parse_uri("athena://myworkgroup").unwrap();
+        assert_eq!(result, "myworkgroup");
+    }
+
+    #[test]
+    fn test_parse_uri_empty_host_defaults_to_primary() {
+        let result = parse_uri("athena://").unwrap();
+        assert_eq!(result, "primary");
+    }
+
+    #[test]
+    fn test_parse_uri_wrong_scheme_errors() {
+        assert!(parse_uri("jdbc:athena://myworkgroup").is_err());
+        assert!(parse_uri("https://myworkgroup").is_err());
     }
 }
