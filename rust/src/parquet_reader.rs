@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
+use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::{RecordBatch, RecordBatchReader};
@@ -7,28 +8,38 @@ use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use driverbase::error::ErrorHelper as _;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 
-/// A RecordBatchReader that lazily downloads and reads Parquet files written by
-/// an Athena UNLOAD query.
+/// Number of parallel download+parse workers. Hard-coded for now; wire to
+/// `athena.parquet.download_concurrency` when exposing as an option.
+const PARALLELISM: usize = 2;
+
+/// A RecordBatchReader that downloads and decodes Parquet files written by an
+/// Athena UNLOAD query in parallel, feeding decoded batches into a bounded
+/// channel. `next()` simply receives from that channel.
 pub(crate) struct AthenaParquetReader {
+    output_rx: tokio::sync::mpsc::Receiver<std::result::Result<RecordBatch, ArrowError>>,
+    schema: SchemaRef,
+    worker_handles: Vec<JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
+    /// All keys — used for S3 cleanup on drop.
+    all_keys: Vec<String>,
+    bucket: String,
     s3_client: aws_sdk_s3::Client,
     rt_handle: Handle,
-    schema: SchemaRef,
-    bucket: String,
-    /// S3 keys of Parquet files still to be read.
-    pending_keys: VecDeque<String>,
-    /// Batch reader for the currently open Parquet file.
-    current_reader: Option<parquet::arrow::arrow_reader::ParquetRecordBatchReader>,
-    /// All keys (for cleanup on drop).
-    all_keys: Vec<String>,
+    /// Worker count. Currently always PARALLELISM; kept as a field so a future
+    /// option can wire directly to it.
+    #[allow(dead_code)]
+    parallelism: usize,
 }
 
 impl AthenaParquetReader {
     /// Create a new reader by listing Parquet files under the given S3 prefix.
-    /// Reads the schema from the first file.
+    /// Reads the schema from the first file, then spawns worker tasks.
     pub(crate) fn try_new(
         s3_client: aws_sdk_s3::Client,
         rt_handle: Handle,
@@ -38,7 +49,7 @@ impl AthenaParquetReader {
         let keys = rt_handle.block_on(list_parquet_keys(&s3_client, &bucket, &prefix))?;
 
         if keys.is_empty() {
-            return Err(ErrorHelper::internal(driverbase::location!())
+            return Err(ErrorHelper::io()
                 .context("read UNLOAD output")
                 .message(format!(
                     "no Parquet files found under UNLOAD prefix (bucket={}, prefix={})",
@@ -51,7 +62,7 @@ impl AthenaParquetReader {
         // fields to millisecond precision (Athena's actual precision).
         let first_bytes = rt_handle.block_on(download_s3_object(&s3_client, &bucket, &keys[0]))?;
         let probe =
-            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(first_bytes.clone()))
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(first_bytes))
                 .map_err(|e| {
                     ErrorHelper::io()
                         .context("read Parquet schema")
@@ -60,56 +71,42 @@ impl AthenaParquetReader {
                 })?;
         let schema = coerce_schema(&probe.schema().clone());
 
-        // Re-open the first file with the coerced schema so the reader
-        // produces millisecond timestamps directly (avoids overflow for
-        // extreme dates like 9999-12-31).
-        let first_reader = open_parquet_reader(bytes::Bytes::from(first_bytes), &schema)?;
+        let parallelism = PARALLELISM;
+        let cancelled = Arc::new(AtomicBool::new(false));
 
-        let pending_keys: VecDeque<String> = keys.iter().skip(1).cloned().collect();
+        // Pre-populate the work queue with all keys. Workers pop under a brief
+        // lock, never held across an .await point.
+        let work_queue: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(keys.iter().cloned().collect()));
+
+        // Bounded output channel: allows each worker to stay ~1 file ahead
+        // without unbounded memory growth.
+        let (output_tx, output_rx) = tokio::sync::mpsc::channel(parallelism * 2);
+
+        let mut worker_handles = Vec::with_capacity(parallelism);
+        for _ in 0..parallelism {
+            let worker = Worker {
+                s3_client: s3_client.clone(),
+                schema: Arc::clone(&schema),
+                cancelled: Arc::clone(&cancelled),
+                work_queue: Arc::clone(&work_queue),
+                output_tx: output_tx.clone(),
+                bucket: bucket.clone(),
+            };
+            worker_handles.push(rt_handle.spawn(worker.run()));
+        }
 
         Ok(Self {
+            output_rx,
+            schema,
+            worker_handles,
+            cancelled,
+            all_keys: keys,
+            bucket,
             s3_client,
             rt_handle,
-            schema,
-            bucket,
-            pending_keys,
-            current_reader: Some(first_reader),
-            all_keys: keys,
+            parallelism,
         })
-    }
-
-    /// Open the next pending Parquet file and return its batch reader.
-    fn open_next_file(
-        &mut self,
-    ) -> std::result::Result<
-        Option<parquet::arrow::arrow_reader::ParquetRecordBatchReader>,
-        ArrowError,
-    > {
-        let key = match self.pending_keys.pop_front() {
-            Some(k) => k,
-            None => return Ok(None),
-        };
-
-        let span = tracing::debug_span!("athena.download_parquet", key = %key);
-        let _guard = span.enter();
-
-        let download_start = Instant::now();
-        let file_bytes = self
-            .rt_handle
-            .block_on(download_s3_object(&self.s3_client, &self.bucket, &key))
-            .map_err(|e| ArrowError::ExternalError(format!("{e:?}").into()))?;
-
-        tracing::debug!(
-            key = %key,
-            bytes = file_bytes.len(),
-            elapsed_ms = download_start.elapsed().as_millis(),
-            "parquet file downloaded",
-        );
-
-        let reader = open_parquet_reader(bytes::Bytes::from(file_bytes), &self.schema)
-            .map_err(|e| ArrowError::ExternalError(format!("{e:?}").into()))?;
-
-        Ok(Some(reader))
     }
 
     /// Best-effort cleanup: delete all UNLOAD output files from S3.
@@ -118,7 +115,6 @@ impl AthenaParquetReader {
             return;
         }
 
-        // Delete files one by one to avoid builder API complexity.
         let _ = self.rt_handle.block_on(async {
             for key in &self.all_keys {
                 let _ = self
@@ -135,7 +131,22 @@ impl AthenaParquetReader {
 
 impl Drop for AthenaParquetReader {
     fn drop(&mut self) {
+        // Signal workers to stop, then abort their handles.
+        self.cancelled.store(true, Ordering::Relaxed);
+        for handle in &self.worker_handles {
+            handle.abort();
+        }
+
+        // Run S3 cleanup while workers are winding down.
         self.cleanup();
+
+        // Wait for all workers to fully exit before returning.
+        let handles = std::mem::take(&mut self.worker_handles);
+        let _ = self.rt_handle.block_on(async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        });
     }
 }
 
@@ -143,28 +154,7 @@ impl Iterator for AthenaParquetReader {
     type Item = std::result::Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            // Try to get a batch from the current reader.
-            if let Some(reader) = &mut self.current_reader {
-                match reader.next() {
-                    Some(result) => return Some(result),
-                    None => {
-                        // Current file exhausted, try the next one.
-                        self.current_reader = None;
-                    }
-                }
-            }
-
-            // Open the next file.
-            match self.open_next_file() {
-                Ok(Some(reader)) => {
-                    self.current_reader = Some(reader);
-                    // Loop back to read from the new reader.
-                }
-                Ok(None) => return None, // No more files.
-                Err(e) => return Some(Err(e)),
-            }
-        }
+        self.rt_handle.block_on(self.output_rx.recv())
     }
 }
 
@@ -173,6 +163,108 @@ impl RecordBatchReader for AthenaParquetReader {
         Arc::clone(&self.schema)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Worker
+// ---------------------------------------------------------------------------
+
+struct Worker {
+    s3_client: aws_sdk_s3::Client,
+    schema: SchemaRef,
+    cancelled: Arc<AtomicBool>,
+    work_queue: Arc<Mutex<VecDeque<String>>>,
+    output_tx: tokio::sync::mpsc::Sender<std::result::Result<RecordBatch, ArrowError>>,
+    bucket: String,
+}
+
+impl Worker {
+    async fn run(self) {
+        loop {
+            // Pop the next key under a brief lock — never held across .await.
+            let key = {
+                let mut queue = self.work_queue.lock().expect("work queue poisoned");
+                queue.pop_front()
+            };
+            let Some(key) = key else { break };
+
+            if self.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // S3 download (async I/O).
+            let download_start = Instant::now();
+            let file_bytes =
+                match download_s3_object(&self.s3_client, &self.bucket, &key).await {
+                    Ok(b) => {
+                        tracing::debug!(
+                            key = %key,
+                            bytes = b.len(),
+                            elapsed_ms = download_start.elapsed().as_millis(),
+                            "parquet file downloaded",
+                        );
+                        b
+                    }
+                    Err(e) => {
+                        let err = ArrowError::ExternalError(format!("{e:?}").into());
+                        let _ = self.output_tx.send(Err(err)).await;
+                        self.cancelled.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                };
+
+            // Parquet parsing is CPU-bound: run on a blocking thread so we
+            // don't stall the async executor.
+            let schema = Arc::clone(&self.schema);
+            let batches = match tokio::task::spawn_blocking(move || {
+                let reader =
+                    open_parquet_reader(bytes::Bytes::from(file_bytes), &schema).map_err(|e| {
+                        ArrowError::ExternalError(format!("{e:?}").into())
+                    })?;
+                reader.collect::<std::result::Result<Vec<_>, ArrowError>>()
+            })
+            .await
+            {
+                Ok(Ok(batches)) => batches,
+                Ok(Err(e)) => {
+                    let _ = self.output_tx.send(Err(e)).await;
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(join_err) => {
+                    let err = ArrowError::ExternalError(format!("{join_err}").into());
+                    let _ = self.output_tx.send(Err(err)).await;
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+            };
+
+            // Send each batch into the output channel with backoff-based
+            // timeout so we can poll the cancellation flag while the channel
+            // is full.
+            for batch in batches {
+                let mut backoff = Backoff::new(10, 500, 2.0);
+                let mut to_send = Ok(batch);
+                loop {
+                    if self.cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match self.output_tx.try_send(to_send) {
+                        Ok(()) => break,
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(val)) => {
+                            to_send = val;
+                            tokio::time::sleep(backoff.next_delay()).await;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers (unchanged from serial implementation)
+// ---------------------------------------------------------------------------
 
 /// Coerce any Timestamp fields with non-Millisecond resolution to Millisecond,
 /// since Athena timestamps have millisecond precision regardless of what the
