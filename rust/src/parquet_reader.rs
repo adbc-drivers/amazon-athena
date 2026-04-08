@@ -213,24 +213,23 @@ impl Worker {
 
             // S3 download (async I/O).
             let download_start = Instant::now();
-            let file_bytes =
-                match download_s3_object(&self.s3_client, &self.bucket, &key).await {
-                    Ok(b) => {
-                        tracing::debug!(
-                            key = %key,
-                            bytes = b.len(),
-                            elapsed_ms = download_start.elapsed().as_millis(),
-                            "parquet file downloaded",
-                        );
-                        bytes::Bytes::from(b)
-                    }
-                    Err(e) => {
-                        let err = ArrowError::ExternalError(format!("{e:?}").into());
-                        let _ = self.output_tx.send(Err(err)).await;
-                        self.cancelled.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                };
+            let file_bytes = match download_s3_object(&self.s3_client, &self.bucket, &key).await {
+                Ok(b) => {
+                    tracing::debug!(
+                        key = %key,
+                        bytes = b.len(),
+                        elapsed_ms = download_start.elapsed().as_millis(),
+                        "parquet file downloaded",
+                    );
+                    bytes::Bytes::from(b)
+                }
+                Err(e) => {
+                    let err = ArrowError::ExternalError(format!("{e:?}").into());
+                    let _ = self.output_tx.send(Err(err)).await;
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+            };
 
             if !self.process_bytes(file_bytes).await {
                 break;

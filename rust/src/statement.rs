@@ -151,7 +151,6 @@ async fn submit_and_wait(
     }
 }
 
-
 /// Wrapper so that `execute()` can return either reader type.
 enum ExecuteResult {
     Api(AthenaBatchReader),
