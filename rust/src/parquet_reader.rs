@@ -60,31 +60,32 @@ impl AthenaParquetReader {
 
         // Read the first file to discover the schema, then coerce timestamp
         // fields to millisecond precision (Athena's actual precision).
-        let first_bytes = rt_handle.block_on(download_s3_object(&s3_client, &bucket, &keys[0]))?;
-        let probe =
-            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(first_bytes))
-                .map_err(|e| {
-                    ErrorHelper::io()
-                        .context("read Parquet schema")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
+        // Convert to bytes::Bytes so .clone() is O(1) (reference-counted).
+        let first_bytes = bytes::Bytes::from(
+            rt_handle.block_on(download_s3_object(&s3_client, &bucket, &keys[0]))?,
+        );
+        let probe = ParquetRecordBatchReaderBuilder::try_new(first_bytes.clone()).map_err(|e| {
+            ErrorHelper::io()
+                .context("read Parquet schema")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
         let schema = coerce_schema(&probe.schema().clone());
 
         let parallelism = PARALLELISM;
         let cancelled = Arc::new(AtomicBool::new(false));
 
-        // Pre-populate the work queue with all keys. Workers pop under a brief
-        // lock, never held across an .await point.
+        // Seed the work queue with keys[1..] only — the first file's bytes are
+        // handed directly to the first worker to avoid re-downloading it.
         let work_queue: Arc<Mutex<VecDeque<String>>> =
-            Arc::new(Mutex::new(keys.iter().cloned().collect()));
+            Arc::new(Mutex::new(keys.iter().skip(1).cloned().collect()));
 
         // Bounded output channel: allows each worker to stay ~1 file ahead
         // without unbounded memory growth.
         let (output_tx, output_rx) = tokio::sync::mpsc::channel(parallelism * 2);
 
         let mut worker_handles = Vec::with_capacity(parallelism);
-        for _ in 0..parallelism {
+        for i in 0..parallelism {
             let worker = Worker {
                 s3_client: s3_client.clone(),
                 schema: Arc::clone(&schema),
@@ -92,6 +93,13 @@ impl AthenaParquetReader {
                 work_queue: Arc::clone(&work_queue),
                 output_tx: output_tx.clone(),
                 bucket: bucket.clone(),
+                // Only the first worker gets the pre-downloaded bytes; .clone()
+                // is O(1) for bytes::Bytes.
+                first_file: if i == 0 {
+                    Some(first_bytes.clone())
+                } else {
+                    None
+                },
             };
             worker_handles.push(rt_handle.spawn(worker.run()));
         }
@@ -175,14 +183,26 @@ struct Worker {
     work_queue: Arc<Mutex<VecDeque<String>>>,
     output_tx: tokio::sync::mpsc::Sender<std::result::Result<RecordBatch, ArrowError>>,
     bucket: String,
+    /// Pre-downloaded bytes for the first file (only Some for the first worker).
+    first_file: Option<bytes::Bytes>,
 }
 
 impl Worker {
-    async fn run(self) {
+    async fn run(mut self) {
+        // Process the pre-downloaded first file (if this is worker 0).
+        if let Some(bytes) = self.first_file.take() {
+            if !self.process_bytes(bytes).await {
+                return;
+            }
+        }
+
         loop {
             // Pop the next key under a brief lock — never held across .await.
             let key = {
-                let mut queue = self.work_queue.lock().expect("work queue poisoned");
+                let Ok(mut queue) = self.work_queue.lock() else {
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    break;
+                };
                 queue.pop_front()
             };
             let Some(key) = key else { break };
@@ -202,7 +222,7 @@ impl Worker {
                             elapsed_ms = download_start.elapsed().as_millis(),
                             "parquet file downloaded",
                         );
-                        b
+                        bytes::Bytes::from(b)
                     }
                     Err(e) => {
                         let err = ArrowError::ExternalError(format!("{e:?}").into());
@@ -212,53 +232,58 @@ impl Worker {
                     }
                 };
 
-            // Parquet parsing is CPU-bound: run on a blocking thread so we
-            // don't stall the async executor.
-            let schema = Arc::clone(&self.schema);
-            let batches = match tokio::task::spawn_blocking(move || {
-                let reader =
-                    open_parquet_reader(bytes::Bytes::from(file_bytes), &schema).map_err(|e| {
-                        ArrowError::ExternalError(format!("{e:?}").into())
-                    })?;
-                reader.collect::<std::result::Result<Vec<_>, ArrowError>>()
-            })
-            .await
-            {
-                Ok(Ok(batches)) => batches,
-                Ok(Err(e)) => {
-                    let _ = self.output_tx.send(Err(e)).await;
-                    self.cancelled.store(true, Ordering::Relaxed);
-                    break;
-                }
-                Err(join_err) => {
-                    let err = ArrowError::ExternalError(format!("{join_err}").into());
-                    let _ = self.output_tx.send(Err(err)).await;
-                    self.cancelled.store(true, Ordering::Relaxed);
-                    break;
-                }
-            };
+            if !self.process_bytes(file_bytes).await {
+                break;
+            }
+        }
+    }
 
-            // Send each batch into the output channel with backoff-based
-            // timeout so we can poll the cancellation flag while the channel
-            // is full.
-            for batch in batches {
-                let mut backoff = Backoff::new(10, 500, 2.0);
-                let mut to_send = Ok(batch);
-                loop {
-                    if self.cancelled.load(Ordering::Relaxed) {
-                        return;
+    /// Parse `bytes` as Parquet and send all resulting batches to the output channel.
+    /// Returns false if the worker should stop (error or cancellation).
+    async fn process_bytes(&self, bytes: bytes::Bytes) -> bool {
+        let schema = Arc::clone(&self.schema);
+        let batches = match tokio::task::spawn_blocking(move || {
+            let reader = open_parquet_reader(bytes, &schema)
+                .map_err(|e| ArrowError::ExternalError(format!("{e:?}").into()))?;
+            reader.collect::<std::result::Result<Vec<_>, ArrowError>>()
+        })
+        .await
+        {
+            Ok(Ok(batches)) => batches,
+            Ok(Err(e)) => {
+                let _ = self.output_tx.send(Err(e)).await;
+                self.cancelled.store(true, Ordering::Relaxed);
+                return false;
+            }
+            Err(join_err) => {
+                let err = ArrowError::ExternalError(format!("{join_err}").into());
+                let _ = self.output_tx.send(Err(err)).await;
+                self.cancelled.store(true, Ordering::Relaxed);
+                return false;
+            }
+        };
+
+        // Send each batch into the output channel with backoff-based
+        // timeout so we can poll the cancellation flag while the channel
+        // is full.
+        for batch in batches {
+            let mut backoff = Backoff::new(10, 500, 2.0);
+            let mut to_send = Ok(batch);
+            loop {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match self.output_tx.try_send(to_send) {
+                    Ok(()) => break,
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(val)) => {
+                        to_send = val;
+                        tokio::time::sleep(backoff.next_delay()).await;
                     }
-                    match self.output_tx.try_send(to_send) {
-                        Ok(()) => break,
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(val)) => {
-                            to_send = val;
-                            tokio::time::sleep(backoff.next_delay()).await;
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
                 }
             }
         }
+        true
     }
 }
 

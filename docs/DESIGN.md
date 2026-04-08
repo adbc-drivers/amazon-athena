@@ -17,6 +17,7 @@
 | `parquet_reader.rs` | `AthenaParquetReader` (UNLOAD / Parquet path) |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
+| `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
 
 All modules are private (`mod`, not `pub mod`). Only `AthenaDriver` is `pub`;
 everything else is `pub(crate)` at most.
@@ -44,6 +45,20 @@ SDK clients use internal `Arc`s that share the underlying HTTP connection pool.
 
 Every async call is executed with `self.state.rt.handle().block_on(async { … })`.
 The runtime is created once per connection and shared via `Arc<Runtime>`.
+
+### Backoff utility
+
+All retry and timeout loops in the driver use `Backoff` from `backoff.rs`:
+
+```rust
+let mut backoff = Backoff::new(initial_ms, max_ms, multiplier);
+tokio::time::sleep(backoff.next_delay()).await;
+```
+
+`next_delay()` returns the current delay with ±20% jitter (derived from
+`SystemTime` nanoseconds), then advances the internal counter by `multiplier`,
+capped at `max_ms`. **Rule:** never add a fixed-duration `sleep` or retry
+interval to the driver — always use `Backoff`.
 
 ### Option handling
 
