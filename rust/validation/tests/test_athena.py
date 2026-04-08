@@ -262,11 +262,12 @@ def test_workgroup_set_on_database(
     driver: model.DriverQuirks, driver_path: str
 ) -> None:
     """athena.workgroup set on the database should be readable from db and connection."""
-    params = {**driver.setup.database, "athena.workgroup": "my-workgroup"}
+    workgroup = "gha-integration-athena"
+    params = {**driver.setup.database, "athena.workgroup": workgroup}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        assert db.get_option("athena.workgroup") == "my-workgroup"
+        assert db.get_option("athena.workgroup") == workgroup
         with adbc_driver_manager.AdbcConnection(db) as conn:
-            assert conn.get_option("athena.workgroup") == "my-workgroup"
+            assert conn.get_option("athena.workgroup") == workgroup
 
 
 def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) -> None:
@@ -280,3 +281,16 @@ def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) ->
             with adbc_driver_manager.AdbcStatement(conn) as stmt:
                 with pytest.raises(adbc_driver_manager.NotSupportedError):
                     stmt.set_options(**{"athena.workgroup": "primary"})
+
+
+def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None:
+    with pytest.raises(
+        adbc_driver_manager.ProgrammingError, match="could not validate workgroup"
+    ):
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path,
+            **driver.setup.database,
+            **{"athena.workgroup": "nonexistent"},
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db):
+                pass

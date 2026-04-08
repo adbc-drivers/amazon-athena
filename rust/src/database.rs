@@ -105,15 +105,24 @@ impl Database for AthenaDatabase {
             let s3_client = aws_sdk_s3::Client::new(&config);
 
             athena_client
-                .list_data_catalogs()
-                .max_results(2)
+                .get_work_group()
+                .work_group(&workgroup)
                 .send()
                 .await
                 .map_err(|e| {
-                    ErrorHelper::unauthenticated()
-                        .context("validate credentials")
-                        .message(format!("{e:?}"))
-                        .to_adbc()
+                    use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
+                    match e.as_service_error() {
+                        Some(GetWorkGroupError::InvalidRequestException(_)) => {
+                            ErrorHelper::invalid_argument()
+                                .context("validate workgroup")
+                                .message(format!("workgroup {:?} not found", workgroup))
+                                .to_adbc()
+                        }
+                        _ => ErrorHelper::unauthenticated()
+                            .context("validate credentials")
+                            .message(format!("{e:?}"))
+                            .to_adbc(),
+                    }
                 })?;
 
             Ok::<_, Error>((athena_client, s3_client))
