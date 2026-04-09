@@ -82,6 +82,8 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.workgroup` | database only | Athena workgroup name; default `"primary"` |
 | `athena.ingest.location` | database, connection, statement | Target table S3 location; must start with `s3://` |
 | `athena.ingest.staging_location` | database, connection, statement | Staging S3 location; must start with `s3://` |
+| `athena.statement.read_batch_rows` | statement | Arrow batch size for Parquet reads; also the `GetQueryResults` API page size (clamped to 1000); default `8192` |
+| `athena.statement.unload_reader_parallelism` | statement | Number of parallel S3 download workers for the UNLOAD/Parquet path; default `2` |
 
 ### Validation tests (`rust/validation/`)
 

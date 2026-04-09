@@ -67,6 +67,11 @@ pub(crate) struct AthenaState {
     pub(crate) ingest_staging_location: Option<String>,
     pub(crate) execution_mode: ExecutionMode,
     pub(crate) workgroup: String,
+    /// Arrow record batch size for Parquet reads; also used as the API page
+    /// size for `GetQueryResults` (clamped to 1000, Athena's maximum).
+    pub(crate) read_batch_rows: u32,
+    /// Number of parallel download+parse workers for the UNLOAD/Parquet path.
+    pub(crate) unload_reader_parallelism: usize,
     // Credential fields used by build_object_store:
     pub(crate) aws_region: Option<String>,
     pub(crate) aws_credentials: Option<SharedCredentialsProvider>,
@@ -129,6 +134,27 @@ impl AthenaState {
                 self.execution_mode = parse_execution_mode(v)?;
                 Ok(true)
             }
+            "athena.statement.read_batch_rows" => {
+                let v = ErrorHelper::option_as_string(&key, value)?;
+                self.read_batch_rows = v.parse::<u32>().map_err(|e| {
+                    ErrorHelper::invalid_argument()
+                        .context("set athena.statement.read_batch_rows")
+                        .message(format!("{e}"))
+                        .to_adbc()
+                })?;
+                Ok(true)
+            }
+            "athena.statement.unload_reader_parallelism" => {
+                let v = ErrorHelper::option_as_string(&key, value)?;
+                // TODO(lidavidm): add generic helper to driverbase
+                self.unload_reader_parallelism = v.parse::<usize>().map_err(|e| {
+                    ErrorHelper::invalid_argument()
+                        .context("set athena.statement.unload_reader_parallelism")
+                        .message(format!("{e}"))
+                        .to_adbc()
+                })?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -137,6 +163,8 @@ impl AthenaState {
     /// if the option is recognised and has a value set, `None` otherwise (so the
     /// caller can fall through to its own unknown-option error).
     pub(crate) fn try_get_option(&self, key: &str) -> Option<Result<String>> {
+        // TODO(lidavidm): implement generic converter for OptionValue in
+        // driverbase so we don't have to stringify here
         match key {
             "athena.output_location" => self.output_location.clone().map(Ok),
             "athena.ingest.location" => self.ingest_location.clone().map(Ok),
@@ -146,6 +174,10 @@ impl AthenaState {
                 ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
             })),
             "athena.workgroup" => Some(Ok(self.workgroup.clone())),
+            "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
+            "athena.statement.unload_reader_parallelism" => {
+                Some(Ok(self.unload_reader_parallelism.to_string()))
+            }
             _ => None,
         }
     }
