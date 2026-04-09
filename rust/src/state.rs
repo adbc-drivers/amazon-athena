@@ -3,11 +3,42 @@
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use adbc_core::options::OptionValue;
+use async_trait::async_trait;
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use driverbase::error::ErrorHelper as _;
+use object_store::CredentialProvider;
 use object_store::ObjectStore;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AwsCredential};
 use std::sync::Arc;
 use tokio::runtime::Runtime;
+
+/// Bridges an AWS SDK [`SharedCredentialsProvider`] into the
+/// [`CredentialProvider`] interface required by `object_store`.
+#[derive(Debug)]
+struct SdkCredentialProvider {
+    inner: SharedCredentialsProvider,
+}
+
+#[async_trait]
+impl CredentialProvider for SdkCredentialProvider {
+    type Credential = AwsCredential;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<Self::Credential>> {
+        let creds =
+            self.inner
+                .provide_credentials()
+                .await
+                .map_err(|e| object_store::Error::Generic {
+                    store: "S3",
+                    source: Box::new(e),
+                })?;
+        Ok(Arc::new(AwsCredential {
+            key_id: creds.access_key_id().to_string(),
+            secret_key: creds.secret_access_key().to_string(),
+            token: creds.session_token().map(ToString::to_string),
+        }))
+    }
+}
 
 /// How SELECT results are fetched from Athena.
 #[derive(Clone, Default, PartialEq)]
@@ -38,9 +69,7 @@ pub(crate) struct AthenaState {
     pub(crate) workgroup: String,
     // Credential fields used by build_object_store:
     pub(crate) aws_region: Option<String>,
-    pub(crate) aws_access_key_id: Option<String>,
-    pub(crate) aws_secret_access_key: Option<String>,
-    pub(crate) aws_session_token: Option<String>,
+    pub(crate) aws_credentials: Option<SharedCredentialsProvider>,
 }
 
 /// Validate an S3 URI for a named option.
@@ -122,24 +151,21 @@ impl AthenaState {
     }
 
     /// Build an ObjectStore for the given S3 bucket, starting from environment
-    /// variables and applying any explicitly configured credential options on top.
+    /// variables and overriding credentials with the resolved AWS SDK provider.
     ///
-    /// Note: `athena.aws.profile` is not forwarded here because `object_store` 0.12's
-    /// `AmazonS3Builder` has no named-profile API. When no explicit credentials are set,
-    /// `from_env()` still honours the `AWS_PROFILE` environment variable.
+    /// Using `from_env()` picks up non-credential env config (custom endpoints,
+    /// path-style access, etc.) while `with_credentials()` delegates actual
+    /// credential resolution to the SDK provider chain, which honours named
+    /// profiles, SSO, IMDS, ECS task roles, and AssumeRole.
     pub(crate) fn build_object_store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
         if let Some(region) = &self.aws_region {
             builder = builder.with_region(region);
         }
-        if let Some(key_id) = &self.aws_access_key_id {
-            builder = builder.with_access_key_id(key_id);
-        }
-        if let Some(secret) = &self.aws_secret_access_key {
-            builder = builder.with_secret_access_key(secret);
-        }
-        if let Some(token) = &self.aws_session_token {
-            builder = builder.with_token(token);
+        if let Some(creds) = &self.aws_credentials {
+            builder = builder.with_credentials(Arc::new(SdkCredentialProvider {
+                inner: creds.clone(),
+            }));
         }
         let store = builder.build().map_err(|e| {
             ErrorHelper::io()
