@@ -304,7 +304,6 @@ async fn list_parquet_metas(
     let prefix_path = Path::from(prefix);
     store
         .list(Some(&prefix_path))
-        .try_filter(|m| futures::future::ready(m.location.extension() == Some("parquet")))
         .try_collect::<Vec<_>>()
         .await
         .map_err(|e| {
