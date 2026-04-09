@@ -9,6 +9,7 @@ use crate::state::{
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
+use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_sdk_s3::config::IdentityCache;
 use driverbase::error::ErrorHelper as _;
 use iref::Uri;
@@ -121,7 +122,7 @@ impl Database for AthenaDatabase {
         let execution_mode = self.execution_mode.clone();
         let workgroup = self.workgroup.clone();
 
-        let (athena_client, s3_client) = rt.block_on(async {
+        let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
             let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest());
             if let Some(region) = aws_region {
                 builder = builder.region(aws_sdk_athena::config::Region::new(region));
@@ -149,6 +150,9 @@ impl Database for AthenaDatabase {
                     .build(),
             );
             let config = builder.load().await;
+            let credentials_provider: Option<SharedCredentialsProvider> =
+                config.credentials_provider();
+            let resolved_region: Option<String> = config.region().map(|r| r.to_string());
             let athena_client = aws_sdk_athena::Client::new(&config);
             let s3_client = aws_sdk_s3::Client::new(&config);
 
@@ -173,7 +177,12 @@ impl Database for AthenaDatabase {
                     }
                 })?;
 
-            Ok::<_, Error>((athena_client, s3_client))
+            Ok::<_, Error>((
+                athena_client,
+                s3_client,
+                credentials_provider,
+                resolved_region,
+            ))
         })?;
 
         let state = AthenaState {
@@ -185,6 +194,8 @@ impl Database for AthenaDatabase {
             ingest_staging_location,
             execution_mode,
             workgroup,
+            aws_region,
+            aws_credentials: credentials_provider,
         };
         Ok(AthenaConnection::new(state))
     }
