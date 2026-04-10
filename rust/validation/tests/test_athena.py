@@ -316,3 +316,71 @@ def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None
         ) as db:
             with adbc_driver_manager.AdbcConnection(db):
                 pass
+
+
+def test_read_batch_rows_default(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> None:
+    with conn.cursor() as cur:
+        assert (
+            cur.adbc_statement.get_option("athena.statement.read_batch_rows") == "8192"
+        )
+
+
+def test_read_batch_rows_set(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> None:
+    with conn.cursor() as cur:
+        cur.adbc_statement.set_options(**{"athena.statement.read_batch_rows": "500"})
+        assert (
+            cur.adbc_statement.get_option("athena.statement.read_batch_rows") == "500"
+        )
+
+
+def test_read_batch_rows_invalid(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> None:
+    with conn.cursor() as cur:
+        with pytest.raises(adbc_driver_manager.ProgrammingError):
+            cur.adbc_statement.set_options(
+                **{"athena.statement.read_batch_rows": "not_a_number"}
+            )
+
+
+def test_unload_reader_parallelism_default(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> None:
+    with conn.cursor() as cur:
+        assert (
+            cur.adbc_statement.get_option("athena.statement.unload_reader_parallelism")
+            == "2"
+        )
+
+
+def test_unload_reader_parallelism_set(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> None:
+    with conn.cursor() as cur:
+        cur.adbc_statement.set_options(
+            **{"athena.statement.unload_reader_parallelism": "4"}
+        )
+        assert (
+            cur.adbc_statement.get_option("athena.statement.unload_reader_parallelism")
+            == "4"
+        )
+
+
+def test_unload_reader_parallelism_invalid(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> None:
+    with conn.cursor() as cur:
+        with pytest.raises(adbc_driver_manager.ProgrammingError):
+            cur.adbc_statement.set_options(
+                **{"athena.statement.unload_reader_parallelism": "not_a_number"}
+            )

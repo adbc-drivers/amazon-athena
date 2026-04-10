@@ -108,6 +108,20 @@ dbapi.connect(
   Required when using `athena.unload_select` and for all bulk ingest
   operations. Must start with `s3://`.
 
+``athena.statement.read_batch_rows``
+: Type: integer. Default: `8192`.
+
+  Number of rows per Arrow record batch when reading Parquet files produced by
+  `unload_parquet` mode. Also used as the page size for the `GetQueryResults`
+  API in `getqueryresults` mode (clamped to 1000, Athena's maximum).
+
+``athena.statement.unload_reader_parallelism``
+: Type: integer. Default: `2`.
+
+  Number of parallel worker tasks used to download and decode Parquet files
+  from S3 when using `unload_parquet` execution mode. Increase this to improve
+  throughput when result sets are spread across many files.
+
 ``athena.statement.execution_mode``
 : Type: string (`"getqueryresults"` or `"unload_parquet"`). Default: `"getqueryresults"`.
 

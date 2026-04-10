@@ -337,6 +337,7 @@ pub(crate) struct AthenaBatchReader {
     rt_handle: Handle,
     schema: SchemaRef,
     appenders: Vec<Box<dyn JsonResultAppender + Send>>,
+    max_results: i32,
     next_token: Option<String>,
     is_done: bool,
     skip_header: bool,
@@ -344,7 +345,12 @@ pub(crate) struct AthenaBatchReader {
 }
 
 impl AthenaBatchReader {
-    pub(crate) fn try_new(client: Client, query_id: String, rt_handle: Handle) -> Result<Self> {
+    pub(crate) fn try_new(
+        client: Client,
+        query_id: String,
+        rt_handle: Handle,
+        max_results: u32,
+    ) -> Result<Self> {
         let client_clone = client.clone();
         let query_id_clone = query_id.clone();
 
@@ -434,6 +440,7 @@ impl AthenaBatchReader {
             rt_handle,
             schema,
             appenders,
+            max_results: max_results.min(1000) as i32,
             next_token: None,
             is_done: false,
             skip_header: true,
@@ -460,13 +467,14 @@ impl Iterator for AthenaBatchReader {
         let client = self.client.clone();
         let query_id = self.query_id.clone();
         let next_token = self.next_token.clone();
+        let max_results = self.max_results;
 
         let api_start = Instant::now();
         let resp_result = self.rt_handle.block_on(async move {
             let mut req = client
                 .get_query_results()
                 .query_execution_id(query_id)
-                .max_results(1000);
+                .max_results(max_results);
 
             if let Some(token) = next_token {
                 req = req.next_token(token);

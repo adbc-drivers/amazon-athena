@@ -17,10 +17,6 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-/// Number of parallel download+parse workers. Hard-coded for now; wire to
-/// `athena.parquet.download_concurrency` when exposing as an option.
-const PARALLELISM: usize = 2;
-
 /// A RecordBatchReader that reads Parquet files written by an Athena UNLOAD
 /// query in parallel using object_store, feeding decoded batches into a
 /// bounded channel. `next()` simply receives from that channel.
@@ -33,10 +29,6 @@ pub(crate) struct AthenaParquetReader {
     all_paths: Vec<Path>,
     store: Arc<dyn ObjectStore>,
     rt_handle: Handle,
-    /// Worker count. Currently always PARALLELISM; kept as a field so a future
-    /// option can wire directly to it.
-    #[allow(dead_code)]
-    parallelism: usize,
 }
 
 impl AthenaParquetReader {
@@ -46,6 +38,8 @@ impl AthenaParquetReader {
         store: Arc<dyn ObjectStore>,
         rt_handle: Handle,
         prefix: &str,
+        parallelism: usize,
+        batch_size: usize,
     ) -> Result<Self> {
         let object_metas = rt_handle.block_on(list_parquet_metas(Arc::clone(&store), prefix))?;
 
@@ -78,7 +72,6 @@ impl AthenaParquetReader {
             Ok::<_, adbc_core::error::Error>(coerce_schema(builder.schema()))
         })?;
 
-        let parallelism = PARALLELISM;
         let cancelled = Arc::new(AtomicBool::new(false));
 
         let work_queue: Arc<Mutex<VecDeque<object_store::ObjectMeta>>> =
@@ -98,6 +91,7 @@ impl AthenaParquetReader {
                 cancelled: Arc::clone(&cancelled),
                 work_queue: Arc::clone(&work_queue),
                 output_tx: output_tx.clone(),
+                batch_size,
             };
             worker_handles.push(rt_handle.spawn(worker.run()));
         }
@@ -110,7 +104,6 @@ impl AthenaParquetReader {
             all_paths,
             store,
             rt_handle,
-            parallelism,
         })
     }
 
@@ -181,6 +174,7 @@ struct Worker {
     cancelled: Arc<AtomicBool>,
     work_queue: Arc<Mutex<VecDeque<object_store::ObjectMeta>>>,
     output_tx: tokio::sync::mpsc::Sender<std::result::Result<RecordBatch, ArrowError>>,
+    batch_size: usize,
 }
 
 impl Worker {
@@ -223,6 +217,7 @@ impl Worker {
                 }
             };
 
+        let builder = builder.with_batch_size(self.batch_size);
         let mut stream = match builder.build() {
             Ok(s) => s,
             Err(e) => {
@@ -357,7 +352,8 @@ mod tests {
                 .unwrap();
         });
 
-        let reader = AthenaParquetReader::try_new(store, rt.handle().clone(), "prefix/").unwrap();
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), "prefix/", 2, 8192).unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         assert_eq!(batches.len(), 1);
@@ -396,7 +392,8 @@ mod tests {
                 .unwrap();
         });
 
-        let reader = AthenaParquetReader::try_new(store, rt.handle().clone(), "multi/").unwrap();
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), "multi/", 2, 8192).unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -408,7 +405,7 @@ mod tests {
         let store = Arc::new(InMemory::new());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
-        let result = AthenaParquetReader::try_new(store, rt.handle().clone(), "empty/");
+        let result = AthenaParquetReader::try_new(store, rt.handle().clone(), "empty/", 2, 8192);
 
         assert!(result.is_err());
         let msg = format!("{:?}", result.err().unwrap());
