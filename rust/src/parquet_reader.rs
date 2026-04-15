@@ -98,8 +98,10 @@ impl AthenaParquetReader {
 
                 let root = ListingTableUrl::parse(&prefix_url_owned)
                     .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
-                let opts =
-                    ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension("");
+                let opts = ListingOptions::new(Arc::new(
+                    ParquetFormat::default().with_force_view_types(false),
+                ))
+                .with_file_extension("");
                 let df_config = ListingTableConfig::new(root)
                     .with_listing_options(opts)
                     .infer_schema(&ctx.state())
@@ -451,5 +453,58 @@ mod tests {
         assert!(result.is_err());
         let msg = format!("{:?}", result.err().unwrap());
         assert!(msg.contains("no Parquet files found"));
+    }
+
+    fn make_string_binary_batch() -> RecordBatch {
+        use arrow_array::{BinaryArray, StringArray};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("data", DataType::Binary, false),
+        ]));
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["hello", "world"])),
+                Arc::new(BinaryArray::from_vec(vec![
+                    b"abc".as_ref(),
+                    b"def".as_ref(),
+                ])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_string_and_binary_not_view() {
+        let (store, rt) = make_test_store();
+        let batch = make_string_binary_batch();
+
+        rt.block_on(async {
+            store
+                .put(
+                    &Path::from("strbin/part-0.parquet"),
+                    to_parquet_bytes(&batch).into(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let reader = AthenaParquetReader::try_new(
+            store,
+            rt.handle().clone(),
+            "memory://test/strbin/",
+            1,
+            8192,
+            false,
+        )
+        .unwrap();
+
+        // Schema must expose Utf8 and Binary — not Utf8View / BinaryView
+        assert_eq!(reader.schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(reader.schema().field(1).data_type(), &DataType::Binary);
+
+        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
     }
 }
