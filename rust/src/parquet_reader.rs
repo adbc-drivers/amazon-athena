@@ -9,13 +9,14 @@ use driverbase::error::ErrorHelper as _;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use object_store::path::Path;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 
 /// A RecordBatchReader that reads Parquet files written by an Athena UNLOAD
 /// query in parallel using object_store, feeding decoded batches into a
@@ -29,6 +30,7 @@ pub(crate) struct AthenaParquetReader {
     all_paths: Vec<Path>,
     store: Arc<dyn ObjectStore>,
     rt_handle: Handle,
+    span: tracing::Span,
 }
 
 impl AthenaParquetReader {
@@ -41,7 +43,21 @@ impl AthenaParquetReader {
         parallelism: usize,
         batch_size: usize,
     ) -> Result<Self> {
+        let span = tracing::debug_span!(
+            "athena.parquet_reader",
+            parallelism,
+            num_files = tracing::field::Empty,
+        );
+        let _guard = span.enter();
+
+        let list_start = std::time::Instant::now();
         let object_metas = rt_handle.block_on(list_parquet_metas(Arc::clone(&store), prefix))?;
+        span.record("num_files", object_metas.len());
+        tracing::debug!(
+            elapsed_ms = list_start.elapsed().as_millis(),
+            num_files = object_metas.len(),
+            "listed UNLOAD files",
+        );
 
         if object_metas.is_empty() {
             return Err(ErrorHelper::io()
@@ -53,48 +69,44 @@ impl AthenaParquetReader {
                 .to_adbc());
         }
 
-        // Read the first file's footer to discover the schema, then coerce
-        // timestamp fields to millisecond precision (Athena's actual precision).
-        let schema = rt_handle.block_on(async {
-            let first_meta = &object_metas[0];
-            let first_reader =
-                ParquetObjectReader::new(Arc::clone(&store), first_meta.location.clone())
-                    .with_file_size(first_meta.size as u64);
-            let builder: ParquetRecordBatchStreamBuilder<ParquetObjectReader> =
-                ParquetRecordBatchStreamBuilder::new(first_reader)
-                    .await
-                    .map_err(|e| {
-                        ErrorHelper::io()
-                            .context("read Parquet schema")
-                            .message(format!("{e}"))
-                            .to_adbc()
-                    })?;
-            Ok::<_, adbc_core::error::Error>(coerce_schema(builder.schema()))
-        })?;
+        let (schema_tx, schema_rx) = tokio::sync::oneshot::channel::<SchemaRef>();
+        let schema_tx = Arc::new(std::sync::Mutex::new(Some(schema_tx)));
 
         let cancelled = Arc::new(AtomicBool::new(false));
 
         let work_queue: Arc<Mutex<VecDeque<object_store::ObjectMeta>>> =
             Arc::new(Mutex::new(object_metas.iter().cloned().collect()));
 
-        // Bounded output channel: allows each worker to stay ~1 file ahead
-        // without unbounded memory growth.
         let (output_tx, output_rx) = tokio::sync::mpsc::channel(parallelism * 2);
 
         let all_paths: Vec<Path> = object_metas.into_iter().map(|m| m.location).collect();
 
         let mut worker_handles = Vec::with_capacity(parallelism);
-        for _ in 0..parallelism {
+        for i in 0..parallelism {
             let worker = Worker {
                 store: Arc::clone(&store),
-                schema: Arc::clone(&schema),
+                schema_tx: Arc::clone(&schema_tx),
                 cancelled: Arc::clone(&cancelled),
                 work_queue: Arc::clone(&work_queue),
                 output_tx: output_tx.clone(),
                 batch_size,
             };
-            worker_handles.push(rt_handle.spawn(worker.run()));
+            let worker_span = tracing::debug_span!(
+                parent: &span,
+                "athena.parquet_worker",
+                worker_id = i,
+            );
+            worker_handles.push(rt_handle.spawn(worker.run().instrument(worker_span)));
         }
+
+        drop(_guard);
+
+        let schema = rt_handle.block_on(schema_rx).map_err(|_| {
+            ErrorHelper::io()
+                .context("read Parquet schema")
+                .message("all workers failed before a schema could be read")
+                .to_adbc()
+        })?;
 
         Ok(Self {
             output_rx,
@@ -104,6 +116,7 @@ impl AthenaParquetReader {
             all_paths,
             store,
             rt_handle,
+            span,
         })
     }
 
@@ -154,7 +167,16 @@ impl Iterator for AthenaParquetReader {
     type Item = std::result::Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.rt_handle.block_on(self.output_rx.recv())
+        let _guard = self.span.enter();
+        let recv_start = std::time::Instant::now();
+        let result = self.rt_handle.block_on(self.output_rx.recv());
+        if result.is_some() {
+            tracing::debug!(
+                elapsed_ms = recv_start.elapsed().as_millis(),
+                "received batch",
+            );
+        }
+        result
     }
 }
 
@@ -170,7 +192,7 @@ impl RecordBatchReader for AthenaParquetReader {
 
 struct Worker {
     store: Arc<dyn ObjectStore>,
-    schema: SchemaRef,
+    schema_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<SchemaRef>>>>,
     cancelled: Arc<AtomicBool>,
     work_queue: Arc<Mutex<VecDeque<object_store::ObjectMeta>>>,
     output_tx: tokio::sync::mpsc::Sender<std::result::Result<RecordBatch, ArrowError>>,
@@ -203,12 +225,15 @@ impl Worker {
     /// Stream `meta` as Parquet and send all resulting batches to the output
     /// channel. Returns false if the worker should stop (error or cancellation).
     async fn process_file(&self, meta: object_store::ObjectMeta) -> bool {
-        let options = ArrowReaderOptions::new().with_schema(Arc::clone(&self.schema));
-        let reader = ParquetObjectReader::new(Arc::clone(&self.store), meta.location.clone())
+        let file_start = std::time::Instant::now();
+
+        let mut reader = ParquetObjectReader::new(Arc::clone(&self.store), meta.location.clone())
             .with_file_size(meta.size as u64);
-        let builder: ParquetRecordBatchStreamBuilder<ParquetObjectReader> =
-            match ParquetRecordBatchStreamBuilder::new_with_options(reader, options).await {
-                Ok(b) => b,
+
+        // Step 1: load footer (one I/O).
+        let arrow_meta =
+            match ArrowReaderMetadata::load_async(&mut reader, Default::default()).await {
+                Ok(m) => m,
                 Err(e) => {
                     let err = ArrowError::ExternalError(format!("{e:?}").into());
                     let _ = self.output_tx.send(Err(err)).await;
@@ -217,7 +242,30 @@ impl Worker {
                 }
             };
 
-        let builder = builder.with_batch_size(self.batch_size);
+        // Step 2: coerce schema and send to try_new if we're the first worker to do so.
+        let coerced = coerce_schema(arrow_meta.schema());
+        if let Ok(mut guard) = self.schema_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(Arc::clone(&coerced));
+            }
+        }
+
+        // Step 3: rebuild metadata with the coerced schema (no second footer fetch).
+        let options = ArrowReaderOptions::new().with_schema(coerced);
+        let coerced_meta =
+            match ArrowReaderMetadata::try_new(Arc::clone(arrow_meta.metadata()), options) {
+                Ok(m) => m,
+                Err(e) => {
+                    let err = ArrowError::ExternalError(format!("{e:?}").into());
+                    let _ = self.output_tx.send(Err(err)).await;
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            };
+
+        // Step 4: build stream from cached metadata — no second footer fetch.
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, coerced_meta)
+            .with_batch_size(self.batch_size);
         let mut stream = match builder.build() {
             Ok(s) => s,
             Err(e) => {
@@ -228,10 +276,18 @@ impl Worker {
             }
         };
 
+        tracing::debug!(
+            elapsed_ms = file_start.elapsed().as_millis(),
+            path = %meta.location,
+            "ready to stream batches",
+        );
+
+        let mut first = true;
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 return false;
             }
+            let batch_start = std::time::Instant::now();
             match stream.next().await {
                 None => break,
                 Some(Err(e)) => {
@@ -241,14 +297,33 @@ impl Worker {
                     return false;
                 }
                 Some(Ok(batch)) => {
+                    if first {
+                        tracing::debug!(
+                            elapsed_ms = batch_start.elapsed().as_millis(),
+                            "decoded first batch",
+                        );
+                        first = false;
+                    } else {
+                        tracing::trace!(
+                            elapsed_ms = batch_start.elapsed().as_millis(),
+                            "decoded batch",
+                        );
+                    }
                     let mut backoff = Backoff::new(10, 500, 2.0);
                     let mut to_send = Ok(batch);
+                    let send_start = std::time::Instant::now();
                     loop {
                         if self.cancelled.load(Ordering::Relaxed) {
                             return false;
                         }
                         match self.output_tx.try_send(to_send) {
-                            Ok(()) => break,
+                            Ok(()) => {
+                                tracing::trace!(
+                                    elapsed_ms = send_start.elapsed().as_millis(),
+                                    "sent batch",
+                                );
+                                break;
+                            }
                             Err(tokio::sync::mpsc::error::TrySendError::Full(val)) => {
                                 to_send = val;
                                 tokio::time::sleep(backoff.next_delay()).await;
@@ -338,6 +413,20 @@ mod tests {
         .unwrap()
     }
 
+    fn make_ts_batch(values: &[i64]) -> RecordBatch {
+        use arrow_array::TimestampMillisecondArray;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+            false,
+        )]));
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(TimestampMillisecondArray::from(values.to_vec()))],
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_single_file_roundtrip() {
         let store = Arc::new(InMemory::new());
@@ -398,6 +487,43 @@ mod tests {
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 5);
+    }
+
+    #[test]
+    fn test_schema_coercion_parallel() {
+        let store = Arc::new(InMemory::new());
+        let batch_a = make_ts_batch(&[1_000_000, 2_000_000]);
+        let batch_b = make_ts_batch(&[3_000_000, 4_000_000]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            store
+                .put(
+                    &Path::from("ts/part-0.parquet"),
+                    to_parquet_bytes(&batch_a).into(),
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    &Path::from("ts/part-1.parquet"),
+                    to_parquet_bytes(&batch_b).into(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), "ts/", 2, 8192).unwrap();
+
+        assert_eq!(
+            reader.schema().field(0).data_type(),
+            &DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+        );
+
+        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 4);
     }
 
     #[test]
