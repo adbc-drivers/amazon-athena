@@ -22,6 +22,10 @@ driverbase = { git = "https://github.com/adbc-drivers/driverbase-rs.git", rev = 
 hex = "0.4.3"
 parquet = { version = "58.1.0", features = ["arrow", "async", "object_store"] }
 object_store = { version = "0.13", features = ["aws"] }
+datafusion = { version = "53.0.0", default-features = false, features = ["parquet"] }
+datafusion-catalog-listing = "53.0.0"
+datafusion-datasource-parquet = "53.0.0"
+url = "2"
 futures = "0.3"
 regex = "1"
 tokio = { version = "1.50.0", features = ["rt", "macros", "rt-multi-thread", "time"] }
