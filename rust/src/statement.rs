@@ -219,6 +219,7 @@ impl AthenaStatement {
             &unload_prefix,
             self.state.unload_reader_parallelism,
             self.state.read_batch_rows as usize,
+            false,
         )?;
 
         Ok(Box::new(ExecuteResult::Parquet(reader)))

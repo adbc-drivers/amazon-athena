@@ -42,6 +42,7 @@ impl AthenaParquetReader {
         prefix: &str,
         parallelism: usize,
         batch_size: usize,
+        enable_cleanup: bool,
     ) -> Result<Self> {
         let span = tracing::debug_span!(
             "athena.parquet_reader",
@@ -113,7 +114,11 @@ impl AthenaParquetReader {
             schema,
             worker_handles,
             cancelled,
-            all_paths,
+            all_paths: if enable_cleanup {
+                all_paths
+            } else {
+                Vec::new()
+            },
             store,
             rt_handle,
             span,
@@ -443,7 +448,8 @@ mod tests {
         });
 
         let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), "prefix/", 2, 8192).unwrap();
+            AthenaParquetReader::try_new(store, rt.handle().clone(), "prefix/", 2, 8192, false)
+                .unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         assert_eq!(batches.len(), 1);
@@ -483,7 +489,8 @@ mod tests {
         });
 
         let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), "multi/", 2, 8192).unwrap();
+            AthenaParquetReader::try_new(store, rt.handle().clone(), "multi/", 2, 8192, false)
+                .unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -515,7 +522,8 @@ mod tests {
         });
 
         let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), "ts/", 2, 8192).unwrap();
+            AthenaParquetReader::try_new(store, rt.handle().clone(), "ts/", 2, 8192, false)
+                .unwrap();
 
         assert_eq!(
             reader.schema().field(0).data_type(),
@@ -532,7 +540,8 @@ mod tests {
         let store = Arc::new(InMemory::new());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
-        let result = AthenaParquetReader::try_new(store, rt.handle().clone(), "empty/", 2, 8192);
+        let result =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), "empty/", 2, 8192, false);
 
         assert!(result.is_err());
         let msg = format!("{:?}", result.err().unwrap());
