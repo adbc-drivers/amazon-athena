@@ -115,7 +115,7 @@ dbapi.connect(
   `unload_parquet` mode. Also used as the page size for the `GetQueryResults`
   API in `getqueryresults` mode (clamped to 1000, Athena's maximum).
 
-``athena.statement.unload_reader_parallelism``
+``athena.statement.unload_reader.datafusion.target_partitions``
 : Type: integer. Default: `2`.
 
   Number of parallel worker tasks used to download and decode Parquet files
