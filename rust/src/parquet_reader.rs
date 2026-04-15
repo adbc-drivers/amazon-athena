@@ -99,7 +99,9 @@ impl AthenaParquetReader {
                 let root = ListingTableUrl::parse(&prefix_url_owned)
                     .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
                 let opts = ListingOptions::new(Arc::new(
-                    ParquetFormat::default().with_force_view_types(false),
+                    ParquetFormat::default()
+                        .with_force_view_types(false)
+                        .with_coerce_int96(Some("ms".to_string())),
                 ))
                 .with_file_extension("");
                 let df_config = ListingTableConfig::new(root)
@@ -272,7 +274,7 @@ async fn list_parquet_metas(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_array::{Array, Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use bytes::Bytes;
     use object_store::ObjectStoreExt;
@@ -506,5 +508,107 @@ mod tests {
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 2);
+    }
+
+    /// Write a Parquet file with INT96 timestamps (the legacy format used by
+    /// Athena UNLOAD) for the given millisecond-since-epoch values.  `None`
+    /// entries produce Parquet NULL rows.  The column is named "ts" and is
+    /// optional (nullable).
+    fn to_int96_parquet_bytes(timestamps_ms: &[Option<i64>]) -> Bytes {
+        use parquet::data_type::{Int96, Int96Type};
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        const JULIAN_EPOCH: i64 = 2_440_588;
+        const MS_PER_DAY: i64 = 86_400_000;
+        const NANOS_PER_MS: i64 = 1_000_000;
+
+        let schema = Arc::new(parse_message_type("message schema { OPTIONAL INT96 ts; }").unwrap());
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut buf = Vec::new();
+        let mut fw = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+        let mut rg = fw.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        {
+            let w = col.typed::<Int96Type>();
+            let values: Vec<Int96> = timestamps_ms
+                .iter()
+                .filter_map(|opt| {
+                    opt.map(|ms| {
+                        let days = ms.div_euclid(MS_PER_DAY);
+                        let ms_in_day = ms.rem_euclid(MS_PER_DAY);
+                        let julian_day = (JULIAN_EPOCH + days) as u32;
+                        let nanos_in_day = ms_in_day * NANOS_PER_MS;
+                        let lo = (nanos_in_day & 0xFFFF_FFFF) as u32;
+                        let hi = ((nanos_in_day >> 32) & 0xFFFF_FFFF) as u32;
+                        let mut v = Int96::new();
+                        v.set_data(lo, hi, julian_day);
+                        v
+                    })
+                })
+                .collect();
+            let def_levels: Vec<i16> = timestamps_ms
+                .iter()
+                .map(|opt| if opt.is_some() { 1 } else { 0 })
+                .collect();
+            w.write_batch(&values, Some(&def_levels), None).unwrap();
+        }
+        col.close().unwrap();
+        rg.close().unwrap();
+        fw.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    /// INT96 timestamps for `0001-01-01T00:00:00` and `9999-12-31T23:59:59`
+    /// must be read back as the correct millisecond values.
+    ///
+    /// Without `with_coerce_int96(Some("ms"))`, DataFusion would first decode
+    /// INT96 to `Timestamp(Nanosecond)`.  The `9999-12-31` nanosecond value
+    /// (~2.53 × 10²⁰) overflows `i64`, producing a corrupted result.
+    #[test]
+    fn test_int96_extreme_timestamps() {
+        let (store, rt) = make_test_store();
+
+        // 0001-01-01T00:00:00 UTC in milliseconds since Unix epoch
+        let year_1_ms: i64 = -62_135_596_800_000;
+        // 9999-12-31T23:59:59 UTC in milliseconds since Unix epoch
+        let year_9999_ms: i64 = 253_402_300_799_000;
+
+        let parquet_bytes = to_int96_parquet_bytes(&[Some(year_1_ms), Some(year_9999_ms), None]);
+
+        rt.block_on(async {
+            store
+                .put(&Path::from("int96/part-0.parquet"), parquet_bytes.into())
+                .await
+                .unwrap();
+        });
+
+        let reader = AthenaParquetReader::try_new(
+            store,
+            rt.handle().clone(),
+            "memory://test/int96/",
+            1,
+            8192,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            reader.schema().field(0).data_type(),
+            &DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+        );
+
+        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        assert_eq!(batches.len(), 1);
+        let col = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::TimestampMillisecondArray>()
+            .unwrap();
+        assert_eq!(col.len(), 3);
+        assert_eq!(col.value(0), year_1_ms);
+        assert_eq!(col.value(1), year_9999_ms);
+        assert_eq!(col.null_count(), 1);
     }
 }
