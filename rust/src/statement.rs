@@ -210,16 +210,14 @@ impl AthenaStatement {
             &unload_sql,
         ))?;
 
-        // TODO (Approach C): consolidate all S3 operations onto ObjectStore,
-        // eliminating aws_sdk_s3::Client from AthenaState entirely.
         let store = self.state.build_object_store(&bucket)?;
         let reader = AthenaParquetReader::try_new(
             store,
             self.state.rt.handle().clone(),
-            &unload_prefix,
-            self.state.unload_reader_parallelism,
+            &unload_s3_uri,
+            self.state.unload_reader_target_partitions,
             self.state.read_batch_rows as usize,
-            false,
+            true,
         )?;
 
         Ok(Box::new(ExecuteResult::Parquet(reader)))
