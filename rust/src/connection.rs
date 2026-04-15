@@ -1,6 +1,5 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
-use crate::batch_reader::SingleBatchReader;
 use crate::error::ErrorHelper;
 use crate::state::AthenaState;
 use crate::statement::AthenaStatement;
@@ -35,7 +34,10 @@ impl Connection for AthenaConnection {
             .to_adbc())
     }
 
-    fn get_info(&self, codes: Option<HashSet<InfoCode>>) -> Result<impl RecordBatchReader + Send> {
+    fn get_info(
+        &self,
+        codes: Option<HashSet<InfoCode>>,
+    ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let vendor_version = self
             .state
             .rt
@@ -100,7 +102,7 @@ impl Connection for AthenaConnection {
         table_name: Option<&str>,
         table_type: Option<Vec<&str>>,
         column_name: Option<&str>,
-    ) -> Result<impl RecordBatchReader + Send> {
+    ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let inner = crate::get_objects::AthenaGetObjects::new(
             self.state.client.clone(),
             self.state.rt.handle().clone(),
@@ -127,16 +129,16 @@ impl Connection for AthenaConnection {
             .to_adbc())
     }
 
-    fn get_table_types(&self) -> Result<impl RecordBatchReader + Send> {
-        Err::<SingleBatchReader, Error>(
+    fn get_table_types(&self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        Err::<_, Error>(
             ErrorHelper::not_implemented()
                 .message("get_table_types not implemented")
                 .to_adbc(),
         )
     }
 
-    fn get_statistic_names(&self) -> Result<impl RecordBatchReader + Send> {
-        Err::<SingleBatchReader, Error>(
+    fn get_statistic_names(&self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        Err::<_, Error>(
             ErrorHelper::not_implemented()
                 .message("get_statistic_names not implemented")
                 .to_adbc(),
@@ -149,8 +151,8 @@ impl Connection for AthenaConnection {
         _db_schema: Option<&str>,
         _table_name: Option<&str>,
         _approximate: bool,
-    ) -> Result<impl RecordBatchReader + Send> {
-        Err::<SingleBatchReader, Error>(
+    ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        Err::<_, Error>(
             ErrorHelper::not_implemented()
                 .message("get_statistics not implemented")
                 .to_adbc(),
@@ -172,8 +174,8 @@ impl Connection for AthenaConnection {
     fn read_partition(
         &self,
         _partition: impl AsRef<[u8]>,
-    ) -> Result<impl RecordBatchReader + Send> {
-        Err::<SingleBatchReader, Error>(
+    ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        Err::<_, Error>(
             ErrorHelper::not_implemented()
                 .message("read_partition not implemented")
                 .to_adbc(),

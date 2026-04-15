@@ -178,7 +178,7 @@ impl RecordBatchReader for ExecuteResult {
 }
 
 impl AthenaStatement {
-    fn execute_unload(&self, query: &str) -> Result<ExecuteResult> {
+    fn execute_unload(&self, query: &str) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let output_location = self.state.output_location.as_ref().ok_or_else(|| {
             ErrorHelper::invalid_state()
                 .message("athena.output_location must be set to use unload_parquet execution mode")
@@ -221,7 +221,7 @@ impl AthenaStatement {
             self.state.read_batch_rows as usize,
         )?;
 
-        Ok(ExecuteResult::Parquet(reader))
+        Ok(Box::new(ExecuteResult::Parquet(reader)))
     }
 
     fn execute_bulk_ingest(&mut self) -> Result<Option<i64>> {
@@ -451,7 +451,7 @@ impl Statement for AthenaStatement {
         Ok(())
     }
 
-    fn execute(&mut self) -> Result<impl RecordBatchReader + Send> {
+    fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let query = self
             .query
             .as_ref()
@@ -487,12 +487,12 @@ impl Statement for AthenaStatement {
                 &query,
             ))?;
 
-            Ok(ExecuteResult::Api(AthenaBatchReader::try_new(
+            Ok(Box::new(ExecuteResult::Api(AthenaBatchReader::try_new(
                 self.state.client.clone(),
                 query_id,
                 self.state.rt.handle().clone(),
                 self.state.read_batch_rows,
-            )?))
+            )?)))
         }
     }
 

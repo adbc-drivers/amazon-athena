@@ -15,8 +15,14 @@ use tokio::runtime::Runtime;
 /// Bridges an AWS SDK [`SharedCredentialsProvider`] into the
 /// [`CredentialProvider`] interface required by `object_store`.
 #[derive(Debug)]
-struct SdkCredentialProvider {
+pub(crate) struct SdkCredentialProvider {
     inner: SharedCredentialsProvider,
+}
+
+impl SdkCredentialProvider {
+    pub(crate) fn new(inner: SharedCredentialsProvider) -> Self {
+        Self { inner }
+    }
 }
 
 #[async_trait]
@@ -195,9 +201,7 @@ impl AthenaState {
             builder = builder.with_region(region);
         }
         if let Some(creds) = &self.aws_credentials {
-            builder = builder.with_credentials(Arc::new(SdkCredentialProvider {
-                inner: creds.clone(),
-            }));
+            builder = builder.with_credentials(Arc::new(SdkCredentialProvider::new(creds.clone())));
         }
         let store = builder.build().map_err(|e| {
             ErrorHelper::io()
