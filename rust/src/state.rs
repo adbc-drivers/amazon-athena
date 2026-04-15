@@ -76,8 +76,8 @@ pub(crate) struct AthenaState {
     /// Arrow record batch size for Parquet reads; also used as the API page
     /// size for `GetQueryResults` (clamped to 1000, Athena's maximum).
     pub(crate) read_batch_rows: u32,
-    /// Number of parallel download+parse workers for the UNLOAD/Parquet path.
-    pub(crate) unload_reader_parallelism: usize,
+    /// DataFusion target_partitions for the UNLOAD/Parquet path.
+    pub(crate) unload_reader_target_partitions: usize,
     // Credential fields used by build_object_store:
     pub(crate) aws_region: Option<String>,
     pub(crate) aws_credentials: Option<SharedCredentialsProvider>,
@@ -150,12 +150,11 @@ impl AthenaState {
                 })?;
                 Ok(true)
             }
-            "athena.statement.unload_reader_parallelism" => {
+            "athena.statement.unload_reader.datafusion.target_partitions" => {
                 let v = ErrorHelper::option_as_string(&key, value)?;
-                // TODO(lidavidm): add generic helper to driverbase
-                self.unload_reader_parallelism = v.parse::<usize>().map_err(|e| {
+                self.unload_reader_target_partitions = v.parse::<usize>().map_err(|e| {
                     ErrorHelper::invalid_argument()
-                        .context("set athena.statement.unload_reader_parallelism")
+                        .context("set athena.statement.unload_reader.datafusion.target_partitions")
                         .message(format!("{e}"))
                         .to_adbc()
                 })?;
@@ -181,8 +180,8 @@ impl AthenaState {
             })),
             "athena.workgroup" => Some(Ok(self.workgroup.clone())),
             "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
-            "athena.statement.unload_reader_parallelism" => {
-                Some(Ok(self.unload_reader_parallelism.to_string()))
+            "athena.statement.unload_reader.datafusion.target_partitions" => {
+                Some(Ok(self.unload_reader_target_partitions.to_string()))
             }
             _ => None,
         }
