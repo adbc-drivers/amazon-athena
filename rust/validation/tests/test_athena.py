@@ -356,7 +356,9 @@ def test_unload_reader_parallelism_default(
 ) -> None:
     with conn.cursor() as cur:
         assert (
-            cur.adbc_statement.get_option("athena.statement.unload_reader.datafusion.target_partitions")
+            cur.adbc_statement.get_option(
+                "athena.statement.unload_reader.datafusion.target_partitions"
+            )
             == "2"
         )
 
@@ -370,7 +372,9 @@ def test_unload_reader_parallelism_set(
             **{"athena.statement.unload_reader.datafusion.target_partitions": "4"}
         )
         assert (
-            cur.adbc_statement.get_option("athena.statement.unload_reader.datafusion.target_partitions")
+            cur.adbc_statement.get_option(
+                "athena.statement.unload_reader.datafusion.target_partitions"
+            )
             == "4"
         )
 
@@ -382,5 +386,7 @@ def test_unload_reader_parallelism_invalid(
     with conn.cursor() as cur:
         with pytest.raises(adbc_driver_manager.ProgrammingError):
             cur.adbc_statement.set_options(
-                **{"athena.statement.unload_reader.datafusion.target_partitions": "not_a_number"}
+                **{
+                    "athena.statement.unload_reader.datafusion.target_partitions": "not_a_number"
+                }
             )
