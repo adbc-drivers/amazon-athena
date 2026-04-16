@@ -194,8 +194,8 @@ impl Database for AthenaDatabase {
             ingest_staging_location,
             execution_mode,
             workgroup,
-            read_batch_rows: 8192,
-            unload_reader_target_partitions: 2,
+            read_batch_rows: 16384,
+            unload_reader_target_partitions: 16,
             aws_region,
             aws_credentials: credentials_provider,
         };
