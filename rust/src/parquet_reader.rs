@@ -190,6 +190,9 @@ impl AthenaParquetReader {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::error!(error = %e, "DataFusion failed to create ListingTable");
+                    let _ = output_tx
+                        .send(Err(ArrowError::ExternalError(Box::new(e))))
+                        .await;
                     return;
                 }
             };
@@ -228,10 +231,10 @@ impl AthenaParquetReader {
 
         let schema = rt_handle
             .block_on(schema_rx)
-            .map_err(|_| {
+            .map_err(|e| {
                 ErrorHelper::io()
                     .context("set up DataFusion Parquet reader")
-                    .message("schema channel closed unexpectedly")
+                    .format(format_args!("schema channel closed unexpectedly: {e}"))
                     .to_adbc()
             })?
             .map_err(|e| {
