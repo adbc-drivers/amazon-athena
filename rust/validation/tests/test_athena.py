@@ -324,7 +324,7 @@ def test_read_batch_rows_default(
 ) -> None:
     with conn.cursor() as cur:
         assert (
-            cur.adbc_statement.get_option("athena.statement.read_batch_rows") == "8192"
+            cur.adbc_statement.get_option("athena.statement.read_batch_rows") == "16384"
         )
 
 
@@ -359,7 +359,7 @@ def test_unload_reader_parallelism_default(
             cur.adbc_statement.get_option(
                 "athena.statement.unload_reader.datafusion.target_partitions"
             )
-            == "2"
+            == "16"
         )
 
 

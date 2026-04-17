@@ -3,15 +3,15 @@
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{ArrowError, SchemaRef};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
 use datafusion_datasource_parquet::file_format::ParquetFormat;
 use driverbase::error::ErrorHelper as _;
 use futures::StreamExt;
-use object_store::ObjectStore;
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -32,15 +32,18 @@ pub(crate) struct AthenaParquetReader {
 }
 
 impl AthenaParquetReader {
-    /// Create a new reader for Parquet files at `prefix_url`.
+    /// Create a new reader from an UNLOAD manifest file.
     ///
-    /// `prefix_url` must be a full URL, e.g. `"s3://bucket/path/to/prefix/"`.
-    /// The caller-supplied `store` is registered with DataFusion under the
-    /// scheme+host of `prefix_url`.
+    /// `manifest_url` must be a full URL to the manifest file, e.g.
+    /// `"s3://bucket/path/to/manifest"`.  The manifest is a newline-delimited
+    /// list of S3 URLs pointing to the Parquet files written by UNLOAD.
+    ///
+    /// The caller-supplied `store` is used to fetch the manifest and is also
+    /// registered with DataFusion under the scheme+host of `manifest_url`.
     pub(crate) fn try_new(
         store: Arc<dyn ObjectStore>,
         rt_handle: Handle,
-        prefix_url: &str,
+        manifest_url: &str,
         parallelism: usize,
         batch_size: usize,
         enable_cleanup: bool,
@@ -52,93 +55,159 @@ impl AthenaParquetReader {
         );
         let _guard = span.enter();
 
-        let parsed = Url::parse(prefix_url).map_err(|e| {
+        let parsed_manifest = Url::parse(manifest_url).map_err(|e| {
             ErrorHelper::invalid_argument()
-                .context("parse UNLOAD prefix URL")
+                .context("parse manifest URL")
                 .message(format!("{e}"))
                 .to_adbc()
         })?;
 
-        let path_str = parsed.path().trim_start_matches('/').trim_end_matches('/');
-
-        let mut base_url = parsed.clone();
+        let mut base_url = parsed_manifest.clone();
         base_url.set_path("");
 
-        let list_start = std::time::Instant::now();
-        let object_metas = rt_handle.block_on(list_parquet_metas(Arc::clone(&store), path_str))?;
-        span.record("num_files", object_metas.len());
-        tracing::debug!(
-            elapsed_ms = list_start.elapsed().as_millis(),
-            num_files = object_metas.len(),
-            "listed UNLOAD files",
-        );
+        let manifest_path = Path::from(parsed_manifest.path().trim_start_matches('/'));
 
-        if object_metas.is_empty() {
-            return Err(ErrorHelper::io()
-                .context("read UNLOAD output")
-                .message(format!(
-                    "no Parquet files found under UNLOAD prefix: {}",
-                    prefix_url
-                ))
-                .to_adbc());
-        }
-
-        let all_paths: Vec<Path> = object_metas.into_iter().map(|m| m.location).collect();
-
-        let store_for_df = Arc::clone(&store);
-        let prefix_url_owned = prefix_url.to_string();
-
-        let (ctx, schema) = rt_handle
-            .block_on(async move {
-                let session_config = SessionConfig::new()
-                    .with_target_partitions(parallelism)
-                    .with_batch_size(batch_size);
-                let ctx = SessionContext::new_with_config(session_config);
-                ctx.register_object_store(&base_url, Arc::clone(&store_for_df));
-
-                let root = ListingTableUrl::parse(&prefix_url_owned)
-                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
-                let opts = ListingOptions::new(Arc::new(
-                    ParquetFormat::default()
-                        .with_force_view_types(false)
-                        .with_coerce_int96(Some("ms".to_string())),
-                ))
-                .with_file_extension("");
-                let df_config = ListingTableConfig::new(root)
-                    .with_listing_options(opts)
-                    .infer_schema(&ctx.state())
-                    .await?;
-
-                let raw_schema = df_config.file_schema.as_ref().ok_or_else(|| {
-                    datafusion::error::DataFusionError::Internal(
-                        "infer_schema returned no file schema".into(),
-                    )
-                })?;
-                let coerced = coerce_schema(raw_schema);
-                let df_config = df_config.with_schema(Arc::clone(&coerced));
-
-                let table = ListingTable::try_new(df_config)?;
-                ctx.register_table("t", Arc::new(table))?;
-
-                Ok::<_, datafusion::error::DataFusionError>((ctx, coerced))
-            })
+        // Download the manifest — one small HTTP GET, much faster than ListObjects.
+        let manifest_start = std::time::Instant::now();
+        let manifest_bytes = rt_handle
+            .block_on(async { store.get(&manifest_path).await?.bytes().await })
             .map_err(|e| {
                 ErrorHelper::io()
-                    .context("set up DataFusion Parquet reader")
+                    .context("read UNLOAD manifest")
                     .message(format!("{e}"))
                     .to_adbc()
             })?;
 
-        let (output_tx, output_rx) = tokio::sync::mpsc::channel(parallelism * 2);
+        let manifest_content = std::str::from_utf8(&manifest_bytes).map_err(|e| {
+            ErrorHelper::io()
+                .context("parse UNLOAD manifest")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+
+        let file_urls: Vec<String> = manifest_content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        tracing::debug!(
+            elapsed_ms = manifest_start.elapsed().as_millis(),
+            num_files = file_urls.len(),
+            "parsed UNLOAD manifest",
+        );
+
+        if file_urls.is_empty() {
+            return Err(ErrorHelper::io()
+                .context("read UNLOAD manifest")
+                .message(format!("manifest is empty: {}", manifest_url))
+                .to_adbc());
+        }
+
+        span.record("num_files", file_urls.len());
+
+        let all_paths: Vec<Path> = if enable_cleanup {
+            let mut paths: Vec<Path> = file_urls
+                .iter()
+                .filter_map(|url| {
+                    Url::parse(url)
+                        .ok()
+                        .map(|u| Path::from(u.path().trim_start_matches('/')))
+                })
+                .collect();
+            // Clean up the manifest itself too.
+            paths.push(manifest_path);
+            paths
+        } else {
+            Vec::new()
+        };
+
+        // hardcoded buffer size for backpressure
+        let (output_tx, output_rx) = tokio::sync::mpsc::channel(4);
+        let (schema_tx, schema_rx) =
+            tokio::sync::oneshot::channel::<std::result::Result<SchemaRef, String>>();
+
+        let store_for_df = Arc::clone(&store);
+        let file_urls_owned = file_urls;
 
         let execution_handle = rt_handle.spawn(async move {
-            let df = match ctx.table("t").await {
-                Ok(df) => df,
+            let session_config = SessionConfig::new()
+                .with_target_partitions(parallelism)
+                .with_batch_size(batch_size);
+            let ctx = SessionContext::new_with_config(session_config);
+            ctx.register_object_store(&base_url, Arc::clone(&store_for_df));
+
+            let opts = ListingOptions::new(Arc::new(
+                ParquetFormat::default()
+                    .with_force_view_types(false)
+                    .with_coerce_int96(Some("ms".to_string())),
+            ))
+            .with_file_extension("");
+
+            // Build one ListingTableUrl per file from the manifest — DataFusion
+            // will HEAD each file directly instead of doing a ListObjects scan.
+            let roots = match file_urls_owned
+                .iter()
+                .map(|u| ListingTableUrl::parse(u).map_err(|e| format!("{e}")))
+                .collect::<std::result::Result<Vec<_>, _>>()
+            {
+                Ok(r) => r,
                 Err(e) => {
-                    tracing::error!(error = %e, "DataFusion failed to resolve table");
+                    let _ = schema_tx.send(Err(e));
                     return;
                 }
             };
+
+            let df_config = match ListingTableConfig::new_with_multi_paths(roots)
+                .with_listing_options(opts)
+                .infer_schema(&ctx.state())
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = schema_tx.send(Err(format!("{e}")));
+                    return;
+                }
+            };
+
+            let schema = match df_config.file_schema.clone() {
+                Some(s) => s,
+                None => {
+                    let _ = schema_tx.send(Err("infer_schema returned no file schema".into()));
+                    return;
+                }
+            };
+
+            let df_config = df_config.with_schema(Arc::clone(&schema));
+
+            if schema_tx.send(Ok(schema)).is_err() {
+                // try_new has already given up; abort.
+                return;
+            }
+
+            let table = match ListingTable::try_new(df_config) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!(error = %e, "DataFusion failed to create ListingTable");
+                    return;
+                }
+            };
+
+            if ctx.register_table("t", Arc::new(table)).is_err() {
+                return;
+            }
+
+            let df = match ctx.table("t").await {
+                Ok(df) => df,
+                Err(e) => {
+                    let _ = output_tx
+                        .send(Err(ArrowError::ExternalError(Box::new(e))))
+                        .await;
+                    return;
+                }
+            };
+
             let mut stream = match df.execute_stream().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -148,6 +217,7 @@ impl AthenaParquetReader {
                     return;
                 }
             };
+
             while let Some(batch) = stream.next().await {
                 let result = batch.map_err(|e| ArrowError::ExternalError(Box::new(e)));
                 if output_tx.send(result).await.is_err() {
@@ -156,17 +226,28 @@ impl AthenaParquetReader {
             }
         });
 
+        let schema = rt_handle
+            .block_on(schema_rx)
+            .map_err(|_| {
+                ErrorHelper::io()
+                    .context("set up DataFusion Parquet reader")
+                    .message("schema channel closed unexpectedly")
+                    .to_adbc()
+            })?
+            .map_err(|e| {
+                ErrorHelper::io()
+                    .context("set up DataFusion Parquet reader")
+                    .message(e)
+                    .to_adbc()
+            })?;
+
         drop(_guard);
 
         Ok(Self {
             output_rx,
             schema,
             execution_handle: Some(execution_handle),
-            all_paths: if enable_cleanup {
-                all_paths
-            } else {
-                Vec::new()
-            },
+            all_paths,
             store,
             rt_handle,
             span,
@@ -211,10 +292,18 @@ impl Iterator for AthenaParquetReader {
         let recv_start = std::time::Instant::now();
         let result = self.rt_handle.block_on(self.output_rx.recv());
         if result.is_some() {
-            tracing::debug!(
-                elapsed_ms = recv_start.elapsed().as_millis(),
-                "received batch",
-            );
+            if let Some(Ok(ref batch)) = result {
+                tracing::trace!(
+                    elapsed_ms = recv_start.elapsed().as_millis(),
+                    num_rows = batch.num_rows(),
+                    "received batch with rows"
+                );
+            } else {
+                tracing::debug!(
+                    elapsed_ms = recv_start.elapsed().as_millis(),
+                    "received batch with error"
+                );
+            }
         }
         result
     }
@@ -227,49 +316,8 @@ impl RecordBatchReader for AthenaParquetReader {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Tests
 // ---------------------------------------------------------------------------
-
-/// Coerce any Timestamp fields with non-Millisecond resolution to Millisecond,
-/// since Athena timestamps have millisecond precision regardless of what the
-/// Parquet file metadata says.
-fn coerce_schema(schema: &SchemaRef) -> SchemaRef {
-    let fields: Vec<Arc<Field>> = schema
-        .fields()
-        .iter()
-        .map(|f| match f.data_type() {
-            DataType::Timestamp(unit, tz) if *unit != TimeUnit::Millisecond => Arc::new(
-                Field::new(
-                    f.name(),
-                    DataType::Timestamp(TimeUnit::Millisecond, tz.clone()),
-                    f.is_nullable(),
-                )
-                .with_metadata(f.metadata().clone()),
-            ),
-            _ => Arc::clone(f),
-        })
-        .collect();
-    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-}
-
-/// List all Parquet object metadata under the given path prefix.
-async fn list_parquet_metas(
-    store: Arc<dyn ObjectStore>,
-    prefix: &str,
-) -> Result<Vec<object_store::ObjectMeta>> {
-    use futures::TryStreamExt;
-    let prefix_path = Path::from(prefix);
-    store
-        .list(Some(&prefix_path))
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|e| {
-            ErrorHelper::io()
-                .context("list UNLOAD output files")
-                .message(format!("{e}"))
-                .to_adbc()
-        })
-}
 
 #[cfg(test)]
 mod tests {
@@ -320,6 +368,24 @@ mod tests {
         (store, rt)
     }
 
+    /// Write `manifest_content` (newline-delimited URLs) to the store at
+    /// `manifest_path`, then return the full `memory://test/<manifest_path>` URL.
+    fn put_manifest(
+        store: &Arc<InMemory>,
+        rt: &tokio::runtime::Runtime,
+        manifest_path: &str,
+        file_urls: &[&str],
+    ) -> String {
+        let content: String = file_urls.join("\n") + "\n";
+        rt.block_on(async {
+            store
+                .put(&Path::from(manifest_path), Bytes::from(content).into())
+                .await
+                .unwrap();
+        });
+        format!("memory://test/{}", manifest_path)
+    }
+
     #[test]
     fn test_single_file_roundtrip() {
         let (store, rt) = make_test_store();
@@ -334,16 +400,16 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let manifest_url = put_manifest(
+            &store,
+            &rt,
+            "prefix/manifest",
+            &["memory://test/prefix/part-0.parquet"],
+        );
 
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            "memory://test/prefix/",
-            2,
-            8192,
-            false,
-        )
-        .unwrap();
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 2, 8192, false)
+                .unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         assert_eq!(batches.len(), 1);
@@ -380,16 +446,19 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let manifest_url = put_manifest(
+            &store,
+            &rt,
+            "multi/manifest",
+            &[
+                "memory://test/multi/part-0.parquet",
+                "memory://test/multi/part-1.parquet",
+            ],
+        );
 
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            "memory://test/multi/",
-            2,
-            8192,
-            false,
-        )
-        .unwrap();
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 2, 8192, false)
+                .unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -418,16 +487,19 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let manifest_url = put_manifest(
+            &store,
+            &rt,
+            "ts/manifest",
+            &[
+                "memory://test/ts/part-0.parquet",
+                "memory://test/ts/part-1.parquet",
+            ],
+        );
 
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            "memory://test/ts/",
-            2,
-            8192,
-            false,
-        )
-        .unwrap();
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 2, 8192, false)
+                .unwrap();
 
         assert_eq!(
             reader.schema().field(0).data_type(),
@@ -440,13 +512,21 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_prefix_returns_error() {
+    fn test_empty_manifest_returns_error() {
         let (store, rt) = make_test_store();
+
+        // Put an empty manifest (no file URLs).
+        rt.block_on(async {
+            store
+                .put(&Path::from("empty/manifest"), Bytes::from("").into())
+                .await
+                .unwrap();
+        });
 
         let result = AthenaParquetReader::try_new(
             store,
             rt.handle().clone(),
-            "memory://test/empty/",
+            "memory://test/empty/manifest",
             2,
             8192,
             false,
@@ -454,7 +534,7 @@ mod tests {
 
         assert!(result.is_err());
         let msg = format!("{:?}", result.err().unwrap());
-        assert!(msg.contains("no Parquet files found"));
+        assert!(msg.contains("manifest is empty"));
     }
 
     fn make_string_binary_batch() -> RecordBatch {
@@ -490,16 +570,16 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let manifest_url = put_manifest(
+            &store,
+            &rt,
+            "strbin/manifest",
+            &["memory://test/strbin/part-0.parquet"],
+        );
 
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            "memory://test/strbin/",
-            1,
-            8192,
-            false,
-        )
-        .unwrap();
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 1, 8192, false)
+                .unwrap();
 
         // Schema must expose Utf8 and Binary — not Utf8View / BinaryView
         assert_eq!(reader.schema().field(0).data_type(), &DataType::Utf8);
@@ -583,16 +663,16 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let manifest_url = put_manifest(
+            &store,
+            &rt,
+            "int96/manifest",
+            &["memory://test/int96/part-0.parquet"],
+        );
 
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            "memory://test/int96/",
-            1,
-            8192,
-            false,
-        )
-        .unwrap();
+        let reader =
+            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 1, 8192, false)
+                .unwrap();
 
         assert_eq!(
             reader.schema().field(0).data_type(),

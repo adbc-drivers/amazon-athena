@@ -34,14 +34,19 @@ impl AthenaStatement {
     }
 }
 
+struct QueryResult {
+    query_id: String,
+    /// S3 URL of the UNLOAD manifest file; only present for UNLOAD queries.
+    data_manifest_location: Option<String>,
+}
+
 /// Submit a query to Athena and poll until it completes.
-/// Returns the query execution ID on success.
 async fn submit_and_wait(
     client: &Client,
     output_location: &Option<String>,
     workgroup: &str,
     query: &str,
-) -> Result<String> {
+) -> Result<QueryResult> {
     let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
     let _guard = span.enter();
 
@@ -81,7 +86,7 @@ async fn submit_and_wait(
         "query submitted",
     );
 
-    let mut backoff = Backoff::new(100, 10000, 1.5);
+    let mut backoff = Backoff::new(100, 750, 1.25);
     let mut poll_count: u32 = 0;
     loop {
         let status_resp = client
@@ -131,7 +136,14 @@ async fn submit_and_wait(
                     polls = poll_count,
                     "query succeeded",
                 );
-                return Ok(query_id);
+                let data_manifest_location = execution
+                    .statistics()
+                    .and_then(|s| s.data_manifest_location())
+                    .map(str::to_string);
+                return Ok(QueryResult {
+                    query_id,
+                    data_manifest_location,
+                });
             }
             aws_sdk_athena::types::QueryExecutionState::Failed => {
                 let reason = status.state_change_reason().unwrap_or("Unknown failure");
@@ -203,18 +215,24 @@ impl AthenaStatement {
 
         let client = self.state.client.clone();
         let output_loc = self.state.output_location.clone();
-        self.state.rt.handle().block_on(submit_and_wait(
+        let result = self.state.rt.handle().block_on(submit_and_wait(
             &client,
             &output_loc,
             &self.state.workgroup,
             &unload_sql,
         ))?;
 
+        let manifest_url = result.data_manifest_location.ok_or_else(|| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("execute UNLOAD query")
+                .message("no DataManifestLocation in query response")
+                .to_adbc()
+        })?;
         let store = self.state.build_object_store(&bucket)?;
         let reader = AthenaParquetReader::try_new(
             store,
             self.state.rt.handle().clone(),
-            &unload_s3_uri,
+            &manifest_url,
             self.state.unload_reader_target_partitions,
             self.state.read_batch_rows as usize,
             true,
@@ -479,12 +497,13 @@ impl Statement for AthenaStatement {
             let client = self.state.client.clone();
             let output_location = self.state.output_location.clone();
 
-            let query_id = self.state.rt.handle().block_on(submit_and_wait(
+            let result = self.state.rt.handle().block_on(submit_and_wait(
                 &client,
                 &output_location,
                 &self.state.workgroup,
                 &query,
             ))?;
+            let query_id = result.query_id;
 
             Ok(Box::new(ExecuteResult::Api(AthenaBatchReader::try_new(
                 self.state.client.clone(),

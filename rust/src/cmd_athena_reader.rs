@@ -44,9 +44,9 @@ pub fn main() {
         let reader = parquet_reader::AthenaParquetReader::try_new(
             store,
             runtime.handle().clone(),
-            "s3://columnar-lidavidm-athena-test/unload-scan-test/",
-            2,
-            65536,
+            "s3://columnar-lidavidm-athena-test/unload-scan-test.csv",
+            16,
+            16384,
             false,
         )
         .expect("create reader");
