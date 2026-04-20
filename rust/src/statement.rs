@@ -275,6 +275,7 @@ impl AthenaStatement {
 
     fn execute_bulk_ingest(&mut self) -> Result<Option<i64>> {
         use adbc_core::options::IngestMode;
+        self.reset_cancel_state();
 
         let table_name = self
             .ingest_state

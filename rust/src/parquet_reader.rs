@@ -776,8 +776,7 @@ mod tests {
             .map(|i| format!("memory://test/cancel10/part-{i}.parquet"))
             .collect();
         let file_url_refs: Vec<&str> = file_urls.iter().map(String::as_str).collect();
-        let manifest_url =
-            put_manifest(&store, &rt, "cancel10/manifest", &file_url_refs);
+        let manifest_url = put_manifest(&store, &rt, "cancel10/manifest", &file_url_refs);
 
         let token = CancellationToken::new();
         let reader = AthenaParquetReader::try_new(
