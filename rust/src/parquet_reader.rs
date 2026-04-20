@@ -780,7 +780,7 @@ mod tests {
             put_manifest(&store, &rt, "cancel10/manifest", &file_url_refs);
 
         let token = CancellationToken::new();
-        let mut reader = AthenaParquetReader::try_new(
+        let reader = AthenaParquetReader::try_new(
             Arc::clone(&store) as Arc<dyn ObjectStore>,
             rt.handle().clone(),
             &manifest_url,
