@@ -13,6 +13,8 @@ use arrow_schema::{ArrowError, Schema, SchemaRef};
 use aws_sdk_athena::Client;
 use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 pub struct AthenaStatement {
     state: AthenaState,
@@ -20,6 +22,8 @@ pub struct AthenaStatement {
     ingest_state: BulkIngestState<ErrorHelper>,
     bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
     last_execution_mode: Option<ExecutionMode>,
+    cancel_token: CancellationToken,
+    current_query_id: Arc<Mutex<Option<String>>>,
 }
 
 impl AthenaStatement {
@@ -30,6 +34,8 @@ impl AthenaStatement {
             ingest_state: Default::default(),
             bind_stream: None,
             last_execution_mode: None,
+            cancel_token: CancellationToken::new(),
+            current_query_id: Arc::new(Mutex::new(None)),
         }
     }
 }
