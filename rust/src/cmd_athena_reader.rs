@@ -13,8 +13,16 @@ mod error;
 mod parquet_reader;
 mod state;
 
+struct Args {
+    #[arg(short, long, default_value_t = 16)]
+    parallelism: usize,
+    #[arg(short, long, default_value_t = 16384)]
+    batch_size: usize,
+}
+
 // Helper to be able to benchmark just reading an UNLOADed dataset
 pub fn main() {
+    let args = Args::parse();
     let runtime = Runtime::new().expect("create runtime");
 
     let (aws_config, credentials_provider) = {
@@ -40,22 +48,23 @@ pub fn main() {
     };
 
     let start = std::time::Instant::now();
+    let mut total_rows = 0;
     {
         let reader = parquet_reader::AthenaParquetReader::try_new(
             store,
             runtime.handle().clone(),
             "s3://columnar-lidavidm-athena-test/unload-scan-test.csv",
-            16,
-            16384,
+            args.parallelism,
+            args.batch_size,
             false,
         )
         .expect("create reader");
 
         for maybe_batch in reader {
             let batch = maybe_batch.expect("read batch");
-            println!("Read batch with {} rows", batch.num_rows());
+            total_rows += batch.num_rows();
         }
         // Force drop here
     }
-    println!("Elapsed: {:.2?}", start.elapsed());
+    println!("{total_rows} rows in {:.2?}", start.elapsed());
 }
