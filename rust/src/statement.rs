@@ -242,6 +242,7 @@ impl AthenaStatement {
             self.state.unload_reader_target_partitions,
             self.state.read_batch_rows as usize,
             true,
+            self.cancel_token.clone(),
         )?;
 
         Ok(Box::new(ExecuteResult::Parquet(reader)))

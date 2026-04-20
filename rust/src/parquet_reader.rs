@@ -15,6 +15,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 /// A RecordBatchReader that reads Parquet files written by an Athena UNLOAD
@@ -47,6 +48,7 @@ impl AthenaParquetReader {
         parallelism: usize,
         batch_size: usize,
         enable_cleanup: bool,
+        cancel_token: CancellationToken,
     ) -> Result<Self> {
         let span = tracing::debug_span!(
             "athena.parquet_reader",
@@ -221,10 +223,29 @@ impl AthenaParquetReader {
                 }
             };
 
-            while let Some(batch) = stream.next().await {
-                let result = batch.map_err(|e| ArrowError::ExternalError(Box::new(e)));
-                if output_tx.send(result).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        let _ = output_tx
+                            .send(Err(ArrowError::ExternalError(Box::new(
+                                ErrorHelper::cancelled()
+                                    .context("read UNLOAD results")
+                                    .message("cancelled")
+                                    .to_adbc(),
+                            ))))
+                            .await;
+                        return;
+                    }
+                    batch = stream.next() => match batch {
+                        Some(b) => {
+                            let result = b.map_err(|e| ArrowError::ExternalError(Box::new(e)));
+                            if output_tx.send(result).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
                 }
             }
         });
@@ -410,9 +431,16 @@ mod tests {
             &["memory://test/prefix/part-0.parquet"],
         );
 
-        let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 2, 8192, false)
-                .unwrap();
+        let reader = AthenaParquetReader::try_new(
+            store,
+            rt.handle().clone(),
+            &manifest_url,
+            2,
+            8192,
+            false,
+            CancellationToken::new(),
+        )
+        .unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         assert_eq!(batches.len(), 1);
@@ -459,9 +487,16 @@ mod tests {
             ],
         );
 
-        let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 2, 8192, false)
-                .unwrap();
+        let reader = AthenaParquetReader::try_new(
+            store,
+            rt.handle().clone(),
+            &manifest_url,
+            2,
+            8192,
+            false,
+            CancellationToken::new(),
+        )
+        .unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -500,9 +535,16 @@ mod tests {
             ],
         );
 
-        let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 2, 8192, false)
-                .unwrap();
+        let reader = AthenaParquetReader::try_new(
+            store,
+            rt.handle().clone(),
+            &manifest_url,
+            2,
+            8192,
+            false,
+            CancellationToken::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             reader.schema().field(0).data_type(),
@@ -533,6 +575,7 @@ mod tests {
             2,
             8192,
             false,
+            CancellationToken::new(),
         );
 
         assert!(result.is_err());
@@ -580,9 +623,16 @@ mod tests {
             &["memory://test/strbin/part-0.parquet"],
         );
 
-        let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 1, 8192, false)
-                .unwrap();
+        let reader = AthenaParquetReader::try_new(
+            store,
+            rt.handle().clone(),
+            &manifest_url,
+            1,
+            8192,
+            false,
+            CancellationToken::new(),
+        )
+        .unwrap();
 
         // Schema must expose Utf8 and Binary — not Utf8View / BinaryView
         assert_eq!(reader.schema().field(0).data_type(), &DataType::Utf8);
@@ -673,9 +723,16 @@ mod tests {
             &["memory://test/int96/part-0.parquet"],
         );
 
-        let reader =
-            AthenaParquetReader::try_new(store, rt.handle().clone(), &manifest_url, 1, 8192, false)
-                .unwrap();
+        let reader = AthenaParquetReader::try_new(
+            store,
+            rt.handle().clone(),
+            &manifest_url,
+            1,
+            8192,
+            false,
+            CancellationToken::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             reader.schema().field(0).data_type(),
@@ -724,7 +781,7 @@ mod tests {
 
         let token = CancellationToken::new();
         let mut reader = AthenaParquetReader::try_new(
-            Arc::clone(&store),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
             rt.handle().clone(),
             &manifest_url,
             1,

@@ -57,6 +57,7 @@ pub fn main() {
             args.parallelism,
             args.batch_size,
             false,
+            tokio_util::sync::CancellationToken::new(),
         )
         .expect("create reader");
 
