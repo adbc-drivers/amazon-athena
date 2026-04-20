@@ -23,6 +23,7 @@ pub struct AthenaStatement {
     bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
     last_execution_mode: Option<ExecutionMode>,
     cancel_token: CancellationToken,
+    #[allow(dead_code)]
     current_query_id: Arc<Mutex<Option<String>>>,
 }
 
