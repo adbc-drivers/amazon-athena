@@ -41,7 +41,9 @@ impl AthenaStatement {
 
     fn reset_cancel_state(&mut self) {
         self.cancel_token = CancellationToken::new();
-        *self.current_query_id.lock().unwrap() = None;
+        if let Ok(mut guard) = self.current_query_id.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -93,7 +95,9 @@ async fn submit_and_wait(
         })?
         .to_string();
 
-    *current_query_id.lock().unwrap() = Some(query_id.clone());
+    if let Ok(mut guard) = current_query_id.lock() {
+        *guard = Some(query_id.clone());
+    }
     span.record("query_id", &query_id);
     tracing::debug!(
         elapsed_ms = submit_start.elapsed().as_millis(),
@@ -167,9 +171,9 @@ async fn submit_and_wait(
                     .to_adbc());
             }
             aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                return Err(ErrorHelper::internal(driverbase::location!())
+                return Err(ErrorHelper::cancelled()
                     .context("execute query")
-                    .message("query cancelled")
+                    .message("query cancelled by Athena")
                     .to_adbc());
             }
             _ => {
