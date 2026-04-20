@@ -694,4 +694,65 @@ mod tests {
         assert_eq!(col.value(1), year_9999_ms);
         assert_eq!(col.null_count(), 1);
     }
+
+    #[test]
+    fn test_cancel_terminates_reader() {
+        use tokio_util::sync::CancellationToken;
+
+        let (store, rt) = make_test_store();
+
+        // Write 10 small Parquet files so the channel buffer (4) fills before
+        // cancellation fires, guaranteeing the cancel branch is exercised.
+        for i in 0..10i32 {
+            let batch = make_batch(&[i]);
+            rt.block_on(async {
+                store
+                    .put(
+                        &Path::from(format!("cancel10/part-{i}.parquet")),
+                        to_parquet_bytes(&batch).into(),
+                    )
+                    .await
+                    .unwrap();
+            });
+        }
+        let file_urls: Vec<String> = (0..10)
+            .map(|i| format!("memory://test/cancel10/part-{i}.parquet"))
+            .collect();
+        let file_url_refs: Vec<&str> = file_urls.iter().map(String::as_str).collect();
+        let manifest_url =
+            put_manifest(&store, &rt, "cancel10/manifest", &file_url_refs);
+
+        let token = CancellationToken::new();
+        let mut reader = AthenaParquetReader::try_new(
+            Arc::clone(&store),
+            rt.handle().clone(),
+            &manifest_url,
+            1,
+            8192,
+            false,
+            token.clone(),
+        )
+        .unwrap();
+
+        // Cancel before consuming any batches.
+        token.cancel();
+
+        // Collect everything the reader produces — it must terminate.
+        let results: Vec<_> = reader.collect();
+
+        // There must be at least one cancellation error in the output.
+        let has_cancel_error = results.iter().any(|r| match r {
+            Err(e) => format!("{e:?}").to_lowercase().contains("cancel"),
+            Ok(_) => false,
+        });
+        assert!(
+            has_cancel_error,
+            "expected a cancellation error; got {} results: {:?}",
+            results.len(),
+            results
+                .iter()
+                .map(|r| r.as_ref().map(|b| b.num_rows()).map_err(|e| format!("{e}")))
+                .collect::<Vec<_>>()
+        );
+    }
 }
