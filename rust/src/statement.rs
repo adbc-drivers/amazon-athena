@@ -13,6 +13,8 @@ use arrow_schema::{ArrowError, Schema, SchemaRef};
 use aws_sdk_athena::Client;
 use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 pub struct AthenaStatement {
     state: AthenaState,
@@ -20,6 +22,8 @@ pub struct AthenaStatement {
     ingest_state: BulkIngestState<ErrorHelper>,
     bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
     last_execution_mode: Option<ExecutionMode>,
+    cancel_token: CancellationToken,
+    current_query_id: Arc<Mutex<Option<String>>>,
 }
 
 impl AthenaStatement {
@@ -30,6 +34,15 @@ impl AthenaStatement {
             ingest_state: Default::default(),
             bind_stream: None,
             last_execution_mode: None,
+            cancel_token: CancellationToken::new(),
+            current_query_id: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn reset_cancel_state(&mut self) {
+        self.cancel_token = CancellationToken::new();
+        if let Ok(mut guard) = self.current_query_id.lock() {
+            *guard = None;
         }
     }
 }
@@ -46,6 +59,8 @@ async fn submit_and_wait(
     output_location: &Option<String>,
     workgroup: &str,
     query: &str,
+    cancel_token: &CancellationToken,
+    current_query_id: &Arc<Mutex<Option<String>>>,
 ) -> Result<QueryResult> {
     let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
     let _guard = span.enter();
@@ -80,6 +95,9 @@ async fn submit_and_wait(
         })?
         .to_string();
 
+    if let Ok(mut guard) = current_query_id.lock() {
+        *guard = Some(query_id.clone());
+    }
     span.record("query_id", &query_id);
     tracing::debug!(
         elapsed_ms = submit_start.elapsed().as_millis(),
@@ -153,12 +171,23 @@ async fn submit_and_wait(
                     .to_adbc());
             }
             aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                return Err(ErrorHelper::internal(driverbase::location!())
+                return Err(ErrorHelper::cancelled()
                     .context("execute query")
-                    .message("query cancelled")
+                    .message("query cancelled by Athena")
                     .to_adbc());
             }
-            _ => tokio::time::sleep(backoff.next_delay()).await,
+            _ => {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        return Err(ErrorHelper::cancelled()
+                            .context("execute query")
+                            .message("cancelled")
+                            .to_adbc());
+                    }
+                    _ = tokio::time::sleep(backoff.next_delay()) => {}
+                }
+            }
         }
     }
 }
@@ -220,6 +249,8 @@ impl AthenaStatement {
             &output_loc,
             &self.state.workgroup,
             &unload_sql,
+            &self.cancel_token,
+            &self.current_query_id,
         ))?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
@@ -236,6 +267,7 @@ impl AthenaStatement {
             self.state.unload_reader_target_partitions,
             self.state.read_batch_rows as usize,
             true,
+            self.cancel_token.clone(),
         )?;
 
         Ok(Box::new(ExecuteResult::Parquet(reader)))
@@ -243,6 +275,7 @@ impl AthenaStatement {
 
     fn execute_bulk_ingest(&mut self) -> Result<Option<i64>> {
         use adbc_core::options::IngestMode;
+        self.reset_cancel_state();
 
         let table_name = self
             .ingest_state
@@ -279,6 +312,8 @@ impl AthenaStatement {
         let s3_client = self.state.s3_client.clone();
         let output_location = self.state.output_location.clone();
         let workgroup = self.state.workgroup.clone();
+        let cancel_token = self.cancel_token.clone();
+        let current_query_id = Arc::clone(&self.current_query_id);
 
         let db_schema = self
             .ingest_state
@@ -313,7 +348,7 @@ impl AthenaStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &output_location, &workgroup, &drop_sql).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &drop_sql, &cancel_token, &current_query_id).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -400,7 +435,7 @@ impl AthenaStatement {
                 staging_bucket,
                 staging_key_prefix
             );
-            submit_and_wait(&client, &output_location, &workgroup, &create_staging_sql).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &create_staging_sql, &cancel_token, &current_query_id).await?;
 
             match resolved_mode {
                 IngestMode::Create => {
@@ -426,7 +461,7 @@ impl AthenaStatement {
                         "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
                         table_name, final_bucket, final_prefix, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &ctas_sql).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &ctas_sql, &cancel_token, &current_query_id).await?;
                 }
                 IngestMode::Append => {
                     // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
@@ -435,7 +470,7 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &insert_sql).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &insert_sql, &cancel_token, &current_query_id).await?;
                 }
                 _ => unreachable!("CreateAppend and Replace are resolved above"),
             }
@@ -443,7 +478,7 @@ impl AthenaStatement {
             // Clean up the staging table and uploaded parquet file.
             let drop_staging_sql =
                 format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &output_location, &workgroup, &drop_staging_sql).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &drop_staging_sql, &cancel_token, &current_query_id).await?;
             let _ = s3_client
                 .delete_object()
                 .bucket(&staging_bucket)
@@ -469,6 +504,7 @@ impl Statement for AthenaStatement {
     }
 
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        self.reset_cancel_state();
         let query = self
             .query
             .as_ref()
@@ -502,6 +538,8 @@ impl Statement for AthenaStatement {
                 &output_location,
                 &self.state.workgroup,
                 &query,
+                &self.cancel_token,
+                &self.current_query_id,
             ))?;
             let query_id = result.query_id;
 
@@ -510,11 +548,13 @@ impl Statement for AthenaStatement {
                 query_id,
                 self.state.rt.handle().clone(),
                 self.state.read_batch_rows,
+                self.cancel_token.clone(),
             )?)))
         }
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
+        self.reset_cancel_state();
         if self.ingest_state.is_set() {
             return self.execute_bulk_ingest();
         }
@@ -537,6 +577,8 @@ impl Statement for AthenaStatement {
             &output_location,
             &self.state.workgroup,
             &query,
+            &self.cancel_token,
+            &self.current_query_id,
         ))?;
         Ok(None)
     }
@@ -577,9 +619,20 @@ impl Statement for AthenaStatement {
     }
 
     fn cancel(&mut self) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("cancel not implemented")
-            .to_adbc())
+        self.cancel_token.cancel();
+
+        let query_id = self.current_query_id.lock().ok().and_then(|g| g.clone());
+        if let Some(query_id) = query_id {
+            let client = self.state.client.clone();
+            let _ = self.state.rt.handle().block_on(async move {
+                client
+                    .stop_query_execution()
+                    .query_execution_id(query_id)
+                    .send()
+                    .await
+            });
+        }
+        Ok(())
     }
 }
 

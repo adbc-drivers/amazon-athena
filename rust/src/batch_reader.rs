@@ -14,6 +14,7 @@ use driverbase::error::ErrorHelper as _;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 trait JsonResultAppender {
     fn append(&mut self, datum: &Datum) -> Result<()>;
@@ -247,7 +248,12 @@ impl JsonResultAppender for TimeAppender {
                     .to_adbc()
             })?;
             let duration = t.signed_duration_since(epoch);
-            let micros = duration.num_microseconds().unwrap_or(0);
+            let micros = duration.num_microseconds().ok_or_else(|| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("parse time value")
+                    .message("duration overflows microseconds")
+                    .to_adbc()
+            })?;
             self.values.push(Some(micros));
         } else {
             self.values.push(None);
@@ -342,6 +348,7 @@ pub(crate) struct AthenaBatchReader {
     is_done: bool,
     skip_header: bool,
     page: u32,
+    cancel_token: CancellationToken,
 }
 
 impl AthenaBatchReader {
@@ -350,6 +357,7 @@ impl AthenaBatchReader {
         query_id: String,
         rt_handle: Handle,
         max_results: u32,
+        cancel_token: CancellationToken,
     ) -> Result<Self> {
         let client_clone = client.clone();
         let query_id_clone = query_id.clone();
@@ -445,6 +453,7 @@ impl AthenaBatchReader {
             is_done: false,
             skip_header: true,
             page: 0,
+            cancel_token,
         })
     }
 }
@@ -470,6 +479,7 @@ impl Iterator for AthenaBatchReader {
         let max_results = self.max_results;
 
         let api_start = Instant::now();
+        let cancel_token = self.cancel_token.clone();
         let resp_result = self.rt_handle.block_on(async move {
             let mut req = client
                 .get_query_results()
@@ -480,9 +490,18 @@ impl Iterator for AthenaBatchReader {
                 req = req.next_token(token);
             }
 
-            req.send().await.map_err(|e| {
-                ArrowError::ExternalError(format!("get_query_results failed: {:?}", e).into())
-            })
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => Err(ArrowError::ExternalError(Box::new(
+                    ErrorHelper::cancelled()
+                        .context("read query results")
+                        .message("cancelled")
+                        .to_adbc(),
+                ))),
+                result = req.send() => result.map_err(|e| {
+                    ArrowError::ExternalError(format!("get_query_results failed: {:?}", e).into())
+                }),
+            }
         });
         tracing::debug!(
             elapsed_ms = api_start.elapsed().as_millis(),
@@ -491,7 +510,10 @@ impl Iterator for AthenaBatchReader {
 
         let resp = match resp_result {
             Ok(r) => r,
-            Err(e) => return Some(Err(e)),
+            Err(e) => {
+                self.is_done = true;
+                return Some(Err(e));
+            }
         };
 
         self.next_token = resp.next_token().map(|s| s.to_string());

@@ -25,18 +25,29 @@ object_store = { version = "0.13", features = ["aws"] }
 datafusion = { version = "53.0.0", default-features = false, features = ["parquet"] }
 datafusion-catalog-listing = "53.0.0"
 datafusion-datasource-parquet = "53.0.0"
+datafusion-tracing = { version = "53.0.0", optional = true }
 url = "2"
 futures = "0.3"
 regex = "1"
 tokio = { version = "1.50.0", features = ["rt", "macros", "rt-multi-thread", "time"] }
+tokio-util = { version = "0.7" }
 uuid = { version = "1.23.0", features = ["v4"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 iref = "4.0.0"
+clap = { version = "4.6.1", optional = true }
 
 [lib]
 crate-type = ["lib", "cdylib"]
 
+[features]
+cli = ["clap", "datafusion-tracing"]
+
 [[bin]]
 name = "athena-reader"
 path = "src/cmd_athena_reader.rs"
+required-features = ["cli"]
+
+[profile.profiling]
+inherits = "release"
+debug = true
