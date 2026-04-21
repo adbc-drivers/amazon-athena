@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 <!-- Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved. -->
 # Parallel Parquet Reader Implementation Plan
 
