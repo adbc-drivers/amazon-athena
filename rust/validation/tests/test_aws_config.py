@@ -44,7 +44,8 @@ def test_access_key(driver: model.DriverQuirks, driver_path: str) -> None:
     with pytest.raises(
         adbc_driver_manager.ProgrammingError,
         match="UnrecognizedClientException|InvalidClientTokenId",
-    ):
+    ) as excinfo:
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             with adbc_driver_manager.AdbcConnection(db):
                 pass
+    assert "request ID" in repr(excinfo.value)

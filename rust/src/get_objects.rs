@@ -61,11 +61,7 @@ impl AthenaGetObjects {
                 .send()
                 .collect::<Result<Vec<_>, _>>()
                 .await
-                .map_err(|e| {
-                    ErrorHelper::io()
-                        .context("list data catalogs")
-                        .message(format!("{e:?}"))
-                })?;
+                .map_err(|e| ErrorHelper::from_aws(e).context("list data catalogs"))?;
 
             Ok(items
                 .into_iter()
@@ -96,11 +92,7 @@ impl AthenaGetObjects {
                 .send()
                 .collect::<Result<Vec<_>, _>>()
                 .await
-                .map_err(|e| {
-                    ErrorHelper::io()
-                        .context("list databases")
-                        .message(format!("{e:?}"))
-                })?;
+                .map_err(|e| ErrorHelper::from_aws(e).context("list databases"))?;
 
             Ok(items
                 .into_iter()
@@ -135,11 +127,7 @@ impl AthenaGetObjects {
                 .send()
                 .collect::<Result<Vec<_>, _>>()
                 .await
-                .map_err(|e| {
-                    ErrorHelper::io()
-                        .context("list table metadata")
-                        .message(format!("{e:?}"))
-                })?;
+                .map_err(|e| ErrorHelper::from_aws(e).context("list table metadata"))?;
 
             Ok(items
                 .into_iter()

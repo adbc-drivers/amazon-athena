@@ -499,7 +499,9 @@ impl Iterator for AthenaBatchReader {
                         .to_adbc(),
                 ))),
                 result = req.send() => result.map_err(|e| {
-                    ArrowError::ExternalError(format!("get_query_results failed: {:?}", e).into())
+                    ArrowError::ExternalError(Box::new(
+                        ErrorHelper::from_aws(e).context("get query results").to_adbc(),
+                    ))
                 }),
             }
         });

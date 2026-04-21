@@ -170,9 +170,8 @@ impl Database for AthenaDatabase {
                                 .message(format!("workgroup {:?} not found", workgroup))
                                 .to_adbc()
                         }
-                        _ => ErrorHelper::unauthenticated()
+                        _ => ErrorHelper::from_aws(e)
                             .context("validate credentials")
-                            .message(format!("{e:?}"))
                             .to_adbc(),
                     }
                 })?;
