@@ -2,10 +2,12 @@
 
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
+use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
 use driverbase::error::ErrorHelper as _;
-use object_store::{path::Path, ObjectStore};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::async_reader::ParquetObjectReader;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -80,6 +82,43 @@ pub(crate) fn read_parquet_schema(
                 })?;
         Ok(metadata.schema().as_ref().clone())
     })
+}
+
+/// Download a single Parquet file from S3 and return a sync RecordBatchReader
+/// over its contents. The entire file is buffered in memory.
+pub(crate) fn read_parquet_file(
+    rt: &Handle,
+    store: Arc<dyn ObjectStore>,
+    path: &Path,
+    batch_size: usize,
+) -> Result<Box<dyn RecordBatchReader + Send>> {
+    let path = path.clone();
+    let bytes = rt
+        .block_on(async { store.get(&path).await?.bytes().await })
+        .map_err(|e| {
+            ErrorHelper::io()
+                .context("read parquet file")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .map_err(|e| {
+            ErrorHelper::io()
+                .context("read parquet file")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?
+        .with_batch_size(batch_size)
+        .build()
+        .map_err(|e| {
+            ErrorHelper::io()
+                .context("read parquet file")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+
+    Ok(Box::new(reader))
 }
 
 #[cfg(test)]
