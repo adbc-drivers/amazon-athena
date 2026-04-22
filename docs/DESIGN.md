@@ -442,6 +442,36 @@ Athena does **not** support temporary tables. There is no `CREATE TEMPORARY TABL
 
 Athena Workgroups control query execution settings (results S3 location, data usage controls, etc.). The driver exposes `athena.workgroup` (default: `primary`).
 
+### Partitioned Execution: Dumping to/Loading from S3
+
+`Statement::execute_partitions` and `Connection::read_partition` allow callers to distribute result reading across workers without streaming all data through a single connection.
+
+#### Execution modes and partition counts
+
+| Execution mode | Partition count | File type |
+|---|---|---|
+| `getqueryresults` (default) | 1 | CSV |
+| `unload_parquet` | N (one per file in the UNLOAD manifest) | Parquet |
+
+#### Partition descriptor format
+
+Each partition is an opaque byte array containing a UTF-8 JSON object:
+
+```json
+{"location": "s3://bucket/prefix/file.parquet", "file_type": "parquet", "query_id": "abc123"}
+{"location": "s3://bucket/prefix/abc123.csv",   "file_type": "csv",     "query_id": "abc123"}
+```
+
+| Field | Values | Notes |
+|---|---|---|
+| `location` | S3 URI | Path to the individual result file |
+| `file_type` | `"parquet"` or `"csv"` | Determined by the active execution mode |
+| `query_id` | Athena `QueryExecutionId` | Used by `read_partition` for CSV result paging |
+
+#### Lifecycle and cleanup
+
+`execute_partitions` leaves all output files in S3 — no cleanup is performed. Files follow the same S3 retention policy as regular Athena query results (configurable per workgroup; default 45 days). Each `read_partition` call reads one file; callers that want the full result set must call `read_partition` for every descriptor returned.
+
 ---
 
 ## 7. Implementation Plan
