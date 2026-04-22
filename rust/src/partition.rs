@@ -2,8 +2,14 @@
 
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
+use arrow_schema::Schema;
 use driverbase::error::ErrorHelper as _;
+use object_store::{path::Path, ObjectStore};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::async_reader::ParquetObjectReader;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::runtime::Handle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +57,29 @@ pub(crate) fn parse_s3_prefix(s3_prefix_str: &str) -> Result<(String, String)> {
         key_prefix.push('/');
     }
     Ok((bucket, key_prefix))
+}
+
+/// Read the Arrow schema from a single Parquet file's footer without downloading
+/// any row data. Uses the parquet-rs async API with object_store.
+pub(crate) fn read_parquet_schema(
+    rt: &Handle,
+    store: Arc<dyn ObjectStore>,
+    path: &Path,
+) -> Result<Schema> {
+    rt.block_on(async move {
+        let path = path.clone();
+        let mut reader = ParquetObjectReader::new(store, path);
+        let metadata =
+            ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::default())
+                .await
+                .map_err(|e| {
+                    ErrorHelper::io()
+                        .context("read parquet schema")
+                        .message(format!("{e}"))
+                        .to_adbc()
+                })?;
+        Ok(metadata.schema().as_ref().clone())
+    })
 }
 
 #[cfg(test)]
