@@ -1,7 +1,10 @@
 # Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
+import json
+
 import adbc_driver_manager
 import adbc_driver_manager.dbapi
+import pyarrow
 import pytest
 from adbc_drivers_validation import model
 
@@ -390,3 +393,62 @@ def test_unload_reader_parallelism_invalid(
                     "athena.statement.unload_reader.datafusion.target_partitions": "not_a_number"
                 }
             )
+
+
+# ---------------------------------------------------------------------------
+# execute_partitions / read_partition
+# ---------------------------------------------------------------------------
+
+
+def test_execute_partitions_csv(driver: model.DriverQuirks, driver_path: str) -> None:
+    """execute_partitions in GetQueryResults mode returns one CSV partition."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                stmt.set_sql_query("SELECT 1 AS n")
+                partitions, schema, rows_affected = stmt.execute_partitions()
+
+                assert len(partitions) == 1
+                desc = json.loads(partitions[0])
+                assert desc["file_type"] == "csv"
+                assert desc["location"].startswith("s3://")
+                assert "query_id" in desc
+                assert rows_affected == -1
+
+                reader = conn.read_partition(partitions[0])
+                table = pyarrow.RecordBatchReader.from_stream(reader).read_all()
+                assert table.num_rows == 1
+                assert table.column("n")[0].as_py() == 1
+
+
+def test_execute_partitions_unload(driver: model.DriverQuirks, driver_path: str) -> None:
+    """execute_partitions in UNLOAD mode returns one Parquet partition per file."""
+    db_kwargs = {
+        **driver.setup.database,
+        "athena.statement.execution_mode": "unload_parquet",
+    }
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                stmt.set_sql_query("SELECT 1 AS n")
+                partitions, schema, rows_affected = stmt.execute_partitions()
+
+                assert len(partitions) >= 1
+                for raw in partitions:
+                    desc = json.loads(raw)
+                    assert desc["file_type"] == "parquet"
+                    assert desc["location"].startswith("s3://")
+                    assert "query_id" in desc
+                assert rows_affected == -1
+
+                tables = []
+                for raw in partitions:
+                    reader = conn.read_partition(raw)
+                    tables.append(
+                        pyarrow.RecordBatchReader.from_stream(reader).read_all()
+                    )
+                combined = pyarrow.concat_tables(tables)
+                assert combined.num_rows == 1
+                assert combined.column("n")[0].as_py() == 1
