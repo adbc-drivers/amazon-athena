@@ -79,9 +79,8 @@ async fn submit_and_wait(
         .send()
         .await
         .map_err(|e| {
-            ErrorHelper::internal(driverbase::location!())
+            ErrorHelper::from_aws(e)
                 .context("start query execution")
-                .message(format!("{e:?}"))
                 .to_adbc()
         })?;
 
@@ -113,9 +112,8 @@ async fn submit_and_wait(
             .send()
             .await
             .map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
+                ErrorHelper::from_aws(e)
                     .context("poll query execution")
-                    .message(format!("{e:?}"))
                     .to_adbc()
             })?;
 
@@ -418,12 +416,7 @@ impl AthenaStatement {
                 .body(aws_sdk_s3::primitives::ByteStream::from(buf))
                 .send()
                 .await
-                .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("upload to S3")
-                        .message(format!("{e:?}"))
-                        .to_adbc()
-                })?;
+                .map_err(|e| ErrorHelper::from_aws(e).context("upload to S3").to_adbc())?;
 
             let cols = arrow_schema_to_athena_columns(&schema);
 
