@@ -573,7 +573,7 @@ impl AthenaStatement {
             .collect();
 
         if file_urls.is_empty() {
-            return Err(ErrorHelper::io()
+            return Err(ErrorHelper::internal(driverbase::location!())
                 .context("read UNLOAD manifest")
                 .message(format!("manifest is empty: {}", manifest_url))
                 .to_adbc());
@@ -628,11 +628,14 @@ impl AthenaStatement {
         })?;
         let query_id = result.query_id.clone();
 
-        let query_id_for_schema = query_id.clone();
+        // Probe GetQueryResults once to obtain the schema. Note: AthenaBatchReader::try_new
+        // makes an identical probe call when read_partition is later invoked, because the
+        // partition descriptor does not embed schema information. Both probes are lightweight
+        // (max_results=1, metadata only), so the redundancy is an acceptable trade-off.
         let schema = self.state.rt.handle().block_on(async {
             let resp = client
                 .get_query_results()
-                .query_execution_id(&query_id_for_schema)
+                .query_execution_id(&query_id)
                 .max_results(1)
                 .send()
                 .await
