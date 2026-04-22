@@ -229,7 +229,7 @@ impl AthenaStatement {
                 .message("athena.output_location must start with s3://")
                 .to_adbc()
         })?;
-        let (bucket, base_prefix) = parse_s3_prefix(output_s3_str)?;
+        let (bucket, base_prefix) = crate::partition::parse_s3_prefix(output_s3_str)?;
 
         let unload_id = uuid::Uuid::new_v4().to_string().replace("-", "");
         let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
@@ -358,7 +358,7 @@ impl AthenaStatement {
                     .message("athena.ingest.staging_location must start with s3://")
                     .to_adbc()
             })?;
-            let (staging_bucket, staging_base_prefix) = parse_s3_prefix(staging_s3_str)?;
+            let (staging_bucket, staging_base_prefix) = crate::partition::parse_s3_prefix(staging_s3_str)?;
 
             let staging_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
             let staging_table_name = format!("staging_{}", staging_run_id);
@@ -444,7 +444,7 @@ impl AthenaStatement {
                             .message("athena.ingest.location must start with s3://")
                             .to_adbc()
                     })?;
-                    let (final_bucket, final_base_prefix) = parse_s3_prefix(s3_prefix_str)?;
+                    let (final_bucket, final_base_prefix) = crate::partition::parse_s3_prefix(s3_prefix_str)?;
                     let final_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
                     let final_prefix =
                         format!("{}{}/", final_base_prefix, final_run_id);
@@ -680,25 +680,6 @@ impl Optionable for AthenaStatement {
     fn get_option_double(&self, key: Self::Option) -> Result<f64> {
         Err(ErrorHelper::get_unknown_option(&key).to_adbc())
     }
-}
-
-/// Parse an S3 prefix string (without the "s3://" scheme) into (bucket, key_prefix).
-/// The key_prefix is guaranteed to end with '/' if non-empty.
-fn parse_s3_prefix(s3_prefix_str: &str) -> Result<(String, String)> {
-    let mut parts = s3_prefix_str.splitn(2, '/');
-    let bucket = parts
-        .next()
-        .ok_or_else(|| {
-            ErrorHelper::invalid_argument()
-                .message("location must contain a bucket name")
-                .to_adbc()
-        })?
-        .to_string();
-    let mut key_prefix = parts.next().unwrap_or("").to_string();
-    if !key_prefix.is_empty() && !key_prefix.ends_with('/') {
-        key_prefix.push('/');
-    }
-    Ok((bucket, key_prefix))
 }
 
 /// Convert an Arrow schema's fields into Athena DDL column definitions.

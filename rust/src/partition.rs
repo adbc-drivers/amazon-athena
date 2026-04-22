@@ -34,6 +34,25 @@ impl PartitionDescriptor {
     }
 }
 
+/// Parse an S3 prefix string (without the "s3://" scheme) into (bucket, key_prefix).
+/// The key_prefix is guaranteed to end with '/' if non-empty.
+pub(crate) fn parse_s3_prefix(s3_prefix_str: &str) -> Result<(String, String)> {
+    let mut parts = s3_prefix_str.splitn(2, '/');
+    let bucket = parts
+        .next()
+        .ok_or_else(|| {
+            ErrorHelper::invalid_argument()
+                .message("location must contain a bucket name")
+                .to_adbc()
+        })?
+        .to_string();
+    let mut key_prefix = parts.next().unwrap_or("").to_string();
+    if !key_prefix.is_empty() && !key_prefix.ends_with('/') {
+        key_prefix.push('/');
+    }
+    Ok((bucket, key_prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
