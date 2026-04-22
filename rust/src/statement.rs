@@ -51,6 +51,8 @@ struct QueryResult {
     query_id: String,
     /// S3 URL of the UNLOAD manifest file; only present for UNLOAD queries.
     data_manifest_location: Option<String>,
+    /// S3 URI where Athena wrote the result CSV; populated for all query types.
+    output_location: Option<String>,
 }
 
 /// Submit a query to Athena and poll until it completes.
@@ -156,9 +158,14 @@ async fn submit_and_wait(
                     .statistics()
                     .and_then(|s| s.data_manifest_location())
                     .map(str::to_string);
+                let output_location = execution
+                    .result_configuration()
+                    .and_then(|rc| rc.output_location())
+                    .map(str::to_string);
                 return Ok(QueryResult {
                     query_id,
                     data_manifest_location,
+                    output_location,
                 });
             }
             aws_sdk_athena::types::QueryExecutionState::Failed => {
