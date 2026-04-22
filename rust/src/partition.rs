@@ -7,7 +7,9 @@ use arrow_schema::Schema;
 use driverbase::error::ErrorHelper as _;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 use parquet::arrow::async_reader::ParquetObjectReader;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -71,15 +73,14 @@ pub(crate) fn read_parquet_schema(
     rt.block_on(async move {
         let path = path.clone();
         let mut reader = ParquetObjectReader::new(store, path);
-        let metadata =
-            ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::default())
-                .await
-                .map_err(|e| {
-                    ErrorHelper::io()
-                        .context("read parquet schema")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
+        let metadata = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::default())
+            .await
+            .map_err(|e| {
+                ErrorHelper::io()
+                    .context("read parquet schema")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })?;
         Ok(metadata.schema().as_ref().clone())
     })
 }

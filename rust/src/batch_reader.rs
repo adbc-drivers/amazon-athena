@@ -446,9 +446,9 @@ impl AthenaBatchReader {
                 "timestamp with time zone" => Box::new(TimestampAppender::new(Some("UTC".into()))),
                 "time" => Box::new(TimeAppender::new()),
                 "binary" | "varbinary" => Box::new(BinaryAppender::new()),
-                dt if dt.starts_with("decimal") || dt == "decimal" => {
-                    Box::new(DecimalAppender::new(col.precision() as u8, col.scale() as i8))
-                }
+                dt if dt.starts_with("decimal") || dt == "decimal" => Box::new(
+                    DecimalAppender::new(col.precision() as u8, col.scale() as i8),
+                ),
                 _ => Box::new(StringAppender::new()),
             };
             appenders.push(appender);

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
 use crate::error::ErrorHelper;
-use crate::partition::{parse_s3_prefix, read_parquet_file, FileType, PartitionDescriptor};
+use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_file};
 use crate::state::AthenaState;
 use crate::statement::AthenaStatement;
 use adbc_core::error::{Error, Result};
