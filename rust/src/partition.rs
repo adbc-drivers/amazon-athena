@@ -1,0 +1,91 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+use crate::error::ErrorHelper;
+use adbc_core::error::Result;
+use driverbase::error::ErrorHelper as _;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FileType {
+    Parquet,
+    Csv,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PartitionDescriptor {
+    pub location: String,
+    pub file_type: FileType,
+    pub query_id: String,
+}
+
+impl PartitionDescriptor {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("PartitionDescriptor serialization is infallible")
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).map_err(|e| {
+            ErrorHelper::invalid_argument()
+                .context("deserialize partition descriptor")
+                .message(format!("{e}"))
+                .to_adbc()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_round_trip_parquet() {
+        let desc = PartitionDescriptor {
+            location: "s3://bucket/prefix/file.parquet".to_string(),
+            file_type: FileType::Parquet,
+            query_id: "abc123".to_string(),
+        };
+        let bytes = desc.to_bytes();
+        let decoded = PartitionDescriptor::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.location, desc.location);
+        assert_eq!(decoded.file_type, desc.file_type);
+        assert_eq!(decoded.query_id, desc.query_id);
+    }
+
+    #[test]
+    fn test_round_trip_csv() {
+        let desc = PartitionDescriptor {
+            location: "s3://bucket/query.csv".to_string(),
+            file_type: FileType::Csv,
+            query_id: "def456".to_string(),
+        };
+        let bytes = desc.to_bytes();
+        let decoded = PartitionDescriptor::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.file_type, FileType::Csv);
+        assert_eq!(decoded.query_id, "def456");
+    }
+
+    #[test]
+    fn test_from_bytes_invalid() {
+        let result = PartitionDescriptor::from_bytes(b"not json");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_type_serialized_as_snake_case() {
+        let desc = PartitionDescriptor {
+            location: "s3://b/f".to_string(),
+            file_type: FileType::Parquet,
+            query_id: "q".to_string(),
+        };
+        let json = String::from_utf8(desc.to_bytes()).unwrap();
+        assert!(json.contains("\"parquet\""), "got: {json}");
+        let desc2 = PartitionDescriptor {
+            location: "s3://b/f".to_string(),
+            file_type: FileType::Csv,
+            query_id: "q".to_string(),
+        };
+        let json2 = String::from_utf8(desc2.to_bytes()).unwrap();
+        assert!(json2.contains("\"csv\""), "got: {json2}");
+    }
+}

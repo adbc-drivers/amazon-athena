@@ -34,6 +34,8 @@ regex = "1"
 tokio = { version = "1.50.0", features = ["rt", "macros", "rt-multi-thread", "time"] }
 tokio-util = { version = "0.7" }
 uuid = { version = "1.23.0", features = ["v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 iref = "4.0.0"
