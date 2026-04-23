@@ -3,6 +3,7 @@
 
 [tags]
 sql-type-name = "DECIMAL"
+field-type-name = "DECIMAL(10,2)"
 
 // part: query
 SELECT CAST(123.45 AS DECIMAL(10,2)) AS res
