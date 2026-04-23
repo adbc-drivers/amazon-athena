@@ -2,6 +2,9 @@
 
 // part: metadata
 
+[tags]
+field-type-name = "DOUBLE"
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_float64 (
     idx INT,

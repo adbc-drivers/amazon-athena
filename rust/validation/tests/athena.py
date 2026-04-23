@@ -20,6 +20,7 @@ class AthenaQuirks(model.DriverQuirks):
         statement_bulk_ingest=True,
         current_catalog="AwsDataCatalog",
         current_schema="default",
+        metadata_type_name=True,
     )
     setup = model.DriverSetup(
         database={

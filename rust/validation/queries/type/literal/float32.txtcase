@@ -1,0 +1,5 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+// part: metadata
+
+[tags]
+field-type-name = "FLOAT"
