@@ -3,7 +3,7 @@
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
@@ -12,11 +12,53 @@ use driverbase::error::ErrorHelper as _;
 use futures::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// Map an Arrow `DataType` to the canonical Athena type name stored in
+/// `ATHENA:type` field metadata on the UNLOAD/Parquet path.
+fn arrow_type_to_athena_type_name(dt: &DataType) -> String {
+    match dt {
+        DataType::Boolean => "BOOLEAN".to_string(),
+        DataType::Int8 => "TINYINT".to_string(),
+        DataType::Int16 => "SMALLINT".to_string(),
+        DataType::Int32 => "INTEGER".to_string(),
+        DataType::Int64 => "BIGINT".to_string(),
+        DataType::Float32 => "FLOAT".to_string(),
+        DataType::Float64 => "DOUBLE".to_string(),
+        DataType::Date32 => "DATE".to_string(),
+        DataType::Timestamp(TimeUnit::Millisecond, None) => "TIMESTAMP".to_string(),
+        DataType::Timestamp(TimeUnit::Millisecond, Some(tz)) if tz.as_ref() == "UTC" => {
+            "TIMESTAMP WITH TIME ZONE".to_string()
+        }
+        DataType::Time64(TimeUnit::Microsecond) | DataType::Time32(TimeUnit::Millisecond) => {
+            "TIME".to_string()
+        }
+        DataType::Binary | DataType::LargeBinary => "VARBINARY".to_string(),
+        DataType::Utf8 | DataType::LargeUtf8 => "VARCHAR".to_string(),
+        DataType::Decimal128(p, s) => format!("DECIMAL({p},{s})"),
+        _ => "VARCHAR".to_string(),
+    }
+}
+
+/// Rebuild `schema` so every field carries `"ATHENA:type"` metadata.
+fn with_athena_type_metadata(schema: SchemaRef) -> SchemaRef {
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let type_name = arrow_type_to_athena_type_name(f.data_type());
+            let mut meta = HashMap::new();
+            meta.insert("ATHENA:type".to_string(), type_name);
+            f.as_ref().clone().with_metadata(meta)
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
+}
 
 /// A RecordBatchReader that reads Parquet files written by an Athena UNLOAD
 /// query in parallel using DataFusion, feeding decoded batches into a bounded
@@ -250,20 +292,22 @@ impl AthenaParquetReader {
             }
         });
 
-        let schema = rt_handle
-            .block_on(schema_rx)
-            .map_err(|e| {
-                ErrorHelper::io()
-                    .context("set up DataFusion Parquet reader")
-                    .format(format_args!("schema channel closed unexpectedly: {e}"))
-                    .to_adbc()
-            })?
-            .map_err(|e| {
-                ErrorHelper::io()
-                    .context("set up DataFusion Parquet reader")
-                    .message(e)
-                    .to_adbc()
-            })?;
+        let schema = with_athena_type_metadata(
+            rt_handle
+                .block_on(schema_rx)
+                .map_err(|e| {
+                    ErrorHelper::io()
+                        .context("set up DataFusion Parquet reader")
+                        .format(format_args!("schema channel closed unexpectedly: {e}"))
+                        .to_adbc()
+                })?
+                .map_err(|e| {
+                    ErrorHelper::io()
+                        .context("set up DataFusion Parquet reader")
+                        .message(e)
+                        .to_adbc()
+                })?,
+        );
 
         drop(_guard);
 

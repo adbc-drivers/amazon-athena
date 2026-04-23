@@ -2,6 +2,9 @@
 
 // part: metadata
 
+[tags]
+field-type-name = "INTEGER"
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_int32 (
     idx INT,

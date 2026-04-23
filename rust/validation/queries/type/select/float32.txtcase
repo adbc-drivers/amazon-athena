@@ -2,6 +2,9 @@
 
 // part: metadata
 
+[tags]
+field-type-name = "FLOAT"
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_float32 (
     idx INT,

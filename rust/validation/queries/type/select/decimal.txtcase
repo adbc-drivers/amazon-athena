@@ -2,6 +2,9 @@
 
 // part: metadata
 
+[tags]
+field-type-name = "DECIMAL(10,2)"
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_decimal (
     idx INT,

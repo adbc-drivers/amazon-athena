@@ -19,6 +19,11 @@ Adjust the year and comment syntax for the file.
 
 ---
 
+Do not try to explore my entire filesystem for dependencies. You can usually
+use `~/.cargo` for Rust, or the `.pixi` directory inside the repo for Python.
+
+---
+
 `unwrap` and `expect` are strictly forbidden. Prefer `map_err`.
 
 ---
@@ -50,6 +55,9 @@ cd rust && cargo build
 # Format the code
 pre-commit run --all-files
 ```
+
+Also update the Cargo lockfile. If you are committing, make sure to stage and
+include the lockfile updates (if any) in the commit.
 
 ---
 

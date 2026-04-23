@@ -11,6 +11,7 @@ use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use aws_sdk_athena::Client;
 use aws_sdk_athena::types::Datum;
 use driverbase::error::ErrorHelper as _;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle;
@@ -337,6 +338,20 @@ impl JsonResultAppender for DecimalAppender {
     }
 }
 
+/// Return the canonical Athena type name for a column, suitable for use as
+/// `ATHENA:type` field metadata.  The name is upper-cased to match the
+/// `sql-type-name` values used by the validation framework.
+fn canonical_type_name(col: &aws_sdk_athena::types::ColumnInfo) -> String {
+    let raw = col.r#type();
+    match raw {
+        "binary" | "varbinary" => "VARBINARY".to_string(),
+        t if t == "decimal" || t.starts_with("decimal(") => {
+            format!("DECIMAL({},{})", col.precision(), col.scale())
+        }
+        other => other.to_uppercase(),
+    }
+}
+
 /// Convert a slice of Athena `ColumnInfo` into an Arrow `Schema`.
 /// This is the same type mapping used by [`AthenaBatchReader`].
 pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo]) -> Arc<Schema> {
@@ -364,7 +379,9 @@ pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo
                 }
                 _ => DataType::Utf8,
             };
-            Field::new(name, data_type, true)
+            let mut meta = HashMap::new();
+            meta.insert("ATHENA:type".to_string(), canonical_type_name(col));
+            Field::new(name, data_type, true).with_metadata(meta)
         })
         .collect();
     Arc::new(Schema::new(fields))
