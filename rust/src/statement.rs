@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
 use crate::backoff::Backoff;
-use crate::batch_reader::AthenaBatchReader;
+use crate::batch_reader::{AthenaBatchReader, column_info_to_schema};
 use crate::error::ErrorHelper;
 use crate::parquet_reader::AthenaParquetReader;
+use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
 use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -13,8 +14,11 @@ use arrow_schema::{ArrowError, Schema, SchemaRef};
 use aws_sdk_athena::Client;
 use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
+use object_store::ObjectStoreExt;
+use object_store::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 pub struct AthenaStatement {
     state: AthenaState,
@@ -51,6 +55,8 @@ struct QueryResult {
     query_id: String,
     /// S3 URL of the UNLOAD manifest file; only present for UNLOAD queries.
     data_manifest_location: Option<String>,
+    /// S3 URI where Athena wrote the result CSV; populated for all query types.
+    output_location: Option<String>,
 }
 
 /// Submit a query to Athena and poll until it completes.
@@ -156,9 +162,14 @@ async fn submit_and_wait(
                     .statistics()
                     .and_then(|s| s.data_manifest_location())
                     .map(str::to_string);
+                let output_location = execution
+                    .result_configuration()
+                    .and_then(|rc| rc.output_location())
+                    .map(str::to_string);
                 return Ok(QueryResult {
                     query_id,
                     data_manifest_location,
+                    output_location,
                 });
             }
             aws_sdk_athena::types::QueryExecutionState::Failed => {
@@ -229,7 +240,7 @@ impl AthenaStatement {
                 .message("athena.output_location must start with s3://")
                 .to_adbc()
         })?;
-        let (bucket, base_prefix) = parse_s3_prefix(output_s3_str)?;
+        let (bucket, base_prefix) = crate::partition::parse_s3_prefix(output_s3_str)?;
 
         let unload_id = uuid::Uuid::new_v4().to_string().replace("-", "");
         let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
@@ -358,7 +369,7 @@ impl AthenaStatement {
                     .message("athena.ingest.staging_location must start with s3://")
                     .to_adbc()
             })?;
-            let (staging_bucket, staging_base_prefix) = parse_s3_prefix(staging_s3_str)?;
+            let (staging_bucket, staging_base_prefix) = crate::partition::parse_s3_prefix(staging_s3_str)?;
 
             let staging_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
             let staging_table_name = format!("staging_{}", staging_run_id);
@@ -444,7 +455,7 @@ impl AthenaStatement {
                             .message("athena.ingest.location must start with s3://")
                             .to_adbc()
                     })?;
-                    let (final_bucket, final_base_prefix) = parse_s3_prefix(s3_prefix_str)?;
+                    let (final_bucket, final_base_prefix) = crate::partition::parse_s3_prefix(s3_prefix_str)?;
                     let final_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
                     let final_prefix =
                         format!("{}{}/", final_base_prefix, final_run_id);
@@ -480,6 +491,191 @@ impl AthenaStatement {
                 .await;
 
             Ok(None)
+        })
+    }
+
+    fn execute_partitions_unload(&self, query: &str) -> Result<PartitionedResult> {
+        let output_location = self.state.output_location.as_ref().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("athena.output_location must be set to use unload_parquet execution mode")
+                .to_adbc()
+        })?;
+
+        let output_s3_str = output_location.strip_prefix("s3://").ok_or_else(|| {
+            ErrorHelper::invalid_argument()
+                .message("athena.output_location must start with s3://")
+                .to_adbc()
+        })?;
+        let (bucket, base_prefix) = parse_s3_prefix(output_s3_str)?;
+
+        let unload_id = uuid::Uuid::new_v4().to_string().replace("-", "");
+        let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
+        let unload_s3_uri = format!("s3://{}/{}", bucket, unload_prefix);
+
+        let unload_sql = format!(
+            "UNLOAD ({}) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
+            query, unload_s3_uri
+        );
+
+        let client = self.state.client.clone();
+        let output_loc = self.state.output_location.clone();
+        let result = self.state.rt.handle().block_on(submit_and_wait(
+            &client,
+            &output_loc,
+            &self.state.workgroup,
+            &unload_sql,
+            &self.cancel_token,
+            &self.current_query_id,
+        ))?;
+
+        let manifest_url = result.data_manifest_location.ok_or_else(|| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("execute UNLOAD query")
+                .message("no DataManifestLocation in query response")
+                .to_adbc()
+        })?;
+        let query_id = result.query_id;
+
+        let store = self.state.build_object_store(&bucket)?;
+
+        let parsed_manifest = Url::parse(&manifest_url).map_err(|e| {
+            ErrorHelper::invalid_argument()
+                .context("parse manifest URL")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+        let manifest_path = Path::from(parsed_manifest.path().trim_start_matches('/'));
+
+        let manifest_bytes = self
+            .state
+            .rt
+            .handle()
+            .block_on(async { store.get(&manifest_path).await?.bytes().await })
+            .map_err(|e| {
+                ErrorHelper::io()
+                    .context("read UNLOAD manifest")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })?;
+
+        let manifest_content = std::str::from_utf8(&manifest_bytes).map_err(|e| {
+            ErrorHelper::io()
+                .context("parse UNLOAD manifest")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+
+        let file_urls: Vec<String> = manifest_content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        if file_urls.is_empty() {
+            return Err(ErrorHelper::internal(driverbase::location!())
+                .context("read UNLOAD manifest")
+                .message(format!("manifest is empty: {}", manifest_url))
+                .to_adbc());
+        }
+
+        let first_url = Url::parse(&file_urls[0]).map_err(|e| {
+            ErrorHelper::invalid_argument()
+                .context("parse parquet file URL")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+        let first_path = Path::from(first_url.path().trim_start_matches('/'));
+        let schema = read_parquet_schema(self.state.rt.handle(), Arc::clone(&store), &first_path)?;
+
+        let partitions: Vec<Vec<u8>> = file_urls
+            .iter()
+            .map(|url| {
+                PartitionDescriptor {
+                    location: url.clone(),
+                    file_type: FileType::Parquet,
+                    query_id: query_id.clone(),
+                }
+                .to_bytes()
+            })
+            .collect();
+
+        Ok(PartitionedResult {
+            partitions,
+            schema,
+            rows_affected: -1,
+        })
+    }
+
+    fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
+        let client = self.state.client.clone();
+        let output_location = self.state.output_location.clone();
+
+        let result = self.state.rt.handle().block_on(submit_and_wait(
+            &client,
+            &output_location,
+            &self.state.workgroup,
+            query,
+            &self.cancel_token,
+            &self.current_query_id,
+        ))?;
+
+        let csv_location = result.output_location.ok_or_else(|| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("get query output location")
+                .message("no output_location in query result")
+                .to_adbc()
+        })?;
+        let query_id = result.query_id.clone();
+
+        // Probe GetQueryResults once to obtain the schema. Note: AthenaBatchReader::try_new
+        // makes an identical probe call when read_partition is later invoked, because the
+        // partition descriptor does not embed schema information. Both probes are lightweight
+        // (max_results=1, metadata only), so the redundancy is an acceptable trade-off.
+        let schema = self.state.rt.handle().block_on(async {
+            let resp = client
+                .get_query_results()
+                .query_execution_id(&query_id)
+                .max_results(1)
+                .send()
+                .await
+                .map_err(|e| {
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("fetch query results for schema")
+                        .message(format!("{e:?}"))
+                        .to_adbc()
+                })?;
+
+            let rs = resp.result_set().ok_or_else(|| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("fetch query results for schema")
+                    .message("no result set returned")
+                    .to_adbc()
+            })?;
+
+            let meta = rs.result_set_metadata().ok_or_else(|| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("fetch query results for schema")
+                    .message("no result set metadata returned")
+                    .to_adbc()
+            })?;
+
+            Ok::<_, adbc_core::error::Error>(
+                column_info_to_schema(meta.column_info()).as_ref().clone(),
+            )
+        })?;
+
+        let partition = PartitionDescriptor {
+            location: csv_location,
+            file_type: FileType::Csv,
+            query_id,
+        }
+        .to_bytes();
+
+        Ok(PartitionedResult {
+            partitions: vec![partition],
+            schema,
+            rows_affected: -1,
         })
     }
 }
@@ -583,9 +779,28 @@ impl Statement for AthenaStatement {
     }
 
     fn execute_partitions(&mut self) -> Result<PartitionedResult> {
-        Err(ErrorHelper::not_implemented()
-            .message("execute_partitions not implemented")
-            .to_adbc())
+        self.reset_cancel_state();
+        let query = self
+            .query
+            .as_ref()
+            .ok_or_else(|| {
+                ErrorHelper::invalid_state()
+                    .message("No SQL query set")
+                    .to_adbc()
+            })?
+            .clone();
+
+        let trimmed_upper = query.trim_start().to_ascii_uppercase();
+        let is_select_query = trimmed_upper.starts_with("SELECT")
+            || (trimmed_upper.starts_with("WITH") && trimmed_upper.contains("SELECT"));
+        let should_unload =
+            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query;
+
+        if should_unload {
+            self.execute_partitions_unload(&query)
+        } else {
+            self.execute_partitions_csv(&query)
+        }
     }
 
     fn get_parameter_schema(&self) -> Result<Schema> {
@@ -680,25 +895,6 @@ impl Optionable for AthenaStatement {
     fn get_option_double(&self, key: Self::Option) -> Result<f64> {
         Err(ErrorHelper::get_unknown_option(&key).to_adbc())
     }
-}
-
-/// Parse an S3 prefix string (without the "s3://" scheme) into (bucket, key_prefix).
-/// The key_prefix is guaranteed to end with '/' if non-empty.
-fn parse_s3_prefix(s3_prefix_str: &str) -> Result<(String, String)> {
-    let mut parts = s3_prefix_str.splitn(2, '/');
-    let bucket = parts
-        .next()
-        .ok_or_else(|| {
-            ErrorHelper::invalid_argument()
-                .message("location must contain a bucket name")
-                .to_adbc()
-        })?
-        .to_string();
-    let mut key_prefix = parts.next().unwrap_or("").to_string();
-    if !key_prefix.is_empty() && !key_prefix.ends_with('/') {
-        key_prefix.push('/');
-    }
-    Ok((bucket, key_prefix))
 }
 
 /// Convert an Arrow schema's fields into Athena DDL column definitions.

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
 use crate::error::ErrorHelper;
+use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_file};
 use crate::state::AthenaState;
 use crate::statement::AthenaStatement;
 use adbc_core::error::{Error, Result};
@@ -9,7 +10,10 @@ use adbc_core::{Connection, Optionable};
 use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
 use driverbase::error::ErrorHelper as _;
+use object_store::path::Path;
 use std::collections::HashSet;
+use tokio_util::sync::CancellationToken;
+use url::Url;
 
 pub struct AthenaConnection {
     state: AthenaState,
@@ -173,13 +177,45 @@ impl Connection for AthenaConnection {
 
     fn read_partition(
         &self,
-        _partition: impl AsRef<[u8]>,
+        partition: impl AsRef<[u8]>,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        Err::<_, Error>(
-            ErrorHelper::not_implemented()
-                .message("read_partition not implemented")
-                .to_adbc(),
-        )
+        let desc = PartitionDescriptor::from_bytes(partition.as_ref())?;
+
+        match desc.file_type {
+            FileType::Csv => {
+                let reader = crate::batch_reader::AthenaBatchReader::try_new(
+                    self.state.client.clone(),
+                    desc.query_id,
+                    self.state.rt.handle().clone(),
+                    self.state.read_batch_rows,
+                    CancellationToken::new(),
+                )?;
+                Ok(Box::new(reader))
+            }
+            FileType::Parquet => {
+                let s3_str = desc.location.strip_prefix("s3://").ok_or_else(|| {
+                    ErrorHelper::invalid_argument()
+                        .context("parse partition location")
+                        .message("partition location must start with s3://")
+                        .to_adbc()
+                })?;
+                let (bucket, _) = parse_s3_prefix(s3_str)?;
+                let store = self.state.build_object_store(&bucket)?;
+                let parsed = Url::parse(&desc.location).map_err(|e| {
+                    ErrorHelper::invalid_argument()
+                        .context("parse partition location")
+                        .message(format!("{e}"))
+                        .to_adbc()
+                })?;
+                let path = Path::from(parsed.path().trim_start_matches('/'));
+                read_parquet_file(
+                    self.state.rt.handle(),
+                    store,
+                    &path,
+                    self.state.read_batch_rows as usize,
+                )
+            }
+        }
     }
 }
 

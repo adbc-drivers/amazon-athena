@@ -1,7 +1,11 @@
 # Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
+import json
+import typing
+
 import adbc_driver_manager
 import adbc_driver_manager.dbapi
+import pyarrow
 import pytest
 from adbc_drivers_validation import model
 
@@ -390,3 +394,81 @@ def test_unload_reader_parallelism_invalid(
                     "athena.statement.unload_reader.datafusion.target_partitions": "not_a_number"
                 }
             )
+
+
+# ---------------------------------------------------------------------------
+# execute_partitions / read_partition
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def partitions_table(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> typing.Generator[str, None, None]:
+    """Create a 100-row table for execute_partitions tests; drop on teardown."""
+    table_name = "test_execute_partitions"
+    data = pyarrow.table(
+        {
+            "id": list(range(100)),
+            "name": [f"name_{i:03d}" for i in range(100)],
+        }
+    )
+    with conn.cursor() as cur:
+        driver.try_drop_table(cur, table_name=table_name)
+        cur.adbc_ingest(table_name, data, mode="create")
+    yield table_name
+    with conn.cursor() as cur:
+        driver.try_drop_table(cur, table_name=table_name)
+
+
+def test_execute_partitions_csv(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+    partitions_table: str,
+) -> None:
+    """execute_partitions in GetQueryResults mode returns one CSV partition."""
+    with conn.cursor() as cur:
+        cur.adbc_statement.set_options(
+            **{"athena.statement.execution_mode": "getqueryresults"}
+        )
+        partitions, schema = cur.adbc_execute_partitions(
+            f'SELECT * FROM "{partitions_table}"'
+        )
+
+        assert len(partitions) == 1
+        desc = json.loads(partitions[0])
+        assert desc["file_type"] == "csv"
+        assert desc["location"].startswith("s3://")
+        assert "query_id" in desc
+        assert cur.rowcount == -1
+
+        cur.adbc_read_partition(partitions[0])
+        table = cur.fetch_arrow_table()
+        assert table.num_rows == 100
+
+
+def test_execute_partitions_unload(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+    partitions_table: str,
+) -> None:
+    """execute_partitions in UNLOAD mode returns one Parquet partition per file."""
+    with conn.cursor() as cur:
+        partitions, schema = cur.adbc_execute_partitions(
+            f'SELECT * FROM "{partitions_table}"'
+        )
+
+        assert len(partitions) >= 1
+        for raw in partitions:
+            desc = json.loads(raw)
+            assert desc["file_type"] == "parquet"
+            assert desc["location"].startswith("s3://")
+            assert "query_id" in desc
+        assert cur.rowcount == -1
+
+        total_rows = 0
+        for raw in partitions:
+            cur.adbc_read_partition(raw)
+            total_rows += cur.fetch_arrow_table().num_rows
+        assert total_rows == 100

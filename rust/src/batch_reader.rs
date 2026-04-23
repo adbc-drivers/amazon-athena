@@ -337,6 +337,39 @@ impl JsonResultAppender for DecimalAppender {
     }
 }
 
+/// Convert a slice of Athena `ColumnInfo` into an Arrow `Schema`.
+/// This is the same type mapping used by [`AthenaBatchReader`].
+pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo]) -> Arc<Schema> {
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|col| {
+            let name = col.name();
+            let col_type = col.r#type();
+            let data_type = match col_type {
+                "boolean" => DataType::Boolean,
+                "tinyint" | "smallint" => DataType::Int16,
+                "integer" => DataType::Int32,
+                "bigint" => DataType::Int64,
+                "float" | "real" => DataType::Float32,
+                "double" => DataType::Float64,
+                "date" => DataType::Date32,
+                "timestamp" => DataType::Timestamp(TimeUnit::Millisecond, None),
+                "timestamp with time zone" => {
+                    DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+                }
+                "time" => DataType::Time64(TimeUnit::Microsecond),
+                "binary" | "varbinary" => DataType::Binary,
+                dt if dt.starts_with("decimal") || dt == "decimal" => {
+                    DataType::Decimal128(col.precision() as u8, col.scale() as i8)
+                }
+                _ => DataType::Utf8,
+            };
+            Field::new(name, data_type, true)
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
 pub(crate) struct AthenaBatchReader {
     client: Client,
     query_id: String,
@@ -394,53 +427,32 @@ impl AthenaBatchReader {
         })?;
 
         let columns = metadata.column_info();
-        let mut fields = Vec::with_capacity(columns.len());
+        let schema = column_info_to_schema(columns);
+
         let mut appenders: Vec<Box<dyn JsonResultAppender + Send>> =
             Vec::with_capacity(columns.len());
 
         for col in columns {
-            let name = col.name();
             let col_type = col.r#type();
-
-            let (data_type, appender): (DataType, Box<dyn JsonResultAppender + Send>) =
-                match col_type {
-                    "boolean" => (DataType::Boolean, Box::new(BooleanAppender::new())),
-                    "tinyint" | "smallint" => (DataType::Int16, Box::new(Int16Appender::new())),
-                    "integer" => (DataType::Int32, Box::new(Int32Appender::new())),
-                    "bigint" => (DataType::Int64, Box::new(Int64Appender::new())),
-                    "float" | "real" => (DataType::Float32, Box::new(Float32Appender::new())),
-                    "double" => (DataType::Float64, Box::new(Float64Appender::new())),
-                    "date" => (DataType::Date32, Box::new(DateAppender::new())),
-                    "timestamp" => (
-                        DataType::Timestamp(TimeUnit::Millisecond, None),
-                        Box::new(TimestampAppender::new(None)),
-                    ),
-                    "timestamp with time zone" => (
-                        DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-                        Box::new(TimestampAppender::new(Some("UTC".into()))),
-                    ),
-                    "time" => (
-                        DataType::Time64(TimeUnit::Microsecond),
-                        Box::new(TimeAppender::new()),
-                    ),
-                    "binary" | "varbinary" => (DataType::Binary, Box::new(BinaryAppender::new())),
-                    dt if dt.starts_with("decimal") || dt == "decimal" => {
-                        // Athena returns the actual precision/scale in the column metadata
-                        let precision = col.precision() as u8;
-                        let scale = col.scale() as i8;
-                        (
-                            DataType::Decimal128(precision, scale),
-                            Box::new(DecimalAppender::new(precision, scale)),
-                        )
-                    }
-                    _ => (DataType::Utf8, Box::new(StringAppender::new())),
-                };
-
-            fields.push(Field::new(name, data_type, true));
+            let appender: Box<dyn JsonResultAppender + Send> = match col_type {
+                "boolean" => Box::new(BooleanAppender::new()),
+                "tinyint" | "smallint" => Box::new(Int16Appender::new()),
+                "integer" => Box::new(Int32Appender::new()),
+                "bigint" => Box::new(Int64Appender::new()),
+                "float" | "real" => Box::new(Float32Appender::new()),
+                "double" => Box::new(Float64Appender::new()),
+                "date" => Box::new(DateAppender::new()),
+                "timestamp" => Box::new(TimestampAppender::new(None)),
+                "timestamp with time zone" => Box::new(TimestampAppender::new(Some("UTC".into()))),
+                "time" => Box::new(TimeAppender::new()),
+                "binary" | "varbinary" => Box::new(BinaryAppender::new()),
+                dt if dt.starts_with("decimal") || dt == "decimal" => Box::new(
+                    DecimalAppender::new(col.precision() as u8, col.scale() as i8),
+                ),
+                _ => Box::new(StringAppender::new()),
+            };
             appenders.push(appender);
         }
-
-        let schema = Arc::new(Schema::new(fields));
 
         Ok(Self {
             client,
