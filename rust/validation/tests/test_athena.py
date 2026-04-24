@@ -602,3 +602,32 @@ def test_reuse_results_max_age_invalid(
                     stmt.set_options(
                         **{"athena.query.reuse_results.max_age_minutes": value}
                     )
+
+
+def test_reuse_results_same_location(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+    partitions_table: str,
+) -> None:
+    """Running the same query twice with reuse_results=true should return the same S3 location."""
+    opts = {
+        "athena.statement.execution_mode": "getqueryresults",
+        "athena.query.reuse_results": "true",
+    }
+    query = f'SELECT * FROM "{partitions_table}"'
+
+    with conn.cursor() as cur:
+        cur.adbc_statement.set_options(**opts)
+        partitions1, _ = cur.adbc_execute_partitions(query)
+
+    with conn.cursor() as cur:
+        cur.adbc_statement.set_options(**opts)
+        partitions2, _ = cur.adbc_execute_partitions(query)
+
+    assert len(partitions1) == 1
+    assert len(partitions2) == 1
+    loc1 = json.loads(partitions1[0])["location"]
+    loc2 = json.loads(partitions2[0])["location"]
+    assert loc1 == loc2, (
+        f"Expected same S3 location (result reuse), got:\n  first:  {loc1}\n  second: {loc2}"
+    )
