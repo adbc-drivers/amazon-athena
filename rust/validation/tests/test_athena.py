@@ -472,3 +472,133 @@ def test_execute_partitions_unload(
             cur.adbc_read_partition(raw)
             total_rows += cur.fetch_arrow_table().num_rows
         assert total_rows == 100
+
+
+# ---------------------------------------------------------------------------
+# athena.query.reuse_results / athena.query.reuse_results.max_age_minutes
+# ---------------------------------------------------------------------------
+
+
+def test_reuse_results_default(driver: model.DriverQuirks, driver_path: str) -> None:
+    """Default value of athena.query.reuse_results should be 'false'."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                assert stmt.get_option("athena.query.reuse_results") == "false"
+
+
+@pytest.mark.parametrize(
+    "level,value",
+    [
+        ("database", "true"),
+        ("database", "false"),
+        ("connection", "true"),
+        ("connection", "false"),
+        ("statement", "true"),
+        ("statement", "false"),
+    ],
+)
+def test_reuse_results_roundtrip(
+    driver: model.DriverQuirks, driver_path: str, level: str, value: str
+) -> None:
+    """athena.query.reuse_results should be settable and retrievable at all levels."""
+    option = "athena.query.reuse_results"
+    if level == "database":
+        params = {**driver.setup.database, option: value}
+        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+            assert db.get_option(option) == value
+    elif level == "connection":
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                conn.set_options(**{option: value})
+                assert conn.get_option(option) == value
+    else:
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                    stmt.set_options(**{option: value})
+                    assert stmt.get_option(option) == value
+
+
+def test_reuse_results_invalid(driver: model.DriverQuirks, driver_path: str) -> None:
+    """Setting athena.query.reuse_results to a non-boolean value should fail."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                with pytest.raises(adbc_driver_manager.ProgrammingError):
+                    stmt.set_options(**{"athena.query.reuse_results": "yes"})
+
+
+@pytest.mark.parametrize(
+    "level,value",
+    [
+        ("database", "60"),
+        ("database", "1"),
+        ("database", "10080"),
+        ("connection", "120"),
+        ("statement", "30"),
+    ],
+)
+def test_reuse_results_max_age_roundtrip(
+    driver: model.DriverQuirks, driver_path: str, level: str, value: str
+) -> None:
+    """athena.query.reuse_results.max_age_minutes should be settable at all levels."""
+    option = "athena.query.reuse_results.max_age_minutes"
+    if level == "database":
+        params = {**driver.setup.database, option: value}
+        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+            assert db.get_option(option) == value
+    elif level == "connection":
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                conn.set_options(**{option: value})
+                assert conn.get_option(option) == value
+    else:
+        with adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db:
+            with adbc_driver_manager.AdbcConnection(db) as conn:
+                with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                    stmt.set_options(**{option: value})
+                    assert stmt.get_option(option) == value
+
+
+def test_reuse_results_max_age_unset(
+    driver: model.DriverQuirks, driver_path: str
+) -> None:
+    """Reading max_age_minutes when unset should raise an error."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                with pytest.raises(
+                    (adbc_driver_manager.ProgrammingError, adbc_driver_manager.NotSupportedError)
+                ):
+                    stmt.get_option("athena.query.reuse_results.max_age_minutes")
+
+
+@pytest.mark.parametrize("value", ["0", "10081", "-1", "not_a_number"])
+def test_reuse_results_max_age_invalid(
+    driver: model.DriverQuirks, driver_path: str, value: str
+) -> None:
+    """Out-of-range or non-integer values for max_age_minutes should fail."""
+    with adbc_driver_manager.AdbcDatabase(
+        driver=driver_path, **driver.setup.database
+    ) as db:
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            with adbc_driver_manager.AdbcStatement(conn) as stmt:
+                with pytest.raises(adbc_driver_manager.ProgrammingError):
+                    stmt.set_options(
+                        **{"athena.query.reuse_results.max_age_minutes": value}
+                    )
