@@ -84,6 +84,8 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.ingest.staging_location` | database, connection, statement | Staging S3 location; must start with `s3://` |
 | `athena.statement.read_batch_rows` | statement | Arrow batch size for Parquet reads; also the `GetQueryResults` API page size (clamped to 1000); default `8192` |
 | `athena.statement.unload_reader.datafusion.target_partitions` | statement | DataFusion `target_partitions` for the UNLOAD/Parquet path; default `2` |
+| `athena.query.reuse_results` | database, connection, statement | Enable query result reuse (`"true"`/`"false"`); default `"false"` |
+| `athena.query.reuse_results.max_age_minutes` | database, connection, statement | Max age in minutes of a cached result to reuse; valid range 1–10080; default unset (AWS uses 60) |
 
 ### Validation tests (`rust/validation/`)
 
