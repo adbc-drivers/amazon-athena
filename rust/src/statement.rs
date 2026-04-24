@@ -97,14 +97,11 @@ async fn submit_and_wait(
         start_query = start_query.result_reuse_configuration(reuse_config);
     }
 
-    let start_resp = start_query
-        .send()
-        .await
-        .map_err(|e| {
-            ErrorHelper::from_aws(e)
-                .context("start query execution")
-                .to_adbc()
-        })?;
+    let start_resp = start_query.send().await.map_err(|e| {
+        ErrorHelper::from_aws(e)
+            .context("start query execution")
+            .to_adbc()
+    })?;
 
     let query_id = start_resp
         .query_execution_id()

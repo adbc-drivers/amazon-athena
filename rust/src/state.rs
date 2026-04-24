@@ -226,9 +226,9 @@ impl AthenaState {
                 Some(Ok(self.unload_reader_target_partitions.to_string()))
             }
             "athena.query.reuse_results" => Some(Ok(self.reuse_results.to_string())),
-            "athena.query.reuse_results.max_age_minutes" => {
-                self.reuse_results_max_age_minutes.map(|v| Ok(v.to_string()))
-            }
+            "athena.query.reuse_results.max_age_minutes" => self
+                .reuse_results_max_age_minutes
+                .map(|v| Ok(v.to_string())),
             _ => None,
         }
     }

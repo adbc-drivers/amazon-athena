@@ -583,7 +583,10 @@ def test_reuse_results_max_age_unset(
         with adbc_driver_manager.AdbcConnection(db) as conn:
             with adbc_driver_manager.AdbcStatement(conn) as stmt:
                 with pytest.raises(
-                    (adbc_driver_manager.ProgrammingError, adbc_driver_manager.NotSupportedError)
+                    (
+                        adbc_driver_manager.ProgrammingError,
+                        adbc_driver_manager.NotSupportedError,
+                    )
                 ):
                     stmt.get_option("athena.query.reuse_results.max_age_minutes")
 
