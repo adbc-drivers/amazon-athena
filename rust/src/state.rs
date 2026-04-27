@@ -101,36 +101,6 @@ pub(crate) fn validate_output_location(value: &str) -> Result<()> {
     validate_s3_location("athena.output_location", value)
 }
 
-/// Parse `athena.query.reuse_results` from a string value.
-pub(crate) fn parse_reuse_results(v: &str) -> Result<bool> {
-    match v.to_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(ErrorHelper::invalid_argument()
-            .context("set athena.query.reuse_results")
-            .message("value must be \"true\" or \"false\"")
-            .to_adbc()),
-    }
-}
-
-/// Parse `athena.query.reuse_results.max_age_minutes` from a string value.
-/// Valid range: 1–10080 (1 minute to 7 days).
-pub(crate) fn parse_reuse_results_max_age_minutes(v: &str) -> Result<i32> {
-    let n = v.parse::<i32>().map_err(|e| {
-        ErrorHelper::invalid_argument()
-            .context("set athena.query.reuse_results.max_age_minutes")
-            .message(format!("{e}"))
-            .to_adbc()
-    })?;
-    if !(1..=10080).contains(&n) {
-        return Err(ErrorHelper::invalid_argument()
-            .context("set athena.query.reuse_results.max_age_minutes")
-            .message("value must be between 1 and 10080 (inclusive)")
-            .to_adbc());
-    }
-    Ok(n)
-}
-
 /// Parse `athena.statement.execution_mode` from a string value.
 pub(crate) fn parse_execution_mode(v: &str) -> Result<ExecutionMode> {
     match v.to_lowercase().as_str() {
@@ -193,13 +163,18 @@ impl AthenaState {
                 Ok(true)
             }
             "athena.query.reuse_results" => {
-                let v = ErrorHelper::option_as_string(&key, value)?;
-                self.reuse_results = parse_reuse_results(v)?;
+                self.reuse_results = ErrorHelper::option_as_bool(&key, value)?;
                 Ok(true)
             }
             "athena.query.reuse_results.max_age_minutes" => {
-                let v = ErrorHelper::option_as_string(&key, value)?;
-                self.reuse_results_max_age_minutes = Some(parse_reuse_results_max_age_minutes(v)?);
+                let n = ErrorHelper::option_as_int(&key, value)?;
+                if !(1..=10080).contains(&n) {
+                    return Err(ErrorHelper::invalid_argument()
+                        .context("set athena.query.reuse_results.max_age_minutes")
+                        .message("value must be between 1 and 10080 (inclusive)")
+                        .to_adbc());
+                }
+                self.reuse_results_max_age_minutes = Some(n as i32);
                 Ok(true)
             }
             _ => Ok(false),

@@ -3,8 +3,8 @@
 use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
 use crate::state::{
-    AthenaState, ExecutionMode, parse_execution_mode, parse_reuse_results,
-    parse_reuse_results_max_age_minutes, validate_output_location, validate_s3_location,
+    AthenaState, ExecutionMode, parse_execution_mode, validate_output_location,
+    validate_s3_location,
 };
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
@@ -274,15 +274,20 @@ impl Optionable for AthenaDatabase {
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.query.reuse_results" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.reuse_results = parse_reuse_results(v)?;
+                self.reuse_results = ErrorHelper::option_as_bool(&key, &value)?;
                 Ok(())
             }
             (OptionDatabase::Other(k), _)
                 if k.as_str() == "athena.query.reuse_results.max_age_minutes" =>
             {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.reuse_results_max_age_minutes = Some(parse_reuse_results_max_age_minutes(v)?);
+                let n = ErrorHelper::option_as_int(&key, &value)?;
+                if !(1..=10080).contains(&n) {
+                    return Err(ErrorHelper::invalid_argument()
+                        .context("set athena.query.reuse_results.max_age_minutes")
+                        .message("value must be between 1 and 10080 (inclusive)")
+                        .to_adbc());
+                }
+                self.reuse_results_max_age_minutes = Some(n as i32);
                 Ok(())
             }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
