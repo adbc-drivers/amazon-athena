@@ -20,7 +20,7 @@ aws-sdk-s3 = "1.127.0"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 chrono = "0.4.44"
-driverbase = { git = "https://github.com/adbc-drivers/driverbase-rs.git", rev = "9d6e37101334e1c9193d98a70ee127c7132bb244" }
+driverbase = { git = "https://github.com/adbc-drivers/driverbase-rs.git", rev = "97856f04898ea56cecc3573837ed183b9c5b7348" }
 hex = "0.4.3"
 parquet = { version = "58.1.0", features = ["arrow", "async", "object_store"] }
 object_store = { version = "0.13", features = ["aws"] }

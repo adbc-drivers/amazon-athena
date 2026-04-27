@@ -67,6 +67,8 @@ async fn submit_and_wait(
     query: &str,
     cancel_token: &CancellationToken,
     current_query_id: &Arc<Mutex<Option<String>>>,
+    reuse_results: bool,
+    reuse_results_max_age_minutes: Option<i32>,
 ) -> Result<QueryResult> {
     let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
     let _guard = span.enter();
@@ -77,18 +79,29 @@ async fn submit_and_wait(
     }
 
     let submit_start = std::time::Instant::now();
-    let start_resp = client
+    let mut start_query = client
         .start_query_execution()
         .query_string(query)
         .work_group(workgroup)
-        .result_configuration(result_config_builder.build())
-        .send()
-        .await
-        .map_err(|e| {
-            ErrorHelper::from_aws(e)
-                .context("start query execution")
-                .to_adbc()
-        })?;
+        .result_configuration(result_config_builder.build());
+
+    if reuse_results {
+        let reuse_config = aws_sdk_athena::types::ResultReuseConfiguration::builder()
+            .result_reuse_by_age_configuration(
+                aws_sdk_athena::types::ResultReuseByAgeConfiguration::builder()
+                    .enabled(true)
+                    .set_max_age_in_minutes(reuse_results_max_age_minutes)
+                    .build(),
+            )
+            .build();
+        start_query = start_query.result_reuse_configuration(reuse_config);
+    }
+
+    let start_resp = start_query.send().await.map_err(|e| {
+        ErrorHelper::from_aws(e)
+            .context("start query execution")
+            .to_adbc()
+    })?;
 
     let query_id = start_resp
         .query_execution_id()
@@ -260,6 +273,8 @@ impl AthenaStatement {
             &unload_sql,
             &self.cancel_token,
             &self.current_query_id,
+            self.state.reuse_results,
+            self.state.reuse_results_max_age_minutes,
         ))?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
@@ -357,7 +372,7 @@ impl AthenaStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &output_location, &workgroup, &drop_sql, &cancel_token, &current_query_id).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &drop_sql, &cancel_token, &current_query_id, false, None).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -439,7 +454,7 @@ impl AthenaStatement {
                 staging_bucket,
                 staging_key_prefix
             );
-            submit_and_wait(&client, &output_location, &workgroup, &create_staging_sql, &cancel_token, &current_query_id).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &create_staging_sql, &cancel_token, &current_query_id, false, None).await?;
 
             match resolved_mode {
                 IngestMode::Create => {
@@ -465,7 +480,7 @@ impl AthenaStatement {
                         "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
                         table_name, final_bucket, final_prefix, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &ctas_sql, &cancel_token, &current_query_id).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &ctas_sql, &cancel_token, &current_query_id, false, None).await?;
                 }
                 IngestMode::Append => {
                     // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
@@ -474,7 +489,7 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &insert_sql, &cancel_token, &current_query_id).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &insert_sql, &cancel_token, &current_query_id, false, None).await?;
                 }
                 _ => unreachable!("CreateAppend and Replace are resolved above"),
             }
@@ -482,7 +497,7 @@ impl AthenaStatement {
             // Clean up the staging table and uploaded parquet file.
             let drop_staging_sql =
                 format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &output_location, &workgroup, &drop_staging_sql, &cancel_token, &current_query_id).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &drop_staging_sql, &cancel_token, &current_query_id, false, None).await?;
             let _ = s3_client
                 .delete_object()
                 .bucket(&staging_bucket)
@@ -526,6 +541,8 @@ impl AthenaStatement {
             &unload_sql,
             &self.cancel_token,
             &self.current_query_id,
+            self.state.reuse_results,
+            self.state.reuse_results_max_age_minutes,
         ))?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
@@ -618,6 +635,8 @@ impl AthenaStatement {
             query,
             &self.cancel_token,
             &self.current_query_id,
+            self.state.reuse_results,
+            self.state.reuse_results_max_age_minutes,
         ))?;
 
         let csv_location = result.output_location.ok_or_else(|| {
@@ -729,6 +748,8 @@ impl Statement for AthenaStatement {
                 &query,
                 &self.cancel_token,
                 &self.current_query_id,
+                self.state.reuse_results,
+                self.state.reuse_results_max_age_minutes,
             ))?;
             let query_id = result.query_id;
 
@@ -768,6 +789,8 @@ impl Statement for AthenaStatement {
             &query,
             &self.cancel_token,
             &self.current_query_id,
+            self.state.reuse_results,
+            self.state.reuse_results_max_age_minutes,
         ))?;
         Ok(None)
     }

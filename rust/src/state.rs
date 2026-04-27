@@ -78,6 +78,8 @@ pub(crate) struct AthenaState {
     pub(crate) read_batch_rows: u32,
     /// DataFusion target_partitions for the UNLOAD/Parquet path.
     pub(crate) unload_reader_target_partitions: usize,
+    pub(crate) reuse_results: bool,
+    pub(crate) reuse_results_max_age_minutes: Option<i32>,
     // Credential fields used by build_object_store:
     pub(crate) aws_region: Option<String>,
     pub(crate) aws_credentials: Option<SharedCredentialsProvider>,
@@ -160,6 +162,21 @@ impl AthenaState {
                 })?;
                 Ok(true)
             }
+            "athena.query.reuse_results" => {
+                self.reuse_results = ErrorHelper::option_as_bool(&key, value)?;
+                Ok(true)
+            }
+            "athena.query.reuse_results.max_age_minutes" => {
+                let n = ErrorHelper::option_as_int(&key, value)?;
+                if !(1..=10080).contains(&n) {
+                    return Err(ErrorHelper::invalid_argument()
+                        .context("set athena.query.reuse_results.max_age_minutes")
+                        .message("value must be between 1 and 10080 (inclusive)")
+                        .to_adbc());
+                }
+                self.reuse_results_max_age_minutes = Some(n as i32);
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -183,6 +200,10 @@ impl AthenaState {
             "athena.statement.unload_reader.datafusion.target_partitions" => {
                 Some(Ok(self.unload_reader_target_partitions.to_string()))
             }
+            "athena.query.reuse_results" => Some(Ok(self.reuse_results.to_string())),
+            "athena.query.reuse_results.max_age_minutes" => self
+                .reuse_results_max_age_minutes
+                .map(|v| Ok(v.to_string())),
             _ => None,
         }
     }

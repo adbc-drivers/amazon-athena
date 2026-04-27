@@ -27,6 +27,8 @@ pub struct AthenaDatabase {
     aws_secret_access_key: Option<String>,
     aws_session_token: Option<String>,
     workgroup: String,
+    reuse_results: bool,
+    reuse_results_max_age_minutes: Option<i32>,
     rt: Mutex<Option<Arc<Runtime>>>,
 }
 
@@ -43,6 +45,8 @@ impl Default for AthenaDatabase {
             aws_secret_access_key: None,
             aws_session_token: None,
             workgroup: "primary".to_string(),
+            reuse_results: false,
+            reuse_results_max_age_minutes: None,
             rt: Mutex::new(None),
         }
     }
@@ -121,6 +125,8 @@ impl Database for AthenaDatabase {
         let ingest_staging_location = self.ingest_staging_location.clone();
         let execution_mode = self.execution_mode.clone();
         let workgroup = self.workgroup.clone();
+        let reuse_results = self.reuse_results;
+        let reuse_results_max_age_minutes = self.reuse_results_max_age_minutes;
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
             let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest());
@@ -197,6 +203,8 @@ impl Database for AthenaDatabase {
             unload_reader_target_partitions: 16,
             aws_region,
             aws_credentials: credentials_provider,
+            reuse_results,
+            reuse_results_max_age_minutes,
         };
         Ok(AthenaConnection::new(state))
     }
@@ -265,6 +273,23 @@ impl Optionable for AthenaDatabase {
                 self.workgroup = v.to_string();
                 Ok(())
             }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.query.reuse_results" => {
+                self.reuse_results = ErrorHelper::option_as_bool(&key, &value)?;
+                Ok(())
+            }
+            (OptionDatabase::Other(k), _)
+                if k.as_str() == "athena.query.reuse_results.max_age_minutes" =>
+            {
+                let n = ErrorHelper::option_as_int(&key, &value)?;
+                if !(1..=10080).contains(&n) {
+                    return Err(ErrorHelper::invalid_argument()
+                        .context("set athena.query.reuse_results.max_age_minutes")
+                        .message("value must be between 1 and 10080 (inclusive)")
+                        .to_adbc());
+                }
+                self.reuse_results_max_age_minutes = Some(n as i32);
+                Ok(())
+            }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
         }
     }
@@ -289,6 +314,11 @@ impl Optionable for AthenaDatabase {
                     ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
                 }),
                 "athena.workgroup" => Ok(self.workgroup.clone()),
+                "athena.query.reuse_results" => Ok(self.reuse_results.to_string()),
+                "athena.query.reuse_results.max_age_minutes" => self
+                    .reuse_results_max_age_minutes
+                    .map(|v| v.to_string())
+                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
                 _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
             },
             _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
