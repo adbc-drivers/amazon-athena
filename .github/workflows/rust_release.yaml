@@ -356,7 +356,7 @@ jobs:
       - name: Install tools
         working-directory: rust
         run: |
-          cargo install cargo-about
+          cargo install cargo-about@0.9.0 --locked -F cli
 
       - name: Generate packages
         working-directory: rust
