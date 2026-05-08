@@ -3,7 +3,7 @@
 [package]
 name = "adbc_driver_athena"
 license = "LicenseRef-PBL"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 
 [dependencies]
