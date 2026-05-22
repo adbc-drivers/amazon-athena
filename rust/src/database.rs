@@ -129,7 +129,18 @@ impl Database for AthenaDatabase {
         let reuse_results_max_age_minutes = self.reuse_results_max_age_minutes;
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
-            let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest());
+            let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest()).app_name(
+                aws_config::AppName::new(format!(
+                    "ColumnarAdbcDriverAthena{}",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .map_err(|e| {
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("set application name")
+                        .message(&e.to_string())
+                        .to_adbc()
+                })?,
+            );
             if let Some(region) = aws_region {
                 builder = builder.region(aws_sdk_athena::config::Region::new(region));
             }
