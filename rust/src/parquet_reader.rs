@@ -328,7 +328,7 @@ impl AthenaParquetReader {
         }
         let store = Arc::clone(&self.store);
         let paths = self.all_paths.clone();
-        let _ = self.rt_handle.block_on(async move {
+        self.rt_handle.block_on(async move {
             let path_stream = futures::stream::iter(paths.into_iter().map(Ok)).boxed();
             store
                 .delete_stream(path_stream)

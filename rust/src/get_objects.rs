@@ -67,7 +67,7 @@ impl AthenaGetObjects {
                 .into_iter()
                 .filter_map(|summary| {
                     let name = summary.catalog_name()?.to_string();
-                    if filter.as_ref().map_or(true, |re| re.is_match(&name)) {
+                    if filter.as_ref().is_none_or(|re| re.is_match(&name)) {
                         Some(name)
                     } else {
                         None
@@ -98,7 +98,7 @@ impl AthenaGetObjects {
                 .into_iter()
                 .filter_map(|db| {
                     let name = db.name.clone();
-                    if filter.as_ref().map_or(true, |re| re.is_match(&name)) {
+                    if filter.as_ref().is_none_or(|re| re.is_match(&name)) {
                         Some(name)
                     } else {
                         None
@@ -132,10 +132,10 @@ impl AthenaGetObjects {
             Ok(items
                 .into_iter()
                 .filter(|table| {
-                    if let Some(re) = table_filter {
-                        if !re.is_match(table.name()) {
-                            return false;
-                        }
+                    if let Some(re) = table_filter
+                        && !re.is_match(table.name())
+                    {
+                        return false;
                     }
                     if let Some(types) = table_type_filter {
                         if let Some(tt) = table.table_type() {
@@ -207,7 +207,7 @@ impl GetObjectsImpl<ErrorHelper> for AthenaGetObjects {
                 let columns: Vec<ColumnInfo> = t
                     .columns()
                     .iter()
-                    .filter(|c| column_re.as_ref().map_or(true, |re| re.is_match(c.name())))
+                    .filter(|c| column_re.as_ref().is_none_or(|re| re.is_match(c.name())))
                     .map(|c| ColumnInfo {
                         column_name: c.name().to_string(),
                     })

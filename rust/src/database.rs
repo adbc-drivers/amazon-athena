@@ -137,7 +137,7 @@ impl Database for AthenaDatabase {
                 .map_err(|e| {
                     ErrorHelper::internal(driverbase::location!())
                         .context("set application name")
-                        .message(&e.to_string())
+                        .message(e.to_string())
                         .to_adbc()
                 })?,
             );

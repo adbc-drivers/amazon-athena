@@ -1,0 +1,8 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+skip = "Negative scales are not supported"
+
+[tags]
+sql-type-name = "DECIMAL"

@@ -3,10 +3,12 @@
 
 driver = "athena"
 private = true
+
+[lang.rust.test]
 environment = "Athena CI"
 
-[lang]
-[lang.rust]
+[[lang.rust.validation.configs]]
+environment = "Athena CI"
 
 [aws]
 region = "us-east-1"

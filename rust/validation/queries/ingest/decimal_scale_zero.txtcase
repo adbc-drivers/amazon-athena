@@ -1,0 +1,7 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+[tags]
+field-type-name = "DECIMAL(10,0)"
+sql-type-name = "DECIMAL"

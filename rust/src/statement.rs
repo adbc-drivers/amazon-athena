@@ -60,6 +60,7 @@ struct QueryResult {
 }
 
 /// Submit a query to Athena and poll until it completes.
+#[allow(clippy::too_many_arguments)]
 async fn submit_and_wait(
     client: &Client,
     output_location: &Option<String>,
@@ -871,10 +872,10 @@ impl Optionable for AthenaStatement {
     type Option = OptionStatement;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
-        if let OptionStatement::Other(k) = &key {
-            if self.state.try_set_option(k.as_str(), &value)? {
-                return Ok(());
-            }
+        if let OptionStatement::Other(k) = &key
+            && self.state.try_set_option(k.as_str(), &value)?
+        {
+            return Ok(());
         }
 
         if self
