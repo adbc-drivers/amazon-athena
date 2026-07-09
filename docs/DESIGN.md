@@ -323,7 +323,7 @@ Using double-quotes in DDL or backticks in DML results in a `MALFORMED_QUERY` er
 
 ### Athena → Arrow Type Mapping
 
-Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. `ColumnInfo` in `GetQueryResults` returns Trino type names (e.g. `integer`, `varchar`, `timestamp with time zone`), while the `GetTableMetadata` API returns Hive/Glue type names (e.g. `int`, `string`, `varchar(10)`, `decimal(10,2)`, `array<int>`). `get_table_schema` maps the Hive names back to the same canonical `ATHENA:type` metadata used by the query path (see `glue_type_to_arrow` in `connection.rs`).
+Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. `ColumnInfo` in `GetQueryResults` returns Trino type names (e.g. `integer`, `varchar`, `timestamp with time zone`), while the `GetTableMetadata` API returns Hive/Glue type names (e.g. `int`, `string`, `varchar(10)`, `decimal(10,2)`, `array<int>`). For primitive types, `get_table_schema` maps the Hive names back to the same canonical `ATHENA:type` metadata used by the query path (see `glue_type_to_arrow` in `connection.rs`). Complex types (`array<...>`, `map<...>`, `struct<...>`) retain the raw Glue spelling (uppercased), which differs from the query path's Trino spelling (`ARRAY`, `MAP`, `ROW`); no schema tests currently exercise complex types.
 
 | Athena Type | Arrow Type | Notes |
 |---|---|---|

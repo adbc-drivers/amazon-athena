@@ -22,9 +22,13 @@ use url::Url;
 ///
 /// `GetTableMetadata` reports Hive-style type names (e.g. `int`, `string`,
 /// `varchar(10)`, `decimal(10,2)`), which differ from the Trino-style names the
-/// query path receives via `ColumnInfo` (e.g. `integer`, `varchar`). The
-/// canonical name returned here matches the query path's `ATHENA:type` metadata
-/// so a table's schema is reported consistently regardless of how it is fetched.
+/// query path receives via `ColumnInfo` (e.g. `integer`, `varchar`). For
+/// primitive types the canonical name returned here matches the query path's
+/// `ATHENA:type` metadata, so a table's schema is reported consistently
+/// regardless of how it is fetched. Complex/unrecognized types fall back to the
+/// uppercased raw Glue name (e.g. `array<int>` → `ARRAY<INT>`), which retains
+/// the Hive spelling and may differ from the query path's Trino spelling (e.g.
+/// `ARRAY`).
 fn glue_type_to_arrow(raw: &str) -> (DataType, String) {
     let lower = raw.trim().to_ascii_lowercase();
     // The base type name precedes any parameters, e.g. `decimal` in
@@ -58,8 +62,9 @@ fn glue_type_to_arrow(raw: &str) -> (DataType, String) {
                 format!("DECIMAL({precision},{scale})"),
             )
         }
-        // Complex and otherwise-unhandled types are surfaced as their JSON
-        // string representation, mirroring the query (`GetQueryResults`) path.
+        // Complex and otherwise-unhandled types are surfaced as Utf8, matching
+        // the query (`GetQueryResults`) path, which serializes them as JSON
+        // strings. The type name retains the raw Glue spelling (uppercased).
         _ => (DataType::Utf8, raw.trim().to_ascii_uppercase()),
     }
 }
@@ -71,7 +76,11 @@ fn parse_decimal_params(lower: &str) -> Option<(u8, i8)> {
     let inner = lower.get(start + 1..end)?;
     let mut parts = inner.split(',');
     let precision = parts.next()?.trim().parse::<u8>().ok()?;
-    let scale = parts.next().and_then(|s| s.trim().parse::<i8>().ok())?;
+    // Hive/Glue allows `decimal(p)` with an implicit scale of 0.
+    let scale = match parts.next() {
+        Some(s) => s.trim().parse::<i8>().ok()?,
+        None => 0,
+    };
     Some((precision, scale))
 }
 
@@ -282,7 +291,9 @@ impl Connection for AthenaConnection {
                             | GetTableMetadataError::MetadataException(_),
                         ) => ErrorHelper::not_found()
                             .context("get table schema")
-                            .message(format!("table {table_name:?} not found"))
+                            .message(format!(
+                                "table {catalog}.{db_schema}.{table_name} not found"
+                            ))
                             .to_adbc(),
                         _ => ErrorHelper::from_aws(e)
                             .context("get table schema")
@@ -294,7 +305,9 @@ impl Connection for AthenaConnection {
         let table_metadata = metadata.table_metadata().ok_or_else(|| {
             ErrorHelper::not_found()
                 .context("get table schema")
-                .message(format!("table {table_name:?} not found"))
+                .message(format!(
+                    "table {catalog}.{db_schema}.{table_name} not found"
+                ))
                 .to_adbc()
         })?;
 
