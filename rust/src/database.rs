@@ -3,8 +3,8 @@
 use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
 use crate::state::{
-    AthenaState, ExecutionMode, parse_execution_mode, validate_output_location,
-    validate_s3_location,
+    AthenaState, AuthType, ExecutionMode, parse_auth_type, parse_execution_mode,
+    validate_output_location, validate_s3_location,
 };
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
@@ -26,7 +26,10 @@ pub struct AthenaDatabase {
     aws_access_key_id: Option<String>,
     aws_secret_access_key: Option<String>,
     aws_session_token: Option<String>,
+    auth_type: AuthType,
     workgroup: String,
+    catalog: String,
+    schema: String,
     reuse_results: bool,
     reuse_results_max_age_minutes: Option<i32>,
     rt: Mutex<Option<Arc<Runtime>>>,
@@ -44,7 +47,10 @@ impl Default for AthenaDatabase {
             aws_access_key_id: None,
             aws_secret_access_key: None,
             aws_session_token: None,
+            auth_type: AuthType::default(),
             workgroup: "primary".to_string(),
+            catalog: "AwsDataCatalog".to_string(),
+            schema: "default".to_string(),
             reuse_results: false,
             reuse_results_max_age_minutes: None,
             rt: Mutex::new(None),
@@ -120,11 +126,14 @@ impl Database for AthenaDatabase {
         let aws_access_key_id = self.aws_access_key_id.clone();
         let aws_secret_access_key = self.aws_secret_access_key.clone();
         let aws_session_token = self.aws_session_token.clone();
+        let auth_type = self.auth_type;
         let output_location = self.output_location.clone();
         let ingest_location = self.ingest_location.clone();
         let ingest_staging_location = self.ingest_staging_location.clone();
         let execution_mode = self.execution_mode.clone();
         let workgroup = self.workgroup.clone();
+        let catalog = self.catalog.clone();
+        let schema = self.schema.clone();
         let reuse_results = self.reuse_results;
         let reuse_results_max_age_minutes = self.reuse_results_max_age_minutes;
 
@@ -144,19 +153,51 @@ impl Database for AthenaDatabase {
             if let Some(region) = aws_region {
                 builder = builder.region(aws_sdk_athena::config::Region::new(region));
             }
-            if let Some(profile) = aws_profile {
-                builder = builder.profile_name(profile);
-            }
-            if let Some(key_id) = aws_access_key_id {
-                let secret = aws_secret_access_key.unwrap_or_default();
-                let creds = aws_sdk_athena::config::Credentials::new(
-                    key_id,
-                    secret,
-                    aws_session_token,
-                    None,
-                    "explicit",
-                );
-                builder = builder.credentials_provider(creds);
+            // Resolve credentials according to the selected auth type, mirroring
+            // the dbt-labs/athena Go driver. Region is applied above in every
+            // mode; here we only add explicit credentials or a named profile.
+            match auth_type {
+                AuthType::Iam => {}
+                AuthType::AccessKey => {
+                    let key_id = aws_access_key_id.ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .context("configure credentials")
+                            .message(
+                                "athena.aws.access_key_id is required when \
+                                 athena.auth_type is \"access_key\"",
+                            )
+                            .to_adbc()
+                    })?;
+                    let secret = aws_secret_access_key.ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .context("configure credentials")
+                            .message(
+                                "athena.aws.secret_access_key is required when \
+                                 athena.auth_type is \"access_key\"",
+                            )
+                            .to_adbc()
+                    })?;
+                    let creds = aws_sdk_athena::config::Credentials::new(
+                        key_id,
+                        secret,
+                        aws_session_token,
+                        None,
+                        "explicit",
+                    );
+                    builder = builder.credentials_provider(creds);
+                }
+                AuthType::Profile => {
+                    let profile = aws_profile.ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .context("configure credentials")
+                            .message(
+                                "athena.aws.profile is required when \
+                                 athena.auth_type is \"profile\"",
+                            )
+                            .to_adbc()
+                    })?;
+                    builder = builder.profile_name(profile);
+                }
             }
             // XXX: it seems getting credentials can be very slow, and leads
             // to confusing errors:
@@ -210,6 +251,8 @@ impl Database for AthenaDatabase {
             ingest_staging_location,
             execution_mode,
             workgroup,
+            catalog,
+            schema,
             read_batch_rows: 16384,
             unload_reader_target_partitions: 16,
             aws_region,
@@ -254,9 +297,14 @@ impl Optionable for AthenaDatabase {
                 self.execution_mode = parse_execution_mode(v)?;
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.region" => {
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.region" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.aws_region = Some(v.to_string());
+                Ok(())
+            }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.auth_type" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.auth_type = parse_auth_type(v)?;
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.profile" => {
@@ -279,9 +327,19 @@ impl Optionable for AthenaDatabase {
                 self.aws_session_token = Some(v.to_string());
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.workgroup" => {
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.work_group" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.workgroup = v.to_string();
+                Ok(())
+            }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.catalog" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.catalog = v.to_string();
+                Ok(())
+            }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.schema" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.schema = v.to_string();
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.query.reuse_results" => {
@@ -324,7 +382,18 @@ impl Optionable for AthenaDatabase {
                     ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
                     ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
                 }),
-                "athena.workgroup" => Ok(self.workgroup.clone()),
+                "athena.work_group" => Ok(self.workgroup.clone()),
+                "athena.catalog" => Ok(self.catalog.clone()),
+                "athena.schema" => Ok(self.schema.clone()),
+                "athena.region" => self
+                    .aws_region
+                    .clone()
+                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
+                "athena.auth_type" => Ok(match self.auth_type {
+                    AuthType::Iam => "iam".to_string(),
+                    AuthType::AccessKey => "access_key".to_string(),
+                    AuthType::Profile => "profile".to_string(),
+                }),
                 "athena.query.reuse_results" => Ok(self.reuse_results.to_string()),
                 "athena.query.reuse_results.max_age_minutes" => self
                     .reuse_results_max_age_minutes
