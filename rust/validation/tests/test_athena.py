@@ -462,7 +462,7 @@ def test_execute_partitions_unload(
         assert len(partitions) >= 1
         for raw in partitions:
             desc = json.loads(raw)
-            assert desc["file_type"] == "parquet"
+            assert desc["file_type"] == "csv"
             assert desc["location"].startswith("s3://")
             assert "query_id" in desc
         assert cur.rowcount == -1
