@@ -65,7 +65,7 @@ impl Connection for AthenaConnection {
 
         let mut builder = driverbase::InfoBuilder::new();
 
-        let requested = |code: InfoCode| codes.as_ref().map_or(true, |c| c.contains(&code));
+        let requested = |code: InfoCode| codes.as_ref().is_none_or(|c| c.contains(&code));
 
         if requested(InfoCode::VendorName) {
             builder.add_string(adbc_core::constants::ADBC_INFO_VENDOR_NAME, "Amazon Athena");
@@ -223,10 +223,10 @@ impl Optionable for AthenaConnection {
     type Option = OptionConnection;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
-        if let OptionConnection::Other(k) = &key {
-            if self.state.try_set_option(k.as_str(), &value)? {
-                return Ok(());
-            }
+        if let OptionConnection::Other(k) = &key
+            && self.state.try_set_option(k.as_str(), &value)?
+        {
+            return Ok(());
         }
         Err(ErrorHelper::set_unknown_option(&key).to_adbc())
     }
