@@ -16,7 +16,11 @@ if __name__ == "__main__":
 
     reports = [report.resolve() for report in Path(".").glob("validation-report*.xml")]
     generate_documentation.generate(
-        athena.get_quirks,
+        "athena",
+        lambda version, vendor: athena.get_quirks(version),
+        [
+            ("athena", "Amazon Athena"),
+        ],
         reports,
         template,
         args.output.resolve(),
