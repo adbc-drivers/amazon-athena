@@ -48,27 +48,32 @@ class AthenaQuirks(model.DriverQuirks):
         for name, query in queries.items():
             if not name.startswith("type/select/"):
                 continue
-            if name.endswith("_getqueryresults"):
+            if name.endswith("_unload_parquet"):
                 continue
             statement = query.metadata().setup.statement
             if statement and "athena.statement.execution_mode" in statement.options:
                 continue
 
-            new_name = f"{name}_getqueryresults"
+            new_name = f"{name}_unload_parquet"
+            if new_name in queries:
+                # A hand-written override for this variant exists (e.g. to xfail
+                # a type UNLOAD can't handle); don't clobber it with a generated
+                # one.
+                continue
             metadata = [
                 {
                     "setup": {
                         "statement": {
                             "options": {
                                 "athena.statement.execution_mode": {
-                                    "apply": "getqueryresults",
-                                    "revert": "unload_parquet",
+                                    "apply": "unload_parquet",
+                                    "revert": "getqueryresults",
                                 }
                             }
                         }
                     },
                     "tags": {
-                        "variant": "GetQueryResults",
+                        "variant": "UnloadParquet",
                     },
                 }
             ]

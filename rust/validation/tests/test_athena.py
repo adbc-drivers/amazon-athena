@@ -239,14 +239,14 @@ def test_execution_mode_invalid(driver: model.DriverQuirks, driver_path: str) ->
 
 
 def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) -> None:
-    """The default athena.statement.execution_mode should be unload_parquet."""
+    """The default athena.statement.execution_mode should be getqueryresults."""
     option = "athena.statement.execution_mode"
     with adbc_driver_manager.AdbcDatabase(
         driver=driver_path, **driver.setup.database
     ) as db:
         with adbc_driver_manager.AdbcConnection(db) as conn:
             with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                assert stmt.get_option(option) == "unload_parquet"
+                assert stmt.get_option(option) == "getqueryresults"
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +462,7 @@ def test_execute_partitions_unload(
         assert len(partitions) >= 1
         for raw in partitions:
             desc = json.loads(raw)
-            assert desc["file_type"] == "parquet"
+            assert desc["file_type"] == "csv"
             assert desc["location"].startswith("s3://")
             assert "query_id" in desc
         assert cur.rowcount == -1
