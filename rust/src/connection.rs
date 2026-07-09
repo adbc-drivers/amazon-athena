@@ -7,13 +7,73 @@ use crate::statement::AthenaStatement;
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
 use adbc_core::{Connection, Optionable};
-use arrow_array::RecordBatchReader;
-use arrow_schema::Schema;
+use arrow_array::{RecordBatch, RecordBatchReader, StringArray};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use driverbase::error::ErrorHelper as _;
 use object_store::path::Path;
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// Map a Glue/Hive column type name (as returned by `GetTableMetadata`) to an
+/// Arrow [`DataType`] and the canonical `ATHENA:type` metadata string.
+///
+/// `GetTableMetadata` reports Hive-style type names (e.g. `int`, `string`,
+/// `varchar(10)`, `decimal(10,2)`), which differ from the Trino-style names the
+/// query path receives via `ColumnInfo` (e.g. `integer`, `varchar`). The
+/// canonical name returned here matches the query path's `ATHENA:type` metadata
+/// so a table's schema is reported consistently regardless of how it is fetched.
+fn glue_type_to_arrow(raw: &str) -> (DataType, String) {
+    let lower = raw.trim().to_ascii_lowercase();
+    // The base type name precedes any parameters, e.g. `decimal` in
+    // `decimal(10,2)` or `array` in `array<int>`.
+    let base = lower
+        .split(['(', '<'])
+        .next()
+        .unwrap_or(lower.as_str())
+        .trim();
+    match base {
+        "boolean" => (DataType::Boolean, "BOOLEAN".to_string()),
+        "tinyint" => (DataType::Int8, "TINYINT".to_string()),
+        "smallint" => (DataType::Int16, "SMALLINT".to_string()),
+        "int" | "integer" => (DataType::Int32, "INTEGER".to_string()),
+        "bigint" => (DataType::Int64, "BIGINT".to_string()),
+        "float" | "real" => (DataType::Float32, "FLOAT".to_string()),
+        "double" => (DataType::Float64, "DOUBLE".to_string()),
+        "date" => (DataType::Date32, "DATE".to_string()),
+        "timestamp" => (
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            "TIMESTAMP".to_string(),
+        ),
+        "char" => (DataType::Utf8, "CHAR".to_string()),
+        // Hive `string` and `varchar` both surface as VARCHAR in the query path.
+        "varchar" | "string" => (DataType::Utf8, "VARCHAR".to_string()),
+        "binary" | "varbinary" => (DataType::Binary, "VARBINARY".to_string()),
+        "decimal" => {
+            let (precision, scale) = parse_decimal_params(lower.as_str()).unwrap_or((38, 0));
+            (
+                DataType::Decimal128(precision, scale),
+                format!("DECIMAL({precision},{scale})"),
+            )
+        }
+        // Complex and otherwise-unhandled types are surfaced as their JSON
+        // string representation, mirroring the query (`GetQueryResults`) path.
+        _ => (DataType::Utf8, raw.trim().to_ascii_uppercase()),
+    }
+}
+
+/// Parse the precision and scale out of a Hive `decimal(p,s)` type string.
+fn parse_decimal_params(lower: &str) -> Option<(u8, i8)> {
+    let start = lower.find('(')?;
+    let end = lower.find(')')?;
+    let inner = lower.get(start + 1..end)?;
+    let mut parts = inner.split(',');
+    let precision = parts.next()?.trim().parse::<u8>().ok()?;
+    let scale = parts.next().and_then(|s| s.trim().parse::<i8>().ok())?;
+    Some((precision, scale))
+}
 
 pub struct AthenaConnection {
     state: AthenaState,
@@ -194,21 +254,76 @@ impl Connection for AthenaConnection {
 
     fn get_table_schema(
         &self,
-        _catalog: Option<&str>,
-        _db_schema: Option<&str>,
-        _table_name: &str,
+        catalog: Option<&str>,
+        db_schema: Option<&str>,
+        table_name: &str,
     ) -> Result<Schema> {
-        Err(ErrorHelper::not_implemented()
-            .message("get_table_schema not implemented")
-            .to_adbc())
+        let catalog = catalog.unwrap_or(&self.state.catalog);
+        let db_schema = db_schema.unwrap_or(&self.state.schema);
+
+        let metadata = self.state.rt.block_on(async {
+            self.state
+                .client
+                .get_table_metadata()
+                .catalog_name(catalog)
+                .database_name(db_schema)
+                .table_name(table_name)
+                .work_group(&self.state.workgroup)
+                .send()
+                .await
+                .map_err(|e| {
+                    use aws_sdk_athena::operation::get_table_metadata::GetTableMetadataError;
+                    match e.as_service_error() {
+                        // A missing catalog, database, or table all surface as
+                        // one of these; ADBC expects NOT_FOUND for a missing
+                        // table.
+                        Some(
+                            GetTableMetadataError::InvalidRequestException(_)
+                            | GetTableMetadataError::MetadataException(_),
+                        ) => ErrorHelper::not_found()
+                            .context("get table schema")
+                            .message(format!("table {table_name:?} not found"))
+                            .to_adbc(),
+                        _ => ErrorHelper::from_aws(e)
+                            .context("get table schema")
+                            .to_adbc(),
+                    }
+                })
+        })?;
+
+        let table_metadata = metadata.table_metadata().ok_or_else(|| {
+            ErrorHelper::not_found()
+                .context("get table schema")
+                .message(format!("table {table_name:?} not found"))
+                .to_adbc()
+        })?;
+
+        let fields: Vec<Field> = table_metadata
+            .columns()
+            .iter()
+            .map(|col| {
+                let (data_type, type_name) = glue_type_to_arrow(col.r#type().unwrap_or("string"));
+                let mut meta = HashMap::new();
+                meta.insert("ATHENA:type".to_string(), type_name);
+                Field::new(col.name(), data_type, true).with_metadata(meta)
+            })
+            .collect();
+
+        Ok(Schema::new(fields))
     }
 
     fn get_table_types(&self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        Err::<_, Error>(
-            ErrorHelper::not_implemented()
-                .message("get_table_types not implemented")
-                .to_adbc(),
-        )
+        // Athena reports Glue table types; `EXTERNAL_TABLE` and `VIRTUAL_VIEW`
+        // are the values surfaced through `GetTableMetadata` / `GetObjects`.
+        let schema = adbc_core::schemas::GET_TABLE_TYPES_SCHEMA.clone();
+        let types = StringArray::from(vec!["EXTERNAL_TABLE", "VIRTUAL_VIEW"]);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(types)]).map_err(|e| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("build table types result")
+                .message(format!("{e}"))
+                .to_adbc()
+        })?;
+        Ok(Box::new(crate::batch_reader::SingleBatchReader::new(batch)))
     }
 
     fn get_statistic_names(&self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {

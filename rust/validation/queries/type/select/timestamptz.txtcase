@@ -5,6 +5,23 @@
 [tags]
 sql-type-name = "TIMESTAMP WITH TIME ZONE"
 
+# The table stores `res` as TIMESTAMP (the query casts it to TIMESTAMP WITH TIME
+# ZONE on read), so GetTableMetadata reports the physical TIMESTAMP type.
+[tags.field-type-name]
+get-table-schema = "TIMESTAMP"
+
+// part: catalog_schema
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "tsm:",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_timestamptz (
     idx INT,

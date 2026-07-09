@@ -5,6 +5,23 @@
 [tags]
 sql-type-name = "TIME"
 
+# The table stores `res` as STRING (the query casts it to TIME on read), so
+# GetTableMetadata reports the physical STRING/VARCHAR type, not TIME.
+[tags.field-type-name]
+get-table-schema = "VARCHAR"
+
+// part: catalog_schema
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "u",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_time (
     idx INT,
