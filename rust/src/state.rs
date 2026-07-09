@@ -49,10 +49,10 @@ impl CredentialProvider for SdkCredentialProvider {
 /// How SELECT results are fetched from Athena.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) enum ExecutionMode {
-    /// Retrieve results page-by-page via `GetQueryResults`.
-    GetQueryResults,
-    /// Wrap SELECT in UNLOAD, write Parquet to S3, read it back (the default).
+    /// Retrieve results page-by-page via `GetQueryResults` (the default).
     #[default]
+    GetQueryResults,
+    /// Wrap SELECT in UNLOAD, write Parquet to S3, read it back.
     UnloadParquet,
 }
 

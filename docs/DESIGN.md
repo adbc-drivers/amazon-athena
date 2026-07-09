@@ -78,7 +78,7 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.aws.access_key_id` | database only | Explicit access key |
 | `athena.aws.secret_access_key` | database only | Explicit secret key |
 | `athena.aws.session_token` | database only | Session token |
-| `athena.statement.execution_mode` | database, connection, statement | `"getqueryresults"` or `"unload_parquet"` (default); case-insensitive |
+| `athena.statement.execution_mode` | database, connection, statement | `"getqueryresults"` (default) or `"unload_parquet"`; case-insensitive |
 | `athena.workgroup` | database only | Athena workgroup name; default `"primary"` |
 | `athena.ingest.location` | database, connection, statement | Target table S3 location; must start with `s3://` |
 | `athena.ingest.staging_location` | database, connection, statement | Staging S3 location; must start with `s3://` |
@@ -452,8 +452,8 @@ Athena Workgroups control query execution settings (results S3 location, data us
 
 | Execution mode | Partition count | File type |
 |---|---|---|
-| `getqueryresults` | 1 | CSV |
-| `unload_parquet` (default) | N (one per file in the UNLOAD manifest) | Parquet |
+| `getqueryresults` (default) | 1 | CSV |
+| `unload_parquet` | N (one per file in the UNLOAD manifest) | Parquet |
 
 #### Partition descriptor format
 
