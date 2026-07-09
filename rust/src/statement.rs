@@ -65,6 +65,8 @@ async fn submit_and_wait(
     client: &Client,
     output_location: &Option<String>,
     workgroup: &str,
+    catalog: &str,
+    schema: &str,
     query: &str,
     cancel_token: &CancellationToken,
     current_query_id: &Arc<Mutex<Option<String>>>,
@@ -79,11 +81,17 @@ async fn submit_and_wait(
         result_config_builder = result_config_builder.output_location(loc);
     }
 
+    let query_context = aws_sdk_athena::types::QueryExecutionContext::builder()
+        .catalog(catalog)
+        .database(schema)
+        .build();
+
     let submit_start = std::time::Instant::now();
     let mut start_query = client
         .start_query_execution()
         .query_string(query)
         .work_group(workgroup)
+        .query_execution_context(query_context)
         .result_configuration(result_config_builder.build());
 
     if reuse_results {
@@ -271,6 +279,8 @@ impl AthenaStatement {
             &client,
             &output_loc,
             &self.state.workgroup,
+            &self.state.catalog,
+            &self.state.schema,
             &unload_sql,
             &self.cancel_token,
             &self.current_query_id,
@@ -373,7 +383,7 @@ impl AthenaStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &output_location, &workgroup, &drop_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_sql, &cancel_token, &current_query_id, false, None).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -455,7 +465,7 @@ impl AthenaStatement {
                 staging_bucket,
                 staging_key_prefix
             );
-            submit_and_wait(&client, &output_location, &workgroup, &create_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &create_staging_sql, &cancel_token, &current_query_id, false, None).await?;
 
             match resolved_mode {
                 IngestMode::Create => {
@@ -481,7 +491,7 @@ impl AthenaStatement {
                         "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
                         table_name, final_bucket, final_prefix, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &ctas_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &ctas_sql, &cancel_token, &current_query_id, false, None).await?;
                 }
                 IngestMode::Append => {
                     // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
@@ -490,7 +500,7 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &insert_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None).await?;
                 }
                 _ => unreachable!("CreateAppend and Replace are resolved above"),
             }
@@ -498,7 +508,7 @@ impl AthenaStatement {
             // Clean up the staging table and uploaded parquet file.
             let drop_staging_sql =
                 format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &output_location, &workgroup, &drop_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_staging_sql, &cancel_token, &current_query_id, false, None).await?;
             let _ = s3_client
                 .delete_object()
                 .bucket(&staging_bucket)
@@ -539,6 +549,8 @@ impl AthenaStatement {
             &client,
             &output_loc,
             &self.state.workgroup,
+            &self.state.catalog,
+            &self.state.schema,
             &unload_sql,
             &self.cancel_token,
             &self.current_query_id,
@@ -633,6 +645,8 @@ impl AthenaStatement {
             &client,
             &output_location,
             &self.state.workgroup,
+            &self.state.catalog,
+            &self.state.schema,
             query,
             &self.cancel_token,
             &self.current_query_id,
@@ -746,6 +760,8 @@ impl Statement for AthenaStatement {
                 &client,
                 &output_location,
                 &self.state.workgroup,
+                &self.state.catalog,
+                &self.state.schema,
                 &query,
                 &self.cancel_token,
                 &self.current_query_id,
@@ -787,6 +803,8 @@ impl Statement for AthenaStatement {
             &client,
             &output_location,
             &self.state.workgroup,
+            &self.state.catalog,
+            &self.state.schema,
             &query,
             &self.cancel_token,
             &self.current_query_id,

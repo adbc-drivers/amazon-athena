@@ -23,6 +23,76 @@ impl AthenaConnection {
     pub(crate) fn new(state: AthenaState) -> Self {
         Self { state }
     }
+
+    /// Verify a data catalog exists, so `SetCurrentCatalog` fails fast on a
+    /// nonexistent catalog. `ListDatabases` (rather than `GetDataCatalog`) is
+    /// used because it resolves federated catalogs (e.g. S3 Tables) that are
+    /// not registered as standalone Athena `DataCatalog`s. A missing catalog
+    /// surfaces as an `InvalidRequestException` or `MetadataException`, which
+    /// we map to `NOT_FOUND`; other failures are converted via
+    /// [`ErrorHelper::from_aws`].
+    fn validate_catalog(&self, catalog: &str) -> Result<()> {
+        self.state.rt.block_on(async {
+            self.state
+                .client
+                .list_databases()
+                .catalog_name(catalog)
+                .work_group(&self.state.workgroup)
+                .max_results(1)
+                .send()
+                .await
+                .map_err(|e| {
+                    use aws_sdk_athena::operation::list_databases::ListDatabasesError;
+                    match e.as_service_error() {
+                        Some(
+                            ListDatabasesError::InvalidRequestException(_)
+                            | ListDatabasesError::MetadataException(_),
+                        ) => ErrorHelper::not_found()
+                            .context("set current catalog")
+                            .message(format!("catalog {catalog:?} not found"))
+                            .to_adbc(),
+                        _ => ErrorHelper::from_aws(e)
+                            .context("set current catalog")
+                            .to_adbc(),
+                    }
+                })
+        })?;
+        Ok(())
+    }
+
+    /// Verify a database (schema) exists in the current catalog, so
+    /// `SetCurrentDbSchema` fails fast on a nonexistent schema. A missing
+    /// schema surfaces as an `InvalidRequestException` or `MetadataException`,
+    /// which we map to `NOT_FOUND`; other failures are converted via
+    /// [`ErrorHelper::from_aws`].
+    fn validate_schema(&self, schema: &str) -> Result<()> {
+        self.state.rt.block_on(async {
+            self.state
+                .client
+                .get_database()
+                .catalog_name(&self.state.catalog)
+                .database_name(schema)
+                .work_group(&self.state.workgroup)
+                .send()
+                .await
+                .map_err(|e| {
+                    use aws_sdk_athena::operation::get_database::GetDatabaseError;
+                    match e.as_service_error() {
+                        Some(
+                            GetDatabaseError::InvalidRequestException(_)
+                            | GetDatabaseError::MetadataException(_),
+                        ) => ErrorHelper::not_found()
+                            .context("set current schema")
+                            .message(format!("schema {schema:?} not found"))
+                            .to_adbc(),
+                        _ => ErrorHelper::from_aws(e)
+                            .context("set current schema")
+                            .to_adbc(),
+                    }
+                })
+        })?;
+        Ok(())
+    }
 }
 
 impl Connection for AthenaConnection {
@@ -223,18 +293,28 @@ impl Optionable for AthenaConnection {
     type Option = OptionConnection;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
-        if let OptionConnection::Other(k) = &key
-            && self.state.try_set_option(k.as_str(), &value)?
-        {
-            return Ok(());
+        match &key {
+            OptionConnection::CurrentCatalog => {
+                let catalog = ErrorHelper::option_as_string(&key, &value)?.to_string();
+                self.validate_catalog(&catalog)?;
+                self.state.catalog = catalog;
+                Ok(())
+            }
+            OptionConnection::CurrentSchema => {
+                let schema = ErrorHelper::option_as_string(&key, &value)?.to_string();
+                self.validate_schema(&schema)?;
+                self.state.schema = schema;
+                Ok(())
+            }
+            OptionConnection::Other(k) if self.state.try_set_option(k.as_str(), &value)? => Ok(()),
+            _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
         }
-        Err(ErrorHelper::set_unknown_option(&key).to_adbc())
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
         match &key {
-            OptionConnection::CurrentCatalog => Ok("AwsDataCatalog".to_string()),
-            OptionConnection::CurrentSchema => Ok("default".to_string()),
+            OptionConnection::CurrentCatalog => Ok(self.state.catalog.clone()),
+            OptionConnection::CurrentSchema => Ok(self.state.schema.clone()),
             OptionConnection::Other(k) => self
                 .state
                 .try_get_option(k.as_str())

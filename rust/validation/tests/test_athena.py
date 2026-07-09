@@ -250,63 +250,63 @@ def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) ->
 
 
 # ---------------------------------------------------------------------------
-# athena.workgroup
+# athena.work_group
 # ---------------------------------------------------------------------------
 
 
 def test_workgroup_default(driver: model.DriverQuirks, driver_path: str) -> None:
-    """The default athena.workgroup should be 'primary'."""
+    """The default athena.work_group should be 'primary'."""
     with adbc_driver_manager.AdbcDatabase(
         driver=driver_path, **driver.setup.database
     ) as db:
-        assert db.get_option("athena.workgroup") == "primary"
+        assert db.get_option("athena.work_group") == "primary"
 
 
 def test_workgroup_set_on_database(
     driver: model.DriverQuirks, driver_path: str
 ) -> None:
-    """athena.workgroup set on the database should be readable from db and connection."""
+    """athena.work_group set on the database should be readable from db and connection."""
     workgroup = "gha-integration-athena"
-    params = {**driver.setup.database, "athena.workgroup": workgroup}
+    params = {**driver.setup.database, "athena.work_group": workgroup}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        assert db.get_option("athena.workgroup") == workgroup
+        assert db.get_option("athena.work_group") == workgroup
         with adbc_driver_manager.AdbcConnection(db) as conn:
-            assert conn.get_option("athena.workgroup") == workgroup
+            assert conn.get_option("athena.work_group") == workgroup
 
 
 def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) -> None:
-    """athena.workgroup must not be settable on a connection or statement."""
+    """athena.work_group must not be settable on a connection or statement."""
     with adbc_driver_manager.AdbcDatabase(
         driver=driver_path, **driver.setup.database
     ) as db:
         with adbc_driver_manager.AdbcConnection(db) as conn:
             with pytest.raises(adbc_driver_manager.NotSupportedError):
-                conn.set_options(**{"athena.workgroup": "primary"})
+                conn.set_options(**{"athena.work_group": "primary"})
             with adbc_driver_manager.AdbcStatement(conn) as stmt:
                 with pytest.raises(adbc_driver_manager.NotSupportedError):
-                    stmt.set_options(**{"athena.workgroup": "primary"})
+                    stmt.set_options(**{"athena.work_group": "primary"})
 
 
 def test_workgroup_set_via_uri(driver: model.DriverQuirks, driver_path: str) -> None:
-    """Setting the URI to athena://workgroup should set athena.workgroup."""
+    """Setting the URI to athena://workgroup should set athena.work_group."""
     workgroup = "gha-integration-athena"
     params = {**driver.setup.database, "uri": f"athena://{workgroup}"}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        assert db.get_option("athena.workgroup") == workgroup
+        assert db.get_option("athena.work_group") == workgroup
 
 
 def test_workgroup_option_overrides_uri(
     driver: model.DriverQuirks, driver_path: str
 ) -> None:
-    """An explicit athena.workgroup option should take precedence over the URI."""
+    """An explicit athena.work_group option should take precedence over the URI."""
     workgroup = "gha-integration-athena"
     params = {
         **driver.setup.database,
         "uri": "athena://some-other-workgroup",
-        "athena.workgroup": workgroup,
+        "athena.work_group": workgroup,
     }
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        assert db.get_option("athena.workgroup") == workgroup
+        assert db.get_option("athena.work_group") == workgroup
 
 
 def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None:
@@ -316,10 +316,32 @@ def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None
         with adbc_driver_manager.AdbcDatabase(
             driver=driver_path,
             **driver.setup.database,
-            **{"athena.workgroup": "nonexistent"},
+            **{"athena.work_group": "nonexistent"},
         ) as db:
             with adbc_driver_manager.AdbcConnection(db):
                 pass
+
+
+# ---------------------------------------------------------------------------
+# athena.catalog / athena.schema
+# ---------------------------------------------------------------------------
+
+
+def test_catalog_schema_set_on_database(
+    driver: model.DriverQuirks, driver_path: str
+) -> None:
+    """catalog/schema set on the database should be readable from db and connection."""
+    params = {
+        **driver.setup.database,
+        "athena.catalog": "AwsDataCatalog",
+        "athena.schema": "myschema",
+    }
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        assert db.get_option("athena.catalog") == "AwsDataCatalog"
+        assert db.get_option("athena.schema") == "myschema"
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            assert conn.get_option("adbc.connection.catalog") == "AwsDataCatalog"
+            assert conn.get_option("adbc.connection.db_schema") == "myschema"
 
 
 def test_read_batch_rows_default(

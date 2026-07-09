@@ -56,6 +56,20 @@ pub(crate) enum ExecutionMode {
     UnloadParquet,
 }
 
+/// How AWS credentials are resolved for the connection.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum AuthType {
+    /// Use the default AWS credential provider chain (env vars, instance
+    /// profile, SSO, ECS task role, etc.). This is the default.
+    #[default]
+    Iam,
+    /// Use static credentials from `athena.aws.access_key_id` /
+    /// `athena.aws.secret_access_key` (plus optional session token).
+    AccessKey,
+    /// Use a named shared-config profile from `athena.aws.profile`.
+    Profile,
+}
+
 /// Common state shared between a connection and the statements it creates.
 ///
 /// All fields are cheap to clone: the AWS SDK clients use internal `Arc`
@@ -73,6 +87,11 @@ pub(crate) struct AthenaState {
     pub(crate) ingest_staging_location: Option<String>,
     pub(crate) execution_mode: ExecutionMode,
     pub(crate) workgroup: String,
+    /// Glue data catalog used as the query execution context. Per-connection
+    /// copy so `SetCurrentCatalog` on one connection does not affect others.
+    pub(crate) catalog: String,
+    /// Glue database (schema) used as the query execution context.
+    pub(crate) schema: String,
     /// Arrow record batch size for Parquet reads; also used as the API page
     /// size for `GetQueryResults` (clamped to 1000, Athena's maximum).
     pub(crate) read_batch_rows: u32,
@@ -109,6 +128,20 @@ pub(crate) fn parse_execution_mode(v: &str) -> Result<ExecutionMode> {
         _ => Err(ErrorHelper::invalid_argument()
             .context("set athena.statement.execution_mode")
             .message("value must be \"getqueryresults\" or \"unload_parquet\"")
+            .to_adbc()),
+    }
+}
+
+/// Parse `athena.auth_type` from a string value. An empty value is treated as
+/// the default (`iam`), matching the Go driver.
+pub(crate) fn parse_auth_type(v: &str) -> Result<AuthType> {
+    match v {
+        "iam" | "" => Ok(AuthType::Iam),
+        "access_key" => Ok(AuthType::AccessKey),
+        "profile" => Ok(AuthType::Profile),
+        _ => Err(ErrorHelper::invalid_argument()
+            .context("set athena.auth_type")
+            .message("value must be \"iam\", \"access_key\", or \"profile\"")
             .to_adbc()),
     }
 }
@@ -195,7 +228,9 @@ impl AthenaState {
                 ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
                 ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
             })),
-            "athena.workgroup" => Some(Ok(self.workgroup.clone())),
+            "athena.work_group" => Some(Ok(self.workgroup.clone())),
+            "athena.catalog" => Some(Ok(self.catalog.clone())),
+            "athena.schema" => Some(Ok(self.schema.clone())),
             "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
             "athena.statement.unload_reader.datafusion.target_partitions" => {
                 Some(Ok(self.unload_reader_target_partitions.to_string()))
