@@ -323,7 +323,7 @@ Using double-quotes in DDL or backticks in DML results in a `MALFORMED_QUERY` er
 
 ### Athena → Arrow Type Mapping
 
-Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. The `GetTableMetadata` API and `ColumnInfo` in `GetQueryResults` return Trino type names.
+Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. `ColumnInfo` in `GetQueryResults` returns Trino type names (e.g. `integer`, `varchar`, `timestamp with time zone`), while the `GetTableMetadata` API returns Hive/Glue type names (e.g. `int`, `string`, `varchar(10)`, `decimal(10,2)`, `array<int>`). For primitive types, `get_table_schema` maps the Hive names back to the same canonical `ATHENA:type` metadata used by the query path (see `glue_type_to_arrow` in `connection.rs`). Complex types (`array<...>`, `map<...>`, `struct<...>`) retain the raw Glue spelling (uppercased), which differs from the query path's Trino spelling (`ARRAY`, `MAP`, `ROW`); no schema tests currently exercise complex types.
 
 | Athena Type | Arrow Type | Notes |
 |---|---|---|
@@ -411,6 +411,22 @@ Athena supports a three-level hierarchy: **catalog → database → table**, whi
 The default catalog is `AwsDataCatalog` (backed by AWS Glue). Additional catalogs appear when federated query connectors (e.g., for RDS, DynamoDB, etc.) are registered.
 
 Multiple catalogs can be specified at runtime via the `athena.catalog` connection option or by using three-part names (`catalog.database.table`) in SQL.
+
+### Table Schema (GetTableSchema)
+
+`get_table_schema` calls `GetTableMetadata(CatalogName, DatabaseName, TableName)`
+and maps each column's Hive/Glue type name to an Arrow `DataType` via
+`glue_type_to_arrow`. The `catalog`/`db_schema` arguments default to the
+connection's current catalog and schema when omitted. A missing catalog,
+database, or table surfaces as `InvalidRequestException`/`MetadataException`,
+which is mapped to `NOT_FOUND`.
+
+### Table Types (GetTableTypes)
+
+`get_table_types` returns the fixed set of Glue table types Athena surfaces:
+`EXTERNAL_TABLE` and `VIRTUAL_VIEW`. (There is no Athena API that enumerates the
+table types in use; these are the values reported by `GetTableMetadata` /
+`GetObjects`.)
 
 ### Result Set Schema Without Execution
 

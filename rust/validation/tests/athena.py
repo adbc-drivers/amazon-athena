@@ -22,6 +22,7 @@ class AthenaQuirks(model.DriverQuirks):
         current_schema="default",
         connection_set_current_catalog=True,
         connection_set_current_schema=True,
+        connection_get_table_schema=True,
         secondary_catalog="s3tablescatalog/columnar-test-ghatestcatalog",
         secondary_schema="myschema",
         metadata_type_name=True,
@@ -94,6 +95,18 @@ class AthenaQuirks(model.DriverQuirks):
     def query_override(self, context: str, default: str) -> str:
         if context == "TestIngest.test_many_columns":
             return default.replace("COUNT(*)", "COUNT(*) AS count")
+        if context == "TestConnection.test_get_table_schema_schema":
+            # The base query is a Trino DML `CREATE TABLE "myschema"."..." (...)`,
+            # which Athena rejects: a managed CREATE TABLE requires CTAS, and
+            # bare VARCHAR is invalid in Hive DDL. Rewrite as a Hive external
+            # table (backtick-quoted, sized VARCHAR, explicit LOCATION).
+            return (
+                "CREATE EXTERNAL TABLE "
+                "`myschema`.`test_get_table_schema_schema` "
+                "(spam INT, eggs VARCHAR(100)) "
+                "LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/"
+                "test_get_table_schema_schema/'"
+            )
         return super().query_override(context, default)
 
     # Athena has two SQL parsers with different quoting rules:
@@ -123,7 +136,13 @@ class AthenaQuirks(model.DriverQuirks):
         # Athena's DDL parser rejects.
         if temporary:
             raise NotImplementedError
-        name = "`" + table_name.replace("`", "``") + "`"
+
+        def quote(ident: str) -> str:
+            return "`" + ident.replace("`", "``") + "`"
+
+        name = ".".join(
+            quote(part) for part in (catalog_name, schema_name, table_name) if part
+        )
         if if_exists:
             return f"DROP TABLE IF EXISTS {name}"
         return f"DROP TABLE {name}"
