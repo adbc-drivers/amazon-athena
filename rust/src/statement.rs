@@ -932,6 +932,7 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
             }
             dt => {
                 let type_name = match dt {
+                    arrow_schema::DataType::Int8 => "TINYINT",
                     arrow_schema::DataType::Int16 => "SMALLINT",
                     arrow_schema::DataType::Int32 => "INT",
                     arrow_schema::DataType::Int64 => "BIGINT",

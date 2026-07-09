@@ -4,7 +4,7 @@ use crate::error::ErrorHelper;
 use adbc_core::error::{Error, Result};
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
+    Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
     Time64MicrosecondArray, TimestampMillisecondArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -58,6 +58,7 @@ macro_rules! make_appender {
     };
 }
 
+make_appender!(Int8Appender, i8, Int8Array, |s: &str| s.parse::<i8>());
 make_appender!(Int16Appender, i16, Int16Array, |s: &str| s.parse::<i16>());
 make_appender!(Int32Appender, i32, Int32Array, |s: &str| s.parse::<i32>());
 make_appender!(Int64Appender, i64, Int64Array, |s: &str| s.parse::<i64>());
@@ -362,7 +363,8 @@ pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo
             let col_type = col.r#type();
             let data_type = match col_type {
                 "boolean" => DataType::Boolean,
-                "tinyint" | "smallint" => DataType::Int16,
+                "tinyint" => DataType::Int8,
+                "smallint" => DataType::Int16,
                 "integer" => DataType::Int32,
                 "bigint" => DataType::Int64,
                 "float" | "real" => DataType::Float32,
@@ -453,7 +455,8 @@ impl AthenaBatchReader {
             let col_type = col.r#type();
             let appender: Box<dyn JsonResultAppender + Send> = match col_type {
                 "boolean" => Box::new(BooleanAppender::new()),
-                "tinyint" | "smallint" => Box::new(Int16Appender::new()),
+                "tinyint" => Box::new(Int8Appender::new()),
+                "smallint" => Box::new(Int16Appender::new()),
                 "integer" => Box::new(Int32Appender::new()),
                 "bigint" => Box::new(Int64Appender::new()),
                 "float" | "real" => Box::new(Float32Appender::new()),

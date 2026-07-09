@@ -1,0 +1,31 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+[tags]
+sql-type-name = "TINYINT"
+
+// part: input_schema
+
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "idx",
+            "format": "l",
+            "flags": ["nullable"]
+        },
+        {
+            "name": "value",
+            "format": "c",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: input
+
+{"idx": 0, "value": 0}
+{"idx": 1, "value": 127}
+{"idx": 2, "value": -128}
+{"idx": 3, "value": null}
