@@ -1,0 +1,47 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+
+[setup]
+drop = "test_int8"
+
+[tags]
+sql-type-name = "TINYINT"
+
+// part: setup_query
+
+CREATE EXTERNAL TABLE test_int8 (
+    idx INT,
+    res TINYINT
+) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/int8_{uuid}/';
+
+INSERT INTO test_int8 (idx, res) VALUES (1, 64),
+  (2, 127),
+  (3, -128),
+  (4, 0),
+  (5, NULL);
+
+// part: query
+
+SELECT res FROM test_int8 ORDER BY idx
+
+// part: expected_schema
+
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "c",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+
+{"res": 64}
+{"res": 127}
+{"res": -128}
+{"res": 0}
+{"res": null}
