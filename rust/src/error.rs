@@ -171,9 +171,7 @@ fn classify_error_chain(err: &(dyn std::error::Error + 'static)) -> Option<Statu
         if current.downcast_ref::<DeserializeError>().is_some() {
             return Some(Status::Internal);
         }
-        match current.source() {
-            Some(source) => current = source,
-            None => return None,
-        }
+        let source = current.source()?;
+        current = source;
     }
 }
