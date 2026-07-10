@@ -26,6 +26,7 @@ aws-sdk-s3 = { version = "1.127.0", default-features = false, features = [
     "rt-tokio",
 ] }
 aws-smithy-runtime-api = "1"
+aws-smithy-json = "0.63"
 aws-smithy-types = "1"
 chrono = "0.4.44"
 driverbase = { git = "https://github.com/adbc-drivers/driverbase-rs.git", rev = "97856f04898ea56cecc3573837ed183b9c5b7348" }
