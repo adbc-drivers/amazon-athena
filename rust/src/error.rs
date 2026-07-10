@@ -2,6 +2,7 @@
 
 use adbc_core::error::Status;
 use aws_credential_types::provider::error::{CredentialsError, TokenError};
+use aws_smithy_json::deserialize::error::DeserializeError;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::error::display::DisplayErrorContext;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
@@ -84,7 +85,10 @@ impl ErrorHelper {
 /// Classify a service error by its error code, using [`ProvideErrorMetadata`].
 ///
 /// Maps well-known Athena and S3 error codes to appropriate [`Status`] values.
-fn classify_service_error<E: ProvideErrorMetadata>(err: &E) -> Status {
+fn classify_service_error<E>(err: &E) -> Status
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
     match err.code() {
         Some(
             "InvalidRequestException"
@@ -105,19 +109,39 @@ fn classify_service_error<E: ProvideErrorMetadata>(err: &E) -> Status {
             | "InvalidSignatureException"
             | "SignatureDoesNotMatch",
         ) => Status::Unauthenticated,
-        _ => Status::Unknown,
+        _ => classify_error_chain(err).unwrap_or(Status::Unknown),
     }
 }
 
 /// Format a service error as `"ErrorCode: message (request ID: ...)"`, omitting the raw
 /// HTTP response details that [`DisplayErrorContext`] would include.
-fn format_service_error<E: ProvideErrorMetadata>(err: &E) -> String {
+fn format_service_error<E>(err: &E) -> String
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
     let code = err.code().unwrap_or("unknown error");
-    let msg = err.message().unwrap_or("(no message)");
+    let msg = err
+        .message()
+        .map(str::to_owned)
+        .or_else(|| format_deserialize_error(err))
+        .unwrap_or_else(|| "(no message)".to_string());
     match err.meta().extra("aws_request_id") {
         Some(request_id) => format!("{code}: {msg} (request ID: {request_id})"),
         None => format!("{code}: {msg}"),
     }
+}
+
+fn format_deserialize_error(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut current = err.source();
+    while let Some(source) = current {
+        if let Some(err) = source.downcast_ref::<DeserializeError>() {
+            return Some(format!(
+                "{err} (this is a problem with the driver or SDK, please file a bug report)"
+            ));
+        }
+        current = source.source();
+    }
+    None
 }
 
 /// Walk the error source chain looking for a [`CredentialsError`] or [`TokenError`] and
@@ -144,9 +168,10 @@ fn classify_error_chain(err: &(dyn std::error::Error + 'static)) -> Option<Statu
                 _ => Status::Unauthenticated,
             });
         }
-        match current.source() {
-            Some(source) => current = source,
-            None => return None,
+        if current.downcast_ref::<DeserializeError>().is_some() {
+            return Some(Status::Internal);
         }
+        let source = current.source()?;
+        current = source;
     }
 }
