@@ -1,5 +1,9 @@
 // Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
 
+// part: metadata
+[tags]
+field-type-name = "TIMESTAMP"
+
 // part: setup_query
 CREATE EXTERNAL TABLE test_timestamp (
     idx INT,
