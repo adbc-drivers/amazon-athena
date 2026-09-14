@@ -3,7 +3,7 @@
 use crate::backoff::Backoff;
 use crate::batch_reader::{AthenaBatchReader, column_info_to_schema};
 use crate::error::ErrorHelper;
-use crate::parquet_reader::AthenaParquetReader;
+use crate::parquet_reader::{AthenaParquetReader, UnloadCleanupScope};
 use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
 use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::{Result, Status};
@@ -300,7 +300,10 @@ impl AthenaStatement {
             &manifest_url,
             self.state.unload_reader_target_partitions,
             self.state.read_batch_rows as usize,
-            true,
+            Some(UnloadCleanupScope {
+                bucket: bucket.clone(),
+                prefix: unload_prefix.clone(),
+            }),
             self.cancel_token.clone(),
         )?;
 

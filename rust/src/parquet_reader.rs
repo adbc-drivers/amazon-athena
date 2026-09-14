@@ -60,6 +60,39 @@ fn with_athena_type_metadata(schema: SchemaRef) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+/// Restrict cleanup of UNLOAD artifacts to the given prefix. In theory
+/// someone could try to manipulate the UNLOAD manifest to get us to
+/// read/delete unintended objects; this limits the scope.
+pub(crate) struct UnloadCleanupScope {
+    pub(crate) bucket: String,
+    pub(crate) prefix: String,
+}
+
+fn cleanup_bucket_matches(url: &Url, bucket: &str) -> bool {
+    url.scheme() == "s3"
+        && url.host_str() == Some(bucket)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// Select an individual object inside the query's UNLOAD destination.
+/// Decode keys exactly as DataFusion's ListingTableUrl does when reading them.
+fn filter_cleanup_path(file_url: &str, scope: &UnloadCleanupScope) -> Option<Path> {
+    let url = Url::parse(file_url).ok()?;
+    if !cleanup_bucket_matches(&url, &scope.bucket) || url.path().ends_with('/') {
+        return None;
+    }
+    let path = Path::from_url_path(url.path()).ok()?;
+    let prefix = Path::parse(&scope.prefix).ok()?;
+    if prefix.as_ref().is_empty() || path == prefix || !path.prefix_matches(&prefix) {
+        return None;
+    }
+    Some(path)
+}
+
 /// A RecordBatchReader that reads Parquet files written by an Athena UNLOAD
 /// query in parallel using DataFusion, feeding decoded batches into a bounded
 /// channel. `next()` simply receives from that channel.
@@ -67,7 +100,7 @@ pub(crate) struct AthenaParquetReader {
     output_rx: tokio::sync::mpsc::Receiver<std::result::Result<RecordBatch, ArrowError>>,
     schema: SchemaRef,
     execution_handle: Option<JoinHandle<()>>,
-    /// All paths — used for object store cleanup on drop.
+    /// Eligible paths from the original manifest snapshot, plus the manifest itself.
     all_paths: Vec<Path>,
     store: Arc<dyn ObjectStore>,
     rt_handle: Handle,
@@ -89,7 +122,7 @@ impl AthenaParquetReader {
         manifest_url: &str,
         parallelism: usize,
         batch_size: usize,
-        enable_cleanup: bool,
+        cleanup_scope: Option<UnloadCleanupScope>,
         cancel_token: CancellationToken,
     ) -> Result<Self> {
         let span = tracing::debug_span!(
@@ -151,17 +184,26 @@ impl AthenaParquetReader {
 
         span.record("num_files", file_urls.len());
 
-        let all_paths: Vec<Path> = if enable_cleanup {
+        let all_paths: Vec<Path> = if let Some(scope) = cleanup_scope {
             let mut paths: Vec<Path> = file_urls
                 .iter()
                 .filter_map(|url| {
-                    Url::parse(url)
-                        .ok()
-                        .map(|u| Path::from(u.path().trim_start_matches('/')))
+                    let path = filter_cleanup_path(url, &scope);
+                    if path.is_none() {
+                        tracing::warn!("skipping UNLOAD cleanup entry outside the allowed scope or with an invalid object URL");
+                    }
+                    path
                 })
                 .collect();
-            // Clean up the manifest itself too.
-            paths.push(manifest_path);
+            // Athena stores the manifest outside the UNLOAD data prefix. Allow
+            // only the exact key fetched above, with its bucket checked too.
+            if cleanup_bucket_matches(&parsed_manifest, &scope.bucket) {
+                paths.push(manifest_path);
+            } else {
+                tracing::warn!(
+                    "skipping UNLOAD manifest cleanup because its URL does not identify the expected bucket"
+                );
+            }
             paths
         } else {
             Vec::new()
@@ -399,6 +441,66 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use std::sync::Arc;
 
+    #[test]
+    fn test_filter_cleanup_path() {
+        let scope = UnloadCleanupScope {
+            bucket: "test".to_string(),
+            prefix: "results/unload_123/".to_string(),
+        };
+        let cases = [
+            (
+                "s3://test/results/unload_123/part.parquet",
+                Some("results/unload_123/part.parquet"),
+            ),
+            (
+                "s3://test/results/unload_123/nested/part.parquet",
+                Some("results/unload_123/nested/part.parquet"),
+            ),
+            (
+                "s3://test/results/unload_123/part%20one.parquet",
+                Some("results/unload_123/part one.parquet"),
+            ),
+            (
+                "s3://test/results/unload_123/nested%2Fpart.parquet",
+                Some("results/unload_123/nested/part.parquet"),
+            ),
+            (
+                "s3://test/results/unload_123/part%2520one.parquet",
+                Some("results/unload_123/part%20one.parquet"),
+            ),
+            ("s3://test/results/unload_123_other/part.parquet", None),
+            ("s3://test/results/unload_123", None),
+            ("s3://test/results/unload_123/", None),
+            ("s3://test/results/unload_123/nested/", None),
+            ("s3://test/results/other/part.parquet", None),
+            ("s3://other/results/unload_123/part.parquet", None),
+            ("https://test/results/unload_123/part.parquet", None),
+            ("not a URL", None),
+            ("s3://test/results/unload_123/../part.parquet", None),
+            ("s3://test/results/unload_123/%2e%2e/part.parquet", None),
+            (
+                "s3://test/results/unload_123/nested%2F..%2F..%2Fpart.parquet",
+                None,
+            ),
+            ("s3://user@test/results/unload_123/part.parquet", None),
+            ("s3://test:9000/results/unload_123/part.parquet", None),
+            (
+                "s3://test/results/unload_123/part.parquet?versionId=other",
+                None,
+            ),
+            ("s3://test/results/unload_123/part.parquet#fragment", None),
+        ];
+        for (url, expected) in cases {
+            let actual = filter_cleanup_path(url, &scope);
+            assert_eq!(actual.as_ref().map(Path::as_ref), expected, "{url}");
+        }
+        let empty_scope = UnloadCleanupScope {
+            bucket: "test".to_string(),
+            prefix: String::new(),
+        };
+        assert!(filter_cleanup_path("s3://test/part.parquet", &empty_scope).is_none());
+    }
+
     fn to_parquet_bytes(batch: &RecordBatch) -> Bytes {
         let mut buf = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
@@ -481,7 +583,7 @@ mod tests {
             &manifest_url,
             2,
             8192,
-            false,
+            None,
             CancellationToken::new(),
         )
         .unwrap();
@@ -537,7 +639,7 @@ mod tests {
             &manifest_url,
             2,
             8192,
-            false,
+            None,
             CancellationToken::new(),
         )
         .unwrap();
@@ -585,7 +687,7 @@ mod tests {
             &manifest_url,
             2,
             8192,
-            false,
+            None,
             CancellationToken::new(),
         )
         .unwrap();
@@ -618,7 +720,7 @@ mod tests {
             "memory://test/empty/manifest",
             2,
             8192,
-            false,
+            None,
             CancellationToken::new(),
         );
 
@@ -673,7 +775,7 @@ mod tests {
             &manifest_url,
             1,
             8192,
-            false,
+            None,
             CancellationToken::new(),
         )
         .unwrap();
@@ -773,7 +875,7 @@ mod tests {
             &manifest_url,
             1,
             8192,
-            false,
+            None,
             CancellationToken::new(),
         )
         .unwrap();
@@ -829,7 +931,7 @@ mod tests {
             &manifest_url,
             1,
             8192,
-            false,
+            None,
             token.clone(),
         )
         .unwrap();
