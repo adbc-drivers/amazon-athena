@@ -90,7 +90,7 @@ impl JsonResultAppender for StringAppender {
     }
 
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = StringArray::from(self.values.drain(..).collect::<Vec<_>>());
+        let array = StringArray::from(std::mem::take(&mut self.values));
         Ok(Arc::new(array))
     }
 }
@@ -166,7 +166,7 @@ impl JsonResultAppender for DateAppender {
     }
 
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = Date32Array::from(self.values.drain(..).collect::<Vec<_>>());
+        let array = Date32Array::from(std::mem::take(&mut self.values));
         Ok(Arc::new(array))
     }
 }
@@ -213,7 +213,7 @@ impl JsonResultAppender for TimestampAppender {
     }
 
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let mut array = TimestampMillisecondArray::from(self.values.drain(..).collect::<Vec<_>>());
+        let mut array = TimestampMillisecondArray::from(std::mem::take(&mut self.values));
         if let Some(tz) = &self.tz {
             array = array.with_timezone(tz.clone());
         }
@@ -264,7 +264,7 @@ impl JsonResultAppender for TimeAppender {
     }
 
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = Time64MicrosecondArray::from(self.values.drain(..).collect::<Vec<_>>());
+        let array = Time64MicrosecondArray::from(std::mem::take(&mut self.values));
         Ok(Arc::new(array))
     }
 }
@@ -327,7 +327,7 @@ impl JsonResultAppender for DecimalAppender {
     }
 
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = Decimal128Array::from(self.values.drain(..).collect::<Vec<_>>())
+        let array = Decimal128Array::from(std::mem::take(&mut self.values))
             .with_precision_and_scale(self.precision, self.scale)
             .map_err(|e| {
                 ErrorHelper::internal(driverbase::location!())
