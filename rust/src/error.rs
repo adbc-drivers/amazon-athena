@@ -15,6 +15,24 @@ impl driverbase::error::ErrorHelper for ErrorHelper {
 }
 
 impl ErrorHelper {
+    /// Convert a failed query execution status into a driver error.
+    /// Add the call site's context and location to the result.
+    pub(crate) fn from_query_execution_status(
+        query_status: &aws_sdk_athena::types::QueryExecutionStatus,
+    ) -> driverbase::error::Error<Self> {
+        use driverbase::error::ErrorHelper as EH;
+
+        let reason = query_status
+            .state_change_reason()
+            .unwrap_or("Unknown failure");
+        let status = match reason.split_once(':').map(|(code, _)| code) {
+            Some("TABLE_ALREADY_EXISTS") => Status::AlreadyExists,
+            Some("TYPE_MISMATCH") => Status::InvalidArguments,
+            _ => Status::Internal,
+        };
+        <Self as EH>::status(status).message(reason)
+    }
+
     /// Convert an AWS SDK [`SdkError`] into a driver error with a clean, human-readable message.
     ///
     /// The error status is inferred from the error type:

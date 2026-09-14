@@ -6,7 +6,7 @@ use crate::error::ErrorHelper;
 use crate::parquet_reader::AthenaParquetReader;
 use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
 use crate::state::{AthenaState, ExecutionMode};
-use adbc_core::error::Result;
+use adbc_core::error::{Result, Status};
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::{RecordBatch, RecordBatchReader};
@@ -195,10 +195,9 @@ async fn submit_and_wait(
                 });
             }
             aws_sdk_athena::types::QueryExecutionState::Failed => {
-                let reason = status.state_change_reason().unwrap_or("Unknown failure");
-                return Err(ErrorHelper::internal(driverbase::location!())
+                return Err(ErrorHelper::from_query_execution_status(status)
                     .context("execute query")
-                    .message(format!("query failed: {reason}"))
+                    .location(driverbase::location!())
                     .to_adbc());
             }
             aws_sdk_athena::types::QueryExecutionState::Cancelled => {
@@ -500,7 +499,17 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None)
+                        .await
+                        .map_err(|mut error| {
+                            // An incompatible existing table is a conflict in both append modes.
+                            if error.status == Status::InvalidArguments
+                                && error.message.contains(": TYPE_MISMATCH: Insert query has mismatched column types:")
+                            {
+                                error.status = Status::AlreadyExists;
+                            }
+                            error
+                        })?;
                 }
                 _ => unreachable!("CreateAppend and Replace are resolved above"),
             }
