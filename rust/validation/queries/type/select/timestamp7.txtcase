@@ -1,0 +1,7 @@
+// Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+
+// part: metadata
+hide = true
+
+# Athena supports millisecond precision for timestamps.
+# https://docs.aws.amazon.com/athena/latest/ug/data-types-timestamps.html
