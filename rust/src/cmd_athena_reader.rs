@@ -56,7 +56,7 @@ pub fn main() {
             "s3://columnar-lidavidm-athena-test/unload-scan-test.csv",
             args.parallelism,
             args.batch_size,
-            false,
+            None,
             tokio_util::sync::CancellationToken::new(),
         )
         .expect("create reader");
