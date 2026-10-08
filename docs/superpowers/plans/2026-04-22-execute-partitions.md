@@ -595,7 +595,9 @@ Write the tests first (TDD). They will fail with "not implemented" until Tasks 8
                   assert table.column("n")[0].as_py() == 1
 
 
-  def test_execute_partitions_unload(driver: model.DriverQuirks, driver_path: str) -> None:
+  def test_execute_partitions_unload(
+      driver: model.DriverQuirks, driver_path: str
+  ) -> None:
       """execute_partitions in UNLOAD mode returns one Parquet partition per file."""
       db_kwargs = {
           **driver.setup.database,

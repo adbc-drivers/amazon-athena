@@ -42,10 +42,7 @@ No connection string is necessary to use the driver. Instead, make sure you are 
 from adbc_driver_manager import dbapi
 
 dbapi.connect(
-  driver="athena",
-  db_kwargs={
-      "athena.output_location": "s3://my-example-bucket/"
-  }
+    driver="athena", db_kwargs={"athena.output_location": "s3://my-example-bucket/"}
 )
 ```
 
@@ -79,11 +76,9 @@ derived from it — for example, setting both `athena://my-workgroup` and
 from adbc_driver_manager import dbapi
 
 dbapi.connect(
-  driver="athena",
-  uri="athena://my-workgroup",
-  db_kwargs={
-      "athena.output_location": "s3://my-example-bucket/"
-  }
+    driver="athena",
+    uri="athena://my-workgroup",
+    db_kwargs={"athena.output_location": "s3://my-example-bucket/"},
 )
 ```
 

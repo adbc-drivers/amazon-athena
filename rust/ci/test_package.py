@@ -6,8 +6,10 @@ import pytest
 
 def test_package() -> None:
     # Just ensure the driver itself loads
-    with pytest.raises(
-        adbc_driver_manager.dbapi.Error, match="could not validate credentials"
+    with (
+        pytest.raises(
+            adbc_driver_manager.dbapi.Error, match="could not validate credentials"
+        ),
+        adbc_driver_manager.dbapi.connect(driver="athena"),
     ):
-        with adbc_driver_manager.dbapi.connect(driver="athena"):
-            pass
+        pass
