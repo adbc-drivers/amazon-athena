@@ -26,10 +26,12 @@ def test_region(driver: model.DriverQuirks, driver_path: str) -> None:
         # Use a region where there are no data catalogs for this account
         "athena.region": "ap-east-1",
     }
-    with pytest.raises(adbc_driver_manager.ProgrammingError):
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            with adbc_driver_manager.AdbcConnection(db):
-                pass
+    with (
+        pytest.raises(adbc_driver_manager.ProgrammingError),
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
+        adbc_driver_manager.AdbcConnection(db),
+    ):
+        pass
 
 
 @pytest.mark.feature(group="Authentication", name="Use access key+secret key")
@@ -42,13 +44,15 @@ def test_access_key(driver: model.DriverQuirks, driver_path: str) -> None:
         "athena.aws.secret_access_key": "invalid_secret_key",
         "athena.region": "us-east-1",
     }
-    with pytest.raises(
-        adbc_driver_manager.ProgrammingError,
-        match="UnrecognizedClientException|InvalidClientTokenId",
-    ) as excinfo:
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            with adbc_driver_manager.AdbcConnection(db):
-                pass
+    with (
+        pytest.raises(
+            adbc_driver_manager.ProgrammingError,
+            match="UnrecognizedClientException|InvalidClientTokenId",
+        ) as excinfo,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
+        adbc_driver_manager.AdbcConnection(db),
+    ):
+        pass
     assert "request ID" in repr(excinfo.value)
 
 
@@ -59,9 +63,11 @@ def test_auth_type_invalid(driver: model.DriverQuirks, driver_path: str) -> None
         **driver.setup.database,
         "athena.auth_type": "not_a_real_auth_type",
     }
-    with pytest.raises(adbc_driver_manager.ProgrammingError):
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params):
-            pass
+    with (
+        pytest.raises(adbc_driver_manager.ProgrammingError),
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params),
+    ):
+        pass
 
 
 @pytest.mark.feature(
@@ -75,10 +81,12 @@ def test_auth_type_access_key_missing_credentials(
         **driver.setup.database,
         "athena.auth_type": "access_key",
     }
-    with pytest.raises(adbc_driver_manager.ProgrammingError, match="access_key_id"):
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            with adbc_driver_manager.AdbcConnection(db):
-                pass
+    with (
+        pytest.raises(adbc_driver_manager.ProgrammingError, match="access_key_id"),
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
+        adbc_driver_manager.AdbcConnection(db),
+    ):
+        pass
 
 
 @pytest.mark.feature(group="Authentication", name="profile auth requires profile")
@@ -90,7 +98,9 @@ def test_auth_type_profile_missing_profile(
         **driver.setup.database,
         "athena.auth_type": "profile",
     }
-    with pytest.raises(adbc_driver_manager.ProgrammingError, match="profile"):
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            with adbc_driver_manager.AdbcConnection(db):
-                pass
+    with (
+        pytest.raises(adbc_driver_manager.ProgrammingError, match="profile"),
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
+        adbc_driver_manager.AdbcConnection(db),
+    ):
+        pass

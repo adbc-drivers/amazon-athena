@@ -5,9 +5,11 @@ driver = "athena"
 private = true
 
 [lang.rust.test]
+aws = true
 environment = "Athena CI"
 
 [[lang.rust.validation.configs]]
+aws = true
 environment = "Athena CI"
 
 [aws]

@@ -2,7 +2,7 @@
 
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: 5ba58aca0bd5bc7c0e1c0fc45af2e88d6a2bde83  # frozen: v0.14.10
+  rev: f12be1ebaa5351c1fc76472de98db2c3446c8253  # frozen: v0.16.10
   hooks:
   - id: ruff-check
     name: "ruff check"
@@ -10,7 +10,7 @@ repos:
   - id: ruff-format
 
 - repo: https://github.com/codespell-project/codespell
-  rev: 63c8f8312b7559622c0d82815639671ae42132ac  # v2.4.1
+  rev: 57b21406f092110c18776e39b0bda50d37c945c8  # frozen: v2.4.3
   hooks:
   - id: codespell
     exclude: >
@@ -19,7 +19,7 @@ repos:
         )$
 
 - repo: https://github.com/pre-commit/mirrors-clang-format
-  rev: deec0115cd2847f837ac9180c4b7d1edb423fe02  # v18.1.7
+  rev: 98ad4ddb9c057de2f5b9e93e44e6db959807d68c  # frozen: v23.1.3
   hooks:
   - id: clang-format
     types_or: [c, c++]
@@ -41,7 +41,7 @@ repos:
   - id: trailing-whitespace
 
 - repo: https://github.com/adbc-drivers/dev
-  rev: a7992420818031b5a8d42fc1b3372fb81e50e3e1
+  rev: fb5949cf040cee7fd9c9189dc3ac684f656a597a
   hooks:
   - id: copyright
 

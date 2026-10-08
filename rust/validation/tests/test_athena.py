@@ -44,13 +44,15 @@ def test_output_location_connection(
 ) -> None:
     """athena.output_location set on the connection should be retrievable."""
     location = "s3://example-bucket/connection-prefix/"
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            conn.set_options(**{"athena.output_location": location})
-            got = conn.get_option("athena.output_location")
-            assert got == location
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+    ):
+        conn.set_options(**{"athena.output_location": location})
+        got = conn.get_option("athena.output_location")
+        assert got == location
 
 
 def test_output_location_statement(
@@ -58,14 +60,16 @@ def test_output_location_statement(
 ) -> None:
     """athena.output_location set on a statement should be retrievable."""
     location = "s3://example-bucket/statement-prefix/"
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                stmt.set_options(**{"athena.output_location": location})
-                got = stmt.get_option("athena.output_location")
-                assert got == location
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+    ):
+        stmt.set_options(**{"athena.output_location": location})
+        got = stmt.get_option("athena.output_location")
+        assert got == location
 
 
 def test_output_location_validation(
@@ -98,20 +102,24 @@ def test_ingest_location(
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == location
     elif level == "connection":
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                conn.set_options(**{option: location})
-                assert conn.get_option(option) == location
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+        ):
+            conn.set_options(**{option: location})
+            assert conn.get_option(option) == location
     else:
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                    stmt.set_options(**{option: location})
-                    assert stmt.get_option(option) == location
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+        ):
+            stmt.set_options(**{option: location})
+            assert stmt.get_option(option) == location
 
 
 def test_ingest_location_validation(
@@ -144,20 +152,24 @@ def test_ingest_staging_location(
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == location
     elif level == "connection":
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                conn.set_options(**{option: location})
-                assert conn.get_option(option) == location
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+        ):
+            conn.set_options(**{option: location})
+            assert conn.get_option(option) == location
     else:
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                    stmt.set_options(**{option: location})
-                    assert stmt.get_option(option) == location
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+        ):
+            stmt.set_options(**{option: location})
+            assert stmt.get_option(option) == location
 
 
 def test_ingest_staging_location_validation(
@@ -193,20 +205,24 @@ def test_execution_mode(
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == mode
     elif level == "connection":
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                conn.set_options(**{option: mode})
-                assert conn.get_option(option) == mode
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+        ):
+            conn.set_options(**{option: mode})
+            assert conn.get_option(option) == mode
     else:
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                    stmt.set_options(**{option: mode})
-                    assert stmt.get_option(option) == mode
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+        ):
+            stmt.set_options(**{option: mode})
+            assert stmt.get_option(option) == mode
 
 
 @pytest.mark.parametrize(
@@ -217,36 +233,42 @@ def test_execution_mode_case_insensitive(
 ) -> None:
     """athena.statement.execution_mode values should be accepted case-insensitively."""
     option = "athena.statement.execution_mode"
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                stmt.set_options(**{option: mode})
-                got = stmt.get_option(option)
-                assert got == mode.lower()
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+    ):
+        stmt.set_options(**{option: mode})
+        got = stmt.get_option(option)
+        assert got == mode.lower()
 
 
 def test_execution_mode_invalid(driver: model.DriverQuirks, driver_path: str) -> None:
     """Setting athena.statement.execution_mode to an unknown value should fail."""
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                with pytest.raises(adbc_driver_manager.ProgrammingError):
-                    stmt.set_options(**{"athena.statement.execution_mode": "true"})
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+        pytest.raises(adbc_driver_manager.ProgrammingError),
+    ):
+        stmt.set_options(**{"athena.statement.execution_mode": "true"})
 
 
 def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) -> None:
     """The default athena.statement.execution_mode should be getqueryresults."""
     option = "athena.statement.execution_mode"
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                assert stmt.get_option(option) == "getqueryresults"
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+    ):
+        assert stmt.get_option(option) == "getqueryresults"
 
 
 # ---------------------------------------------------------------------------
@@ -276,15 +298,19 @@ def test_workgroup_set_on_database(
 
 def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) -> None:
     """athena.work_group must not be settable on a connection or statement."""
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with pytest.raises(adbc_driver_manager.NotSupportedError):
-                conn.set_options(**{"athena.work_group": "primary"})
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                with pytest.raises(adbc_driver_manager.NotSupportedError):
-                    stmt.set_options(**{"athena.work_group": "primary"})
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+    ):
+        with pytest.raises(adbc_driver_manager.NotSupportedError):
+            conn.set_options(**{"athena.work_group": "primary"})
+        with (
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+            pytest.raises(adbc_driver_manager.NotSupportedError),
+        ):
+            stmt.set_options(**{"athena.work_group": "primary"})
 
 
 def test_workgroup_set_via_uri(driver: model.DriverQuirks, driver_path: str) -> None:
@@ -310,16 +336,18 @@ def test_workgroup_option_overrides_uri(
 
 
 def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None:
-    with pytest.raises(
-        adbc_driver_manager.ProgrammingError, match="could not validate workgroup"
-    ):
-        with adbc_driver_manager.AdbcDatabase(
+    with (
+        pytest.raises(
+            adbc_driver_manager.ProgrammingError, match="could not validate workgroup"
+        ),
+        adbc_driver_manager.AdbcDatabase(
             driver=driver_path,
             **driver.setup.database,
             **{"athena.work_group": "nonexistent"},
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db):
-                pass
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db),
+    ):
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -369,11 +397,10 @@ def test_read_batch_rows_invalid(
     driver: model.DriverQuirks,
     conn: adbc_driver_manager.dbapi.Connection,
 ) -> None:
-    with conn.cursor() as cur:
-        with pytest.raises(adbc_driver_manager.ProgrammingError):
-            cur.adbc_statement.set_options(
-                **{"athena.statement.read_batch_rows": "not_a_number"}
-            )
+    with conn.cursor() as cur, pytest.raises(adbc_driver_manager.ProgrammingError):
+        cur.adbc_statement.set_options(
+            **{"athena.statement.read_batch_rows": "not_a_number"}
+        )
 
 
 def test_unload_reader_parallelism_default(
@@ -409,13 +436,15 @@ def test_unload_reader_parallelism_invalid(
     driver: model.DriverQuirks,
     conn: adbc_driver_manager.dbapi.Connection,
 ) -> None:
-    with conn.cursor() as cur:
-        with pytest.raises(adbc_driver_manager.ProgrammingError):
-            cur.adbc_statement.set_options(
-                **{
-                    "athena.statement.unload_reader.datafusion.target_partitions": "not_a_number"
-                }
-            )
+    with (
+        conn.cursor() as cur,
+        pytest.raises(adbc_driver_manager.ProgrammingError),
+    ):
+        cur.adbc_statement.set_options(
+            **{
+                "athena.statement.unload_reader.datafusion.target_partitions": "not_a_number"
+            }
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -454,7 +483,7 @@ def test_execute_partitions_csv(
         cur.adbc_statement.set_options(
             **{"athena.statement.execution_mode": "getqueryresults"}
         )
-        partitions, schema = cur.adbc_execute_partitions(
+        partitions, _schema = cur.adbc_execute_partitions(
             f'SELECT * FROM "{partitions_table}"'
         )
 
@@ -477,7 +506,7 @@ def test_execute_partitions_unload(
 ) -> None:
     """execute_partitions in UNLOAD mode returns one Parquet partition per file."""
     with conn.cursor() as cur:
-        partitions, schema = cur.adbc_execute_partitions(
+        partitions, _schema = cur.adbc_execute_partitions(
             f'SELECT * FROM "{partitions_table}"'
         )
 
@@ -503,12 +532,14 @@ def test_execute_partitions_unload(
 
 def test_reuse_results_default(driver: model.DriverQuirks, driver_path: str) -> None:
     """Default value of athena.query.reuse_results should be 'false'."""
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                assert stmt.get_option("athena.query.reuse_results") == "false"
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+    ):
+        assert stmt.get_option("athena.query.reuse_results") == "false"
 
 
 @pytest.mark.parametrize(
@@ -532,31 +563,37 @@ def test_reuse_results_roundtrip(
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == value
     elif level == "connection":
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                conn.set_options(**{option: value})
-                assert conn.get_option(option) == value
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+        ):
+            conn.set_options(**{option: value})
+            assert conn.get_option(option) == value
     else:
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                    stmt.set_options(**{option: value})
-                    assert stmt.get_option(option) == value
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+        ):
+            stmt.set_options(**{option: value})
+            assert stmt.get_option(option) == value
 
 
 def test_reuse_results_invalid(driver: model.DriverQuirks, driver_path: str) -> None:
     """Setting athena.query.reuse_results to a non-boolean value should fail."""
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                with pytest.raises(adbc_driver_manager.ProgrammingError):
-                    stmt.set_options(**{"athena.query.reuse_results": "yes"})
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+        pytest.raises(adbc_driver_manager.ProgrammingError),
+    ):
+        stmt.set_options(**{"athena.query.reuse_results": "yes"})
 
 
 @pytest.mark.parametrize(
@@ -579,38 +616,44 @@ def test_reuse_results_max_age_roundtrip(
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == value
     elif level == "connection":
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                conn.set_options(**{option: value})
-                assert conn.get_option(option) == value
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+        ):
+            conn.set_options(**{option: value})
+            assert conn.get_option(option) == value
     else:
-        with adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db:
-            with adbc_driver_manager.AdbcConnection(db) as conn:
-                with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                    stmt.set_options(**{option: value})
-                    assert stmt.get_option(option) == value
+        with (
+            adbc_driver_manager.AdbcDatabase(
+                driver=driver_path, **driver.setup.database
+            ) as db,
+            adbc_driver_manager.AdbcConnection(db) as conn,
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+        ):
+            stmt.set_options(**{option: value})
+            assert stmt.get_option(option) == value
 
 
 def test_reuse_results_max_age_unset(
     driver: model.DriverQuirks, driver_path: str
 ) -> None:
     """Reading max_age_minutes when unset should raise an error."""
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                with pytest.raises(
-                    (
-                        adbc_driver_manager.ProgrammingError,
-                        adbc_driver_manager.NotSupportedError,
-                    )
-                ):
-                    stmt.get_option("athena.query.reuse_results.max_age_minutes")
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+        pytest.raises(
+            (
+                adbc_driver_manager.ProgrammingError,
+                adbc_driver_manager.NotSupportedError,
+            )
+        ),
+    ):
+        stmt.get_option("athena.query.reuse_results.max_age_minutes")
 
 
 @pytest.mark.parametrize("value", ["0", "10081", "-1", "not_a_number"])
@@ -618,15 +661,15 @@ def test_reuse_results_max_age_invalid(
     driver: model.DriverQuirks, driver_path: str, value: str
 ) -> None:
     """Out-of-range or non-integer values for max_age_minutes should fail."""
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
-        with adbc_driver_manager.AdbcConnection(db) as conn:
-            with adbc_driver_manager.AdbcStatement(conn) as stmt:
-                with pytest.raises(adbc_driver_manager.ProgrammingError):
-                    stmt.set_options(
-                        **{"athena.query.reuse_results.max_age_minutes": value}
-                    )
+    with (
+        adbc_driver_manager.AdbcDatabase(
+            driver=driver_path, **driver.setup.database
+        ) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+        adbc_driver_manager.AdbcStatement(conn) as stmt,
+        pytest.raises(adbc_driver_manager.ProgrammingError),
+    ):
+        stmt.set_options(**{"athena.query.reuse_results.max_age_minutes": value})
 
 
 def test_reuse_results_same_location(
