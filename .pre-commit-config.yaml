@@ -1,4 +1,16 @@
-# Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+# Copyright (c) 2026 ADBC Drivers Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -17,12 +29,6 @@ repos:
         (?x)^(
             .*Cargo\.toml$
         )$
-
-- repo: https://github.com/pre-commit/mirrors-clang-format
-  rev: 98ad4ddb9c057de2f5b9e93e44e6db959807d68c  # frozen: v23.1.3
-  hooks:
-  - id: clang-format
-    types_or: [c, c++]
 
 - repo: https://github.com/pre-commit/pre-commit-hooks
   rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
@@ -43,7 +49,7 @@ repos:
 - repo: https://github.com/adbc-drivers/dev
   rev: fb5949cf040cee7fd9c9189dc3ac684f656a597a
   hooks:
-  - id: copyright
+  - id: rat
 
 - repo: local
   hooks:
