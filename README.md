@@ -20,16 +20,13 @@ query service, implemented in Rust.
 
 ## Installation
 
-Pre-packaged builds of the drivers in this repo have been made available for
-various platforms from the [Columnar](https://columnar.tech) CDN. These can be
-installed by any tool that supports [ADBC](https://arrow.apache.org/adbc/)
-Driver Manifests, such as [dbc](https://columnar.tech/dbc):
+At a future date, pre-packaged builds of the driver in this repo will be made
+available for various platforms from the
+[ADBC driver registry](https://dbc-cdn.columnar.tech/) hosted by
+[Columnar](https://columnar.tech). These will be installable with tools such as
+[dbc](https://columnar.tech/dbc).
 
-```sh
-dbc install --pre athena
-```
-
-See [Building](#building) if you would rather build the drivers yourself.
+In the meantime, see [Building](#building).
 
 ## Building
 
