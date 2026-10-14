@@ -39,11 +39,13 @@ def pytest_generate_tests(metafunc) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_output_location_database(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_output_location_database(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
     """athena.output_location set on the database should be retrievable."""
     location = "s3://example-bucket/prefix/"
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         "athena.output_location": location,
     }
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
@@ -52,14 +54,12 @@ def test_output_location_database(driver: model.DriverQuirks, driver_path: str) 
 
 
 def test_output_location_connection(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """athena.output_location set on the connection should be retrievable."""
     location = "s3://example-bucket/connection-prefix/"
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
     ):
         conn.set_options(**{"athena.output_location": location})
@@ -68,14 +68,12 @@ def test_output_location_connection(
 
 
 def test_output_location_statement(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """athena.output_location set on a statement should be retrievable."""
     location = "s3://example-bucket/statement-prefix/"
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
@@ -85,12 +83,10 @@ def test_output_location_statement(
 
 
 def test_output_location_validation(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """Setting athena.output_location to a non-s3:// value should fail."""
-    params = {
-        k: v for k, v in driver.setup.database.items() if k != "athena.output_location"
-    }
+    params = {k: v for k, v in db_kwargs.items() if k != "athena.output_location"}
     params["athena.output_location"] = "not-s3://bucket/"
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
@@ -105,28 +101,24 @@ def test_output_location_validation(
     ],
 )
 def test_ingest_location(
-    driver: model.DriverQuirks, driver_path: str, level: str, location: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, level: str, location: str
 ) -> None:
     """athena.ingest.location should be settable and retrievable at all levels."""
     option = "athena.ingest.location"
     if level == "database":
-        params = {**driver.setup.database, option: location}
+        params = {**db_kwargs, option: location}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == location
     elif level == "connection":
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
         ):
             conn.set_options(**{option: location})
             assert conn.get_option(option) == location
     else:
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
             adbc_driver_manager.AdbcStatement(conn) as stmt,
         ):
@@ -135,14 +127,13 @@ def test_ingest_location(
 
 
 def test_ingest_location_validation(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """Setting athena.ingest.location to a non-s3:// value should fail."""
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
         adbc_driver_manager.AdbcDatabase(
             driver=driver_path,
-            **driver.setup.database,
-            **{"athena.ingest.location": "not-s3://bucket/"},
+            **{**db_kwargs, "athena.ingest.location": "not-s3://bucket/"},
         )
 
 
@@ -155,28 +146,24 @@ def test_ingest_location_validation(
     ],
 )
 def test_ingest_staging_location(
-    driver: model.DriverQuirks, driver_path: str, level: str, location: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, level: str, location: str
 ) -> None:
     """athena.ingest.staging_location should be settable and retrievable at all levels."""
     option = "athena.ingest.staging_location"
     if level == "database":
-        params = {**driver.setup.database, option: location}
+        params = {**db_kwargs, option: location}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == location
     elif level == "connection":
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
         ):
             conn.set_options(**{option: location})
             assert conn.get_option(option) == location
     else:
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
             adbc_driver_manager.AdbcStatement(conn) as stmt,
         ):
@@ -185,14 +172,13 @@ def test_ingest_staging_location(
 
 
 def test_ingest_staging_location_validation(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """Setting athena.ingest.staging_location to a non-s3:// value should fail."""
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
         adbc_driver_manager.AdbcDatabase(
             driver=driver_path,
-            **driver.setup.database,
-            **{"athena.ingest.staging_location": "not-s3://bucket/"},
+            **{**db_kwargs, "athena.ingest.staging_location": "not-s3://bucket/"},
         )
 
 
@@ -208,28 +194,24 @@ def test_ingest_staging_location_validation(
     ],
 )
 def test_execution_mode(
-    driver: model.DriverQuirks, driver_path: str, level: str, mode: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, level: str, mode: str
 ) -> None:
     """athena.statement.execution_mode should be settable and retrievable at all levels."""
     option = "athena.statement.execution_mode"
     if level == "database":
-        params = {**driver.setup.database, option: mode}
+        params = {**db_kwargs, option: mode}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == mode
     elif level == "connection":
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
         ):
             conn.set_options(**{option: mode})
             assert conn.get_option(option) == mode
     else:
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
             adbc_driver_manager.AdbcStatement(conn) as stmt,
         ):
@@ -241,14 +223,12 @@ def test_execution_mode(
     "mode", ["GETQUERYRESULTS", "UNLOAD_PARQUET", "GetQueryResults"]
 )
 def test_execution_mode_case_insensitive(
-    driver: model.DriverQuirks, driver_path: str, mode: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, mode: str
 ) -> None:
     """athena.statement.execution_mode values should be accepted case-insensitively."""
     option = "athena.statement.execution_mode"
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
@@ -257,12 +237,12 @@ def test_execution_mode_case_insensitive(
         assert got == mode.lower()
 
 
-def test_execution_mode_invalid(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_execution_mode_invalid(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
     """Setting athena.statement.execution_mode to an unknown value should fail."""
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
@@ -270,13 +250,13 @@ def test_execution_mode_invalid(driver: model.DriverQuirks, driver_path: str) ->
         stmt.set_options(**{"athena.statement.execution_mode": "true"})
 
 
-def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_execution_mode_default(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
     """The default athena.statement.execution_mode should be getqueryresults."""
     option = "athena.statement.execution_mode"
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
@@ -288,32 +268,30 @@ def test_execution_mode_default(driver: model.DriverQuirks, driver_path: str) ->
 # ---------------------------------------------------------------------------
 
 
-def test_workgroup_default(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_workgroup_default(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     """The default athena.work_group should be 'primary'."""
-    with adbc_driver_manager.AdbcDatabase(
-        driver=driver_path, **driver.setup.database
-    ) as db:
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db:
         assert db.get_option("athena.work_group") == "primary"
 
 
 def test_workgroup_set_on_database(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """athena.work_group set on the database should be readable from db and connection."""
     workgroup = "gha-integration-athena"
-    params = {**driver.setup.database, "athena.work_group": workgroup}
+    params = {**db_kwargs, "athena.work_group": workgroup}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
         assert db.get_option("athena.work_group") == workgroup
         with adbc_driver_manager.AdbcConnection(db) as conn:
             assert conn.get_option("athena.work_group") == workgroup
 
 
-def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_workgroup_not_settable(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
     """athena.work_group must not be settable on a connection or statement."""
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
     ):
         with pytest.raises(adbc_driver_manager.NotSupportedError):
@@ -325,21 +303,23 @@ def test_workgroup_not_settable(driver: model.DriverQuirks, driver_path: str) ->
             stmt.set_options(**{"athena.work_group": "primary"})
 
 
-def test_workgroup_set_via_uri(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_workgroup_set_via_uri(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
     """Setting the URI to athena://workgroup should set athena.work_group."""
     workgroup = "gha-integration-athena"
-    params = {**driver.setup.database, "uri": f"athena://{workgroup}"}
+    params = {**db_kwargs, "uri": f"athena://{workgroup}"}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
         assert db.get_option("athena.work_group") == workgroup
 
 
 def test_workgroup_option_overrides_uri(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """An explicit athena.work_group option should take precedence over the URI."""
     workgroup = "gha-integration-athena"
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         "uri": "athena://some-other-workgroup",
         "athena.work_group": workgroup,
     }
@@ -347,15 +327,14 @@ def test_workgroup_option_overrides_uri(
         assert db.get_option("athena.work_group") == workgroup
 
 
-def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_unknown_workgroup(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     with (
         pytest.raises(
             adbc_driver_manager.ProgrammingError, match="could not validate workgroup"
         ),
         adbc_driver_manager.AdbcDatabase(
             driver=driver_path,
-            **driver.setup.database,
-            **{"athena.work_group": "nonexistent"},
+            **{**db_kwargs, "athena.work_group": "nonexistent"},
         ) as db,
         adbc_driver_manager.AdbcConnection(db),
     ):
@@ -368,11 +347,11 @@ def test_unknown_workgroup(driver: model.DriverQuirks, driver_path: str) -> None
 
 
 def test_catalog_schema_set_on_database(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """catalog/schema set on the database should be readable from db and connection."""
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         "athena.catalog": "AwsDataCatalog",
         "athena.schema": "myschema",
     }
@@ -542,12 +521,12 @@ def test_execute_partitions_unload(
 # ---------------------------------------------------------------------------
 
 
-def test_reuse_results_default(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_reuse_results_default(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
     """Default value of athena.query.reuse_results should be 'false'."""
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
@@ -566,28 +545,24 @@ def test_reuse_results_default(driver: model.DriverQuirks, driver_path: str) -> 
     ],
 )
 def test_reuse_results_roundtrip(
-    driver: model.DriverQuirks, driver_path: str, level: str, value: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, level: str, value: str
 ) -> None:
     """athena.query.reuse_results should be settable and retrievable at all levels."""
     option = "athena.query.reuse_results"
     if level == "database":
-        params = {**driver.setup.database, option: value}
+        params = {**db_kwargs, option: value}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == value
     elif level == "connection":
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
         ):
             conn.set_options(**{option: value})
             assert conn.get_option(option) == value
     else:
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
             adbc_driver_manager.AdbcStatement(conn) as stmt,
         ):
@@ -595,12 +570,12 @@ def test_reuse_results_roundtrip(
             assert stmt.get_option(option) == value
 
 
-def test_reuse_results_invalid(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_reuse_results_invalid(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
     """Setting athena.query.reuse_results to a non-boolean value should fail."""
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
@@ -619,28 +594,24 @@ def test_reuse_results_invalid(driver: model.DriverQuirks, driver_path: str) -> 
     ],
 )
 def test_reuse_results_max_age_roundtrip(
-    driver: model.DriverQuirks, driver_path: str, level: str, value: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, level: str, value: str
 ) -> None:
     """athena.query.reuse_results.max_age_minutes should be settable at all levels."""
     option = "athena.query.reuse_results.max_age_minutes"
     if level == "database":
-        params = {**driver.setup.database, option: value}
+        params = {**db_kwargs, option: value}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
             assert db.get_option(option) == value
     elif level == "connection":
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
         ):
             conn.set_options(**{option: value})
             assert conn.get_option(option) == value
     else:
         with (
-            adbc_driver_manager.AdbcDatabase(
-                driver=driver_path, **driver.setup.database
-            ) as db,
+            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
             adbc_driver_manager.AdbcConnection(db) as conn,
             adbc_driver_manager.AdbcStatement(conn) as stmt,
         ):
@@ -649,13 +620,11 @@ def test_reuse_results_max_age_roundtrip(
 
 
 def test_reuse_results_max_age_unset(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """Reading max_age_minutes when unset should raise an error."""
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(
@@ -670,13 +639,11 @@ def test_reuse_results_max_age_unset(
 
 @pytest.mark.parametrize("value", ["0", "10081", "-1", "not_a_number"])
 def test_reuse_results_max_age_invalid(
-    driver: model.DriverQuirks, driver_path: str, value: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, value: str
 ) -> None:
     """Out-of-range or non-integer values for max_age_minutes should fail."""
     with (
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path, **driver.setup.database
-        ) as db,
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
