@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import typing
+
 import adbc_driver_manager
 import adbc_driver_manager.dbapi
 import pytest
-from adbc_drivers_validation import model
 
 from . import athena
 
@@ -31,10 +32,10 @@ def pytest_generate_tests(metafunc) -> None:
 
 
 @pytest.mark.feature(group="Authentication", name="Use explicit region")
-def test_region(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_region(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     """Specifying a wrong region should fail with an endpoint or auth error."""
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         # Use a region where there are no data catalogs for this account
         "athena.region": "ap-east-1",
     }
@@ -47,10 +48,10 @@ def test_region(driver: model.DriverQuirks, driver_path: str) -> None:
 
 
 @pytest.mark.feature(group="Authentication", name="Use access key+secret key")
-def test_access_key(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_access_key(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     """Specifying invalid credentials should fail to connect."""
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         "athena.auth_type": "access_key",
         "athena.aws.access_key_id": "invalid_access_key",
         "athena.aws.secret_access_key": "invalid_secret_key",
@@ -69,10 +70,10 @@ def test_access_key(driver: model.DriverQuirks, driver_path: str) -> None:
 
 
 @pytest.mark.feature(group="Authentication", name="Reject unknown auth type")
-def test_auth_type_invalid(driver: model.DriverQuirks, driver_path: str) -> None:
+def test_auth_type_invalid(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     """An unknown athena.auth_type value should be rejected."""
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         "athena.auth_type": "not_a_real_auth_type",
     }
     with (
@@ -86,11 +87,11 @@ def test_auth_type_invalid(driver: model.DriverQuirks, driver_path: str) -> None
     group="Authentication", name="access_key auth requires credentials"
 )
 def test_auth_type_access_key_missing_credentials(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """access_key auth without access_key_id/secret_access_key should error."""
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         "athena.auth_type": "access_key",
     }
     with (
@@ -103,11 +104,11 @@ def test_auth_type_access_key_missing_credentials(
 
 @pytest.mark.feature(group="Authentication", name="profile auth requires profile")
 def test_auth_type_profile_missing_profile(
-    driver: model.DriverQuirks, driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """profile auth without athena.aws.profile should error."""
     params = {
-        **driver.setup.database,
+        **db_kwargs,
         "athena.auth_type": "profile",
     }
     with (

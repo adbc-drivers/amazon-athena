@@ -25,7 +25,7 @@ sql-type-name = "TINYINT"
 CREATE EXTERNAL TABLE test_int8 (
     idx INT,
     res TINYINT
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/int8_{uuid}/';
+) LOCATION '{athena_tables}/int8_{uuid}/';
 
 INSERT INTO test_int8 (idx, res) VALUES (1, 64),
   (2, 127),

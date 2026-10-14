@@ -49,11 +49,13 @@ on:
         required: true
         type: string
     secrets:
+      ATHENA_OUTPUT_LOCATION:
+        required: true
+      ATHENA_TABLES_LOCATION:
+        required: true
       AWS_ROLE:
         required: true
       AWS_ROLE_SESSION_NAME:
-        required: true
-      COLUMNAR_CLOUD_API_TOKEN:
         required: true
 
 concurrency:
@@ -165,6 +167,9 @@ jobs:
           fi
 
       - name: Test
+        env:
+          ATHENA_OUTPUT_LOCATION: ${{ secrets.ATHENA_OUTPUT_LOCATION }} # zizmor: ignore[secrets-outside-env]
+          ATHENA_TABLES_LOCATION: ${{ secrets.ATHENA_TABLES_LOCATION }} # zizmor: ignore[secrets-outside-env]
         working-directory: rust
         run: |
           set -a
@@ -299,6 +304,9 @@ jobs:
 
       - name: Validate
         if: runner.os == 'Linux'
+        env:
+          ATHENA_OUTPUT_LOCATION: ${{ secrets.ATHENA_OUTPUT_LOCATION }} # zizmor: ignore[secrets-outside-env]
+          ATHENA_TABLES_LOCATION: ${{ secrets.ATHENA_TABLES_LOCATION }} # zizmor: ignore[secrets-outside-env]
         working-directory: rust
         run: |
           set -a
@@ -588,8 +596,6 @@ jobs:
           persist-credentials: false
           submodules: 'recursive'
       - name: load package
-        env:
-          COLUMNAR_CLOUD_API_TOKEN: ${{ secrets.COLUMNAR_CLOUD_API_TOKEN }} # zizmor: ignore[secrets-outside-env]
         working-directory: rust
         run: |
           if [[ -f ci/scripts/pre-build.sh ]]; then
@@ -605,7 +611,6 @@ jobs:
             source .env.ci
           fi
           set +a
-          export COLUMNAR_DRIVER_LICENSE_KEY=$(curl --silent --fail -XGET -H 'Content-Type: application/json' -H "Authorization: Bearer $COLUMNAR_CLOUD_API_TOKEN" https://heimdall.columnar.tech/license)
           pixi exec -s adbc-driver-manager -s pyarrow -s pytest python -m pytest -vs ci/test_package.py
 
   release:

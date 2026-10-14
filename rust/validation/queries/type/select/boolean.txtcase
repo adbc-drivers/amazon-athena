@@ -18,7 +18,7 @@
 CREATE EXTERNAL TABLE test_boolean (
     idx INT,
     res BOOLEAN
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/boolean_{uuid}/';
+) LOCATION '{athena_tables}/boolean_{uuid}/';
 
 INSERT INTO test_boolean (idx, res) VALUES (1, TRUE),
   (2, FALSE),

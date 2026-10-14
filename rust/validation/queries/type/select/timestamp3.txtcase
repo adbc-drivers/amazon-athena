@@ -20,7 +20,7 @@ field-type-name = "TIMESTAMP"
 CREATE EXTERNAL TABLE test_timestamp (
     idx INT,
     res TIMESTAMP
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/timestamp_{uuid}/';
+) LOCATION '{athena_tables}/timestamp_{uuid}/';
 
 INSERT INTO test_timestamp (idx, res) VALUES
   (1, TIMESTAMP '2023-05-15 13:45:30.123'),

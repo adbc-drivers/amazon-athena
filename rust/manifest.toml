@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name = "Columnar ADBC Driver for Amazon Athena"
+name = "ADBC Driver Foundry Driver for Amazon Athena"
 description = "An ADBC driver for Amazon Athena developed by Columnar"
 publisher = "Columnar Technologies Inc."
 license = "LicenseRef-PBL"

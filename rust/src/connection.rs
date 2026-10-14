@@ -230,7 +230,7 @@ impl Connection for AthenaConnection {
         if requested(InfoCode::DriverName) {
             builder.add_string(
                 adbc_core::constants::ADBC_INFO_DRIVER_NAME,
-                "Columnar ADBC Driver for Amazon Athena",
+                "ADBC Driver Foundry Driver for Amazon Athena",
             );
         }
         if requested(InfoCode::DriverVersion) {
