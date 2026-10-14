@@ -15,7 +15,7 @@
 name = "ADBC Driver Foundry Driver for Amazon Athena"
 description = "An ADBC driver for Amazon Athena developed by Columnar"
 publisher = "Columnar Technologies Inc."
-license = "LicenseRef-PBL"
+license = "Apache-2.0"
 
 [ADBC]
 version = "v1.1.0"
