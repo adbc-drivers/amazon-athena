@@ -18,7 +18,7 @@
 CREATE EXTERNAL TABLE test_date (
     idx INT,
     res DATE
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/date_{uuid}/';
+) LOCATION '{athena_tables}/date_{uuid}/';
 
 INSERT INTO test_date (idx, res) VALUES (1, DATE '2023-05-15'),
   (2, DATE '0001-01-01'),

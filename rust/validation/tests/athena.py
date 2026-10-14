@@ -13,17 +13,31 @@
 # limitations under the License.
 
 import functools
+import os
 import re
 import uuid
 from pathlib import Path
 
 from adbc_drivers_validation import model
 
+# Path on s3 where Athena tables are stored, e.g. s3://my-test-bucket/athena-tables
+ATHENA_TABLES_LOCATION_ENV_VAR = "ATHENA_TABLES_LOCATION"
+
+
+def _athena_tables() -> str:
+    path = os.environ.get(ATHENA_TABLES_LOCATION_ENV_VAR)
+    if not path:
+        raise RuntimeError(
+            f"Environment variable {ATHENA_TABLES_LOCATION_ENV_VAR} must be set to an S3 path "
+            "for Athena tables (e.g. s3://my-test-bucket/athena-tables)"
+        )
+    return path
+
 
 class AthenaQuirks(model.DriverQuirks):
     name = "athena"
     driver = "adbc_driver_athena"
-    driver_name = "Columnar ADBC Driver for Amazon Athena"
+    driver_name = "ADBC Driver Foundry Driver for Amazon Athena"
     vendor_name = "Amazon Athena"
     vendor_version = "Athena engine version 3"
     short_version = "3"
@@ -41,12 +55,17 @@ class AthenaQuirks(model.DriverQuirks):
     )
     setup = model.DriverSetup(
         database={
-            "athena.output_location": "s3://columnar-lidavidm-redshift-test/athena-results/"
+            "athena.output_location": model.FromEnv("ATHENA_OUTPUT_LOCATION"),
         },
         connection={},
         statement={
-            "athena.ingest.location": "s3://columnar-lidavidm-redshift-test/athena-tables/ingest_53ab4153547448849b6a1607fbef1f0d/",
-            "athena.ingest.staging_location": "s3://columnar-lidavidm-redshift-test/athena-tables/staging_aad591d4bb4d4d27aa8d2e8ab912767e/",
+            # TODO(lidavidm): set this via setup_statement hook instead
+            "athena.ingest.location": model.FromEnv(
+                ATHENA_TABLES_LOCATION_ENV_VAR, template="{}/ingest-location/"
+            ),
+            "athena.ingest.staging_location": model.FromEnv(
+                ATHENA_TABLES_LOCATION_ENV_VAR, template="{}/ingest-staging-location/"
+            ),
         },
     )
 
@@ -116,7 +135,7 @@ class AthenaQuirks(model.DriverQuirks):
                 "CREATE EXTERNAL TABLE "
                 "`myschema`.`test_get_table_schema_schema` "
                 "(spam INT, eggs VARCHAR(100)) "
-                "LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/"
+                f"LOCATION '{_athena_tables()}/"
                 "test_get_table_schema_schema/'"
             )
         return super().query_override(context, default)
@@ -170,6 +189,8 @@ class AthenaQuirks(model.DriverQuirks):
         statements = []
         for p in parts:
             s = p.strip().replace("{uuid}", run_id)
+            if "{athena_tables}" in s:
+                s = s.replace("{athena_tables}", _athena_tables())
             if s:
                 statements.append(s)
         return statements

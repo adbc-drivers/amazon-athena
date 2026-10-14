@@ -21,7 +21,7 @@ field-type-name = "FLOAT"
 CREATE EXTERNAL TABLE test_float32 (
     idx INT,
     res FLOAT
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/float32_{uuid}/';
+) LOCATION '{athena_tables}/float32_{uuid}/';
 
 INSERT INTO test_float32 (idx, res) VALUES (1, 3.14),
   (2, 0.0),

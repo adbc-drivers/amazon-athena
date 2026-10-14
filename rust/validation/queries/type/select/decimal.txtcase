@@ -21,7 +21,7 @@ field-type-name = "DECIMAL(10,2)"
 CREATE EXTERNAL TABLE test_decimal (
     idx INT,
     res DECIMAL(10,2)
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/decimal_{uuid}/';
+) LOCATION '{athena_tables}/decimal_{uuid}/';
 
 INSERT INTO test_decimal (idx, res) VALUES (1, 123.45),
   (2, 0.00),

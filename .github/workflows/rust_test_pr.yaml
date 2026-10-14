@@ -81,9 +81,10 @@ jobs:
       id-token: write
     secrets:
       # https://github.com/orgs/community/discussions/25238#discussioncomment-3247035
+      ATHENA_OUTPUT_LOCATION: ${{ secrets.ATHENA_OUTPUT_LOCATION }}
+      ATHENA_TABLES_LOCATION: ${{ secrets.ATHENA_TABLES_LOCATION }}
       AWS_ROLE: ${{ secrets.AWS_ROLE }}
       AWS_ROLE_SESSION_NAME: ${{ secrets.AWS_ROLE_SESSION_NAME }}
-      COLUMNAR_CLOUD_API_TOKEN: ${{ secrets.COLUMNAR_CLOUD_API_TOKEN }}
 
   report:
     name: comment on PR

@@ -18,7 +18,7 @@
 CREATE EXTERNAL TABLE test_int64 (
     idx INT,
     res BIGINT
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/int64_{uuid}/';
+) LOCATION '{athena_tables}/int64_{uuid}/';
 
 INSERT INTO test_int64 (idx, res) VALUES (1, 4294967296),
   (2, 9223372036854775807),

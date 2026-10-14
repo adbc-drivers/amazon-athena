@@ -21,7 +21,7 @@ field-type-name = "INTEGER"
 CREATE EXTERNAL TABLE test_int32 (
     idx INT,
     res INT
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/int32_{uuid}/';
+) LOCATION '{athena_tables}/int32_{uuid}/';
 
 INSERT INTO test_int32 (idx, res) VALUES (1, 131072),
   (2, 2147483647),

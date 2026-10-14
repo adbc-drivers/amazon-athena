@@ -38,7 +38,7 @@ get-table-schema = "VARCHAR"
 CREATE EXTERNAL TABLE test_time (
     idx INT,
     res STRING
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/time_{uuid}/';
+) LOCATION '{athena_tables}/time_{uuid}/';
 
 INSERT INTO test_time (idx, res) VALUES (1, '13:45:31.123456'),
   (2, '00:00:00'),

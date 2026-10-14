@@ -15,7 +15,6 @@
 
 driver = "athena"
 repository = "amazon-athena"
-private = true
 
 [lang.rust.test]
 aws = true
@@ -27,3 +26,7 @@ environment = "Athena CI"
 
 [aws]
 region = "us-east-1"
+
+[secrets]
+ATHENA_OUTPUT_LOCATION = { secret = "ATHENA_OUTPUT_LOCATION", contexts = ["test", "validate"] }
+ATHENA_TABLES_LOCATION = { secret = "ATHENA_TABLES_LOCATION", contexts = ["test", "validate"] }

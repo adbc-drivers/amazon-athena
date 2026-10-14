@@ -18,7 +18,7 @@
 CREATE EXTERNAL TABLE test_int16 (
     idx INT,
     res SMALLINT
-) LOCATION 's3://columnar-lidavidm-redshift-test/athena-tables/int16_{uuid}/';
+) LOCATION '{athena_tables}/int16_{uuid}/';
 
 INSERT INTO test_int16 (idx, res) VALUES (1, 16384),
   (2, 32767),
