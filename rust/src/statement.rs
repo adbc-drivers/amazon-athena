@@ -29,8 +29,43 @@ use driverbase::error::ErrorHelper as _;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// Default client-side poll timeout: the maximum wall-clock time
+/// [`submit_and_wait`] waits for a query to reach a terminal state before
+/// giving up.
+///
+/// Set well above Athena's own query timeout so it fires only on a genuinely
+/// stuck (never-terminal) query, not on a legitimately long-running one.
+/// Override it with the [`POLL_TIMEOUT_ENV_VAR`] environment variable.
+const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Environment variable (whole seconds) that overrides [`DEFAULT_POLL_TIMEOUT`].
+/// An unset or unparseable value falls back to the default.
+const POLL_TIMEOUT_ENV_VAR: &str = "ATHENA_ADBC_POLL_TIMEOUT_SECS";
+
+/// Upper bound (24 hours) on the resolved poll timeout. An override is clamped
+/// to this so an absurdly large value cannot overflow the deadline arithmetic
+/// (`Instant + Duration` panics on overflow); it is far beyond any real Athena
+/// query, so the clamp never shortens a legitimate timeout.
+const MAX_POLL_TIMEOUT: Duration = Duration::from_secs(86_400);
+
+/// Resolves the client-side poll timeout from the [`POLL_TIMEOUT_ENV_VAR`]
+/// environment variable via [`poll_timeout_from`].
+fn resolve_poll_timeout() -> Duration {
+    poll_timeout_from(std::env::var(POLL_TIMEOUT_ENV_VAR).ok())
+}
+
+/// Parses a raw [`POLL_TIMEOUT_ENV_VAR`] value (whole seconds) into a poll
+/// timeout, falling back to [`DEFAULT_POLL_TIMEOUT`] when it is absent or not a
+/// valid `u64`, and clamping any override to [`MAX_POLL_TIMEOUT`].
+fn poll_timeout_from(raw: Option<String>) -> Duration {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .map_or(DEFAULT_POLL_TIMEOUT, Duration::from_secs)
+        .min(MAX_POLL_TIMEOUT)
+}
 
 pub struct AthenaStatement {
     state: AthenaState,
@@ -72,6 +107,9 @@ struct QueryResult {
 }
 
 /// Submit a query to Athena and poll until it completes.
+///
+/// Delegates to [`submit_and_wait_bounded`] with the client-side poll timeout
+/// resolved from the environment (see [`DEFAULT_POLL_TIMEOUT`]).
 #[allow(clippy::too_many_arguments)]
 async fn submit_and_wait(
     client: &Client,
@@ -84,6 +122,45 @@ async fn submit_and_wait(
     current_query_id: &Arc<Mutex<Option<String>>>,
     reuse_results: bool,
     reuse_results_max_age_minutes: Option<i32>,
+) -> Result<QueryResult> {
+    submit_and_wait_bounded(
+        client,
+        output_location,
+        workgroup,
+        catalog,
+        schema,
+        query,
+        cancel_token,
+        current_query_id,
+        reuse_results,
+        reuse_results_max_age_minutes,
+        resolve_poll_timeout(),
+    )
+    .await
+}
+
+/// Submit a query to Athena and poll until it reaches a terminal state or the
+/// client-side wall-clock `poll_timeout` elapses, whichever comes first.
+///
+/// The fixed backoff cadence and the succeeded, failed and cancelled paths are
+/// unchanged; `poll_timeout` is an additional upper bound so a query that never
+/// reaches a terminal state (and is never cancelled by the caller) fails with a
+/// [`Status::Timeout`] error instead of looping forever. On timeout the query
+/// is also sent a best-effort `StopQueryExecution` so it does not keep running
+/// on Athena after the client gives up.
+#[allow(clippy::too_many_arguments)]
+async fn submit_and_wait_bounded(
+    client: &Client,
+    output_location: &Option<String>,
+    workgroup: &str,
+    catalog: &str,
+    schema: &str,
+    query: &str,
+    cancel_token: &CancellationToken,
+    current_query_id: &Arc<Mutex<Option<String>>>,
+    reuse_results: bool,
+    reuse_results_max_age_minutes: Option<i32>,
+    poll_timeout: Duration,
 ) -> Result<QueryResult> {
     let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
     let _guard = span.enter();
@@ -98,7 +175,7 @@ async fn submit_and_wait(
         .database(schema)
         .build();
 
-    let submit_start = std::time::Instant::now();
+    let submit_start = Instant::now();
     let mut start_query = client
         .start_query_execution()
         .query_string(query)
@@ -143,6 +220,7 @@ async fn submit_and_wait(
         "query submitted",
     );
 
+    let deadline = Instant::now() + poll_timeout;
     let mut backoff = Backoff::new(100, 750, 1.25);
     let mut poll_count: u32 = 0;
     loop {
@@ -219,6 +297,23 @@ async fn submit_and_wait(
                     .to_adbc());
             }
             _ => {
+                if Instant::now() >= deadline {
+                    // Best-effort: ask Athena to stop the abandoned query so it
+                    // does not keep running (and billing) after the client has
+                    // given up. Any error here is ignored; the timeout is the
+                    // error we surface.
+                    let _ = client
+                        .stop_query_execution()
+                        .query_execution_id(&query_id)
+                        .send()
+                        .await;
+                    return Err(ErrorHelper::timeout()
+                        .context("execute query")
+                        .message(format!(
+                            "query {query_id} did not reach a terminal state within {poll_timeout:?}"
+                        ))
+                        .to_adbc());
+                }
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
@@ -997,4 +1092,107 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_athena::operation::{
+        get_query_execution::GetQueryExecutionOutput,
+        start_query_execution::StartQueryExecutionOutput,
+        stop_query_execution::StopQueryExecutionOutput,
+    };
+    use aws_sdk_athena::types::{QueryExecution, QueryExecutionState, QueryExecutionStatus};
+    use aws_smithy_mocks::{RuleMode, mock, mock_client};
+
+    #[test]
+    fn poll_timeout_from_resolves_overrides_and_clamps() {
+        // Absent or unparseable values fall back to the default.
+        assert_eq!(poll_timeout_from(None), DEFAULT_POLL_TIMEOUT);
+        assert_eq!(
+            poll_timeout_from(Some("abc".to_string())),
+            DEFAULT_POLL_TIMEOUT
+        );
+        assert_eq!(
+            poll_timeout_from(Some("-1".to_string())),
+            DEFAULT_POLL_TIMEOUT
+        );
+        assert_eq!(
+            poll_timeout_from(Some("1.5".to_string())),
+            DEFAULT_POLL_TIMEOUT
+        );
+        // A valid override is honoured, including zero.
+        assert_eq!(
+            poll_timeout_from(Some("900".to_string())),
+            Duration::from_secs(900)
+        );
+        assert_eq!(poll_timeout_from(Some("0".to_string())), Duration::ZERO);
+        // An absurdly large override is clamped to the ceiling without
+        // overflowing the later deadline arithmetic.
+        assert_eq!(
+            poll_timeout_from(Some(u64::MAX.to_string())),
+            MAX_POLL_TIMEOUT
+        );
+    }
+
+    /// Builds a mock Athena client whose query never leaves the non-terminal
+    /// `Running` state, so the poll loop only ever terminates via its timeout.
+    fn mock_never_terminal_client(query_id: &'static str) -> Client {
+        let start_rule =
+            mock!(aws_sdk_athena::Client::start_query_execution).then_output(move || {
+                StartQueryExecutionOutput::builder()
+                    .query_execution_id(query_id)
+                    .build()
+            });
+        let get_rule = mock!(aws_sdk_athena::Client::get_query_execution)
+            .match_requests(move |req| req.query_execution_id() == Some(query_id))
+            .then_output(|| {
+                let status = QueryExecutionStatus::builder()
+                    .state(QueryExecutionState::Running)
+                    .build();
+                GetQueryExecutionOutput::builder()
+                    .query_execution(QueryExecution::builder().status(status).build())
+                    .build()
+            });
+        let stop_rule = mock!(aws_sdk_athena::Client::stop_query_execution)
+            .match_requests(move |req| req.query_execution_id() == Some(query_id))
+            .then_output(|| StopQueryExecutionOutput::builder().build());
+        mock_client!(
+            aws_sdk_athena,
+            RuleMode::MatchAny,
+            &[start_rule, get_rule, stop_rule]
+        )
+    }
+
+    #[tokio::test]
+    async fn submit_and_wait_times_out_on_a_never_terminal_query() {
+        let client = mock_never_terminal_client("test-query-execution-id");
+        let current_query_id = Arc::new(Mutex::new(None));
+        // A zero timeout makes the deadline fire on the first non-terminal
+        // poll, so the loop terminates deterministically rather than hanging.
+        let result = submit_and_wait_bounded(
+            &client,
+            &None,
+            "primary",
+            "AwsDataCatalog",
+            "default",
+            "SELECT 1 AS dummy_value",
+            &CancellationToken::new(),
+            &current_query_id,
+            false,
+            None,
+            Duration::ZERO,
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("submit_and_wait should time out on a never-terminal query"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, Status::Timeout);
+        assert!(
+            error.message.contains("did not reach a terminal state"),
+            "unexpected timeout message: {}",
+            error.message
+        );
+    }
 }
