@@ -19,6 +19,12 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::error::display::DisplayErrorContext;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 
+/// Environment variable that opts caller-facing error messages back into the
+/// verbose SDK/backend source chain. Unset (or any non-truthy value) keeps the
+/// sanitized default; a truthy value (`1`, `true`, `yes`, `on`,
+/// case-insensitive) restores the full [`DisplayErrorContext`] detail.
+const VERBOSE_ERRORS_ENV_VAR: &str = "ATHENA_ADBC_VERBOSE_ERRORS";
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ErrorHelper {}
 
@@ -75,12 +81,12 @@ impl ErrorHelper {
     {
         use driverbase::error::ErrorHelper as EH;
 
+        let verbose = verbose_errors_enabled();
         let (status, message) = match &e {
-            SdkError::ConstructionFailure(_) => (
-                Status::InvalidArguments,
-                format!("{}", DisplayErrorContext(&e)),
-            ),
-            SdkError::TimeoutError(_) => (Status::Timeout, format!("{}", DisplayErrorContext(&e))),
+            SdkError::ConstructionFailure(_) => {
+                (Status::InvalidArguments, sdk_error_message(&e, verbose))
+            }
+            SdkError::TimeoutError(_) => (Status::Timeout, sdk_error_message(&e, verbose)),
             SdkError::DispatchFailure(d) => {
                 let status = if let Some(conn) = d.as_connector_error() {
                     if conn.is_timeout() {
@@ -96,16 +102,14 @@ impl ErrorHelper {
                 } else {
                     Status::Unknown
                 };
-                (status, format!("{}", DisplayErrorContext(&e)))
+                (status, sdk_error_message(&e, verbose))
             }
-            SdkError::ResponseError(_) => {
-                (Status::Internal, format!("{}", DisplayErrorContext(&e)))
-            }
+            SdkError::ResponseError(_) => (Status::Internal, sdk_error_message(&e, verbose)),
             SdkError::ServiceError(s) => (
                 classify_service_error(s.err()),
                 format_service_error(s.err()),
             ),
-            _ => (Status::Unknown, format!("{}", DisplayErrorContext(&e))),
+            _ => (Status::Unknown, sdk_error_message(&e, verbose)),
         };
 
         <Self as EH>::status(status).message(message)
@@ -203,5 +207,123 @@ fn classify_error_chain(err: &(dyn std::error::Error + 'static)) -> Option<Statu
         }
         let source = current.source()?;
         current = source;
+    }
+}
+
+/// Whether verbose SDK error detail is enabled via [`VERBOSE_ERRORS_ENV_VAR`].
+fn verbose_errors_enabled() -> bool {
+    verbose_errors_from(std::env::var(VERBOSE_ERRORS_ENV_VAR).ok())
+}
+
+/// Parses a raw [`VERBOSE_ERRORS_ENV_VAR`] value: truthy iff it is `1`, `true`,
+/// `yes` or `on` (case-insensitive, surrounding whitespace ignored).
+fn verbose_errors_from(raw: Option<String>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Render an AWS SDK error for a caller-facing message.
+///
+/// By default the verbose [`DisplayErrorContext`] source chain (endpoints,
+/// request IDs, backend detail) is dropped to avoid information disclosure,
+/// keeping only the SDK error's top-level `Display` plus its non-sensitive
+/// error code. When `verbose` is set, the full `DisplayErrorContext` detail is
+/// returned instead. The error classification ([`Status`]) is unaffected.
+fn sdk_error_message<E, R>(e: &SdkError<E, R>, verbose: bool) -> String
+where
+    E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
+    R: std::fmt::Debug + Send + Sync + 'static,
+{
+    if verbose {
+        format!("{}", DisplayErrorContext(e))
+    } else {
+        match e.code() {
+            Some(code) => format!("{e} ({code})"),
+            None => e.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_athena::error::ErrorMetadata;
+    use aws_sdk_athena::error::SdkError;
+    use aws_sdk_athena::operation::get_query_execution::GetQueryExecutionError;
+    use aws_sdk_athena::types::error::InternalServerException;
+    use aws_smithy_mocks::{RuleMode, mock, mock_client};
+    use tokio::runtime::Runtime;
+
+    /// SDK source-chain detail that must never appear in a sanitized message.
+    const LEAK_MARKER: &str = "verbose-backend-detail host ip-10-0-0-1 internal";
+    const ERROR_CODE: &str = "InternalServerException";
+
+    /// Produce a real [`SdkError`] whose verbose rendering contains
+    /// [`LEAK_MARKER`] and whose metadata carries [`ERROR_CODE`].
+    fn sample_sdk_error() -> SdkError<GetQueryExecutionError> {
+        let rule = mock!(aws_sdk_athena::Client::get_query_execution).then_error(|| {
+            GetQueryExecutionError::InternalServerException(
+                InternalServerException::builder()
+                    .message(LEAK_MARKER)
+                    .meta(ErrorMetadata::builder().code(ERROR_CODE).build())
+                    .build(),
+            )
+        });
+        let client = mock_client!(aws_sdk_athena, RuleMode::MatchAny, &[rule]);
+        Runtime::new()
+            .expect("failed to create tokio runtime")
+            .block_on(
+                client
+                    .get_query_execution()
+                    .query_execution_id("qid")
+                    .send(),
+            )
+            .expect_err("the mock is configured to return an error")
+    }
+
+    #[test]
+    fn sdk_error_message_sanitizes_but_keeps_the_code() {
+        let message = sdk_error_message(&sample_sdk_error(), false);
+        assert!(
+            !message.contains(LEAK_MARKER),
+            "default message must not leak the SDK source chain: {message}"
+        );
+        assert!(
+            message.contains(ERROR_CODE),
+            "default message should keep the non-sensitive SDK error code: {message}"
+        );
+    }
+
+    #[test]
+    fn sdk_error_message_includes_detail_when_verbose() {
+        let message = sdk_error_message(&sample_sdk_error(), true);
+        assert!(
+            message.contains(LEAK_MARKER),
+            "verbose message should include the full SDK source chain: {message}"
+        );
+    }
+
+    #[test]
+    fn verbose_errors_from_parses_the_flag() {
+        for raw in ["1", "true", "TRUE", "yes", "on", "  on  "] {
+            assert!(
+                verbose_errors_from(Some(raw.to_string())),
+                "{raw:?} should enable verbose errors"
+            );
+        }
+        for raw in ["0", "false", "no", "off", "", "2", "enabled"] {
+            assert!(
+                !verbose_errors_from(Some(raw.to_string())),
+                "{raw:?} should not enable verbose errors"
+            );
+        }
+        assert!(
+            !verbose_errors_from(None),
+            "an absent value must default to sanitized errors"
+        );
     }
 }

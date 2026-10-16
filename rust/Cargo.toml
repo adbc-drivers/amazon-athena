@@ -68,6 +68,10 @@ crate-type = ["lib", "cdylib"]
 [features]
 cli = ["clap", "datafusion-tracing"]
 
+[dev-dependencies]
+aws-sdk-athena = { version = "1.104.0", features = ["test-util"] }
+aws-smithy-mocks = "0.2.6"
+
 [[bin]]
 name = "athena-reader"
 path = "src/cmd_athena_reader.rs"
