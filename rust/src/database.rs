@@ -101,6 +101,38 @@ fn parse_uri(uri: &str) -> Result<String> {
     }
 }
 
+/// Validate a caller-supplied `athena.region` value.
+///
+/// An AWS region code is a short token of ASCII lowercase letters, digits and
+/// single hyphens that starts with a letter and ends with a digit (e.g.
+/// `us-east-1`, `ap-southeast-2`, `us-gov-west-1`). Pinning the format keeps a
+/// caller-supplied value from steering credentialed Athena/S3 calls to an
+/// unintended target (confused-deputy / SSRF-adjacent); the AWS SDK still
+/// resolves the concrete regional endpoint from this code via its standard
+/// endpoint resolver, which the driver does not override.
+fn validate_region(value: &str) -> Result<()> {
+    const MAX_REGION_LEN: usize = 64;
+    let well_formed = !value.is_empty()
+        && value.len() <= MAX_REGION_LEN
+        && value.starts_with(|c: char| c.is_ascii_lowercase())
+        && value.ends_with(|c: char| c.is_ascii_digit())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !value.contains("--");
+    if !well_formed {
+        return Err(ErrorHelper::invalid_argument()
+            .context("set athena.region")
+            .message(
+                "value must be an AWS region code: ASCII lowercase letters, \
+                 digits and single hyphens, starting with a letter and ending \
+                 with a digit (for example \"us-east-1\")",
+            )
+            .to_adbc());
+    }
+    Ok(())
+}
+
 impl Database for AthenaDatabase {
     type ConnectionType = AthenaConnection;
 
@@ -311,6 +343,7 @@ impl Optionable for AthenaDatabase {
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.region" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
+                validate_region(v)?;
                 self.aws_region = Some(v.to_string());
                 Ok(())
             }
@@ -432,7 +465,7 @@ impl Optionable for AthenaDatabase {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_uri;
+    use super::{parse_uri, validate_region};
 
     #[test]
     fn test_parse_uri_with_workgroup() {
@@ -450,5 +483,43 @@ mod tests {
     fn test_parse_uri_wrong_scheme_errors() {
         assert!(parse_uri("jdbc:athena://myworkgroup").is_err());
         assert!(parse_uri("https://myworkgroup").is_err());
+    }
+
+    #[test]
+    fn test_validate_region_accepts_real_region_codes() {
+        for region in [
+            "us-east-1",
+            "ap-southeast-2",
+            "eu-central-1",
+            "us-gov-west-1",
+            "cn-north-1",
+            "us-iso-east-1",
+        ] {
+            assert!(
+                validate_region(region).is_ok(),
+                "{region:?} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_region_rejects_malformed_values() {
+        for region in [
+            "",
+            "US-EAST-1",
+            "us_east_1",
+            "us-east-1/",
+            "https://evil.example.com",
+            "evil.example.com",
+            "us--east-1",
+            "-us-east-1",
+            "us-east-",
+            "region",
+        ] {
+            assert!(
+                validate_region(region).is_err(),
+                "{region:?} should be rejected"
+            );
+        }
     }
 }
