@@ -79,9 +79,22 @@ impl ErrorHelper {
         E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
         R: std::fmt::Debug + Send + Sync + 'static,
     {
+        Self::from_aws_with_verbose(e, verbose_errors_enabled())
+    }
+
+    /// [`from_aws`](Self::from_aws) with the verbose flag supplied explicitly,
+    /// so tests can exercise both the sanitized and verbose renderings without
+    /// mutating the process-global [`VERBOSE_ERRORS_ENV_VAR`].
+    fn from_aws_with_verbose<E, R>(
+        e: SdkError<E, R>,
+        verbose: bool,
+    ) -> driverbase::error::Error<Self>
+    where
+        E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
+        R: std::fmt::Debug + Send + Sync + 'static,
+    {
         use driverbase::error::ErrorHelper as EH;
 
-        let verbose = verbose_errors_enabled();
         let (status, message) = match &e {
             SdkError::ConstructionFailure(_) => {
                 (Status::InvalidArguments, sdk_error_message(&e, verbose))
@@ -107,7 +120,7 @@ impl ErrorHelper {
             SdkError::ResponseError(_) => (Status::Internal, sdk_error_message(&e, verbose)),
             SdkError::ServiceError(s) => (
                 classify_service_error(s.err()),
-                format_service_error(s.err()),
+                format_service_error(s.err(), verbose),
             ),
             _ => (Status::Unknown, sdk_error_message(&e, verbose)),
         };
@@ -147,13 +160,22 @@ where
     }
 }
 
-/// Format a service error as `"ErrorCode: message (request ID: ...)"`, omitting the raw
-/// HTTP response details that [`DisplayErrorContext`] would include.
-fn format_service_error<E>(err: &E) -> String
+/// Format a service error for a caller-facing message.
+///
+/// By default only the non-sensitive error code (the exception shape name) is
+/// returned, dropping the service message and request ID to avoid information
+/// disclosure. When `verbose` is set, the full
+/// `"ErrorCode: message (request ID: ...)"` detail is returned, still omitting
+/// the raw HTTP response details that [`DisplayErrorContext`] would include.
+/// The error classification ([`Status`]) is unaffected either way.
+fn format_service_error<E>(err: &E, verbose: bool) -> String
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {
     let code = err.code().unwrap_or("unknown error");
+    if !verbose {
+        return code.to_string();
+    }
     let msg = err
         .message()
         .map(str::to_owned)
@@ -261,6 +283,9 @@ mod tests {
     /// SDK source-chain detail that must never appear in a sanitized message.
     const LEAK_MARKER: &str = "verbose-backend-detail host ip-10-0-0-1 internal";
     const ERROR_CODE: &str = "InternalServerException";
+    /// Request ID carried in the service error metadata: must never appear in a
+    /// sanitized message, but should surface in the verbose rendering.
+    const REQUEST_ID: &str = "req-id-deadbeef-0000";
 
     /// Produce a real [`SdkError`] whose verbose rendering contains
     /// [`LEAK_MARKER`] and whose metadata carries [`ERROR_CODE`].
@@ -269,7 +294,13 @@ mod tests {
             GetQueryExecutionError::InternalServerException(
                 InternalServerException::builder()
                     .message(LEAK_MARKER)
-                    .meta(ErrorMetadata::builder().code(ERROR_CODE).build())
+                    .meta(
+                        ErrorMetadata::builder()
+                            .code(ERROR_CODE)
+                            .message(LEAK_MARKER)
+                            .custom("aws_request_id", REQUEST_ID)
+                            .build(),
+                    )
                     .build(),
             )
         });
@@ -324,6 +355,101 @@ mod tests {
         assert!(
             !verbose_errors_from(None),
             "an absent value must default to sanitized errors"
+        );
+    }
+
+    /// Construction-failure source detail that must never appear in a sanitized
+    /// message, but should surface in the verbose rendering.
+    const CONSTRUCTION_DETAIL: &str = "verbose-construction-detail socket /tmp/leak.sock";
+
+    /// A non-`ServiceError` [`SdkError`] whose verbose rendering contains
+    /// [`CONSTRUCTION_DETAIL`]. Used to confirm the non-service arms stay gated.
+    fn sample_construction_error() -> SdkError<GetQueryExecutionError> {
+        SdkError::construction_failure(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            CONSTRUCTION_DETAIL,
+        ))
+    }
+
+    /// Lower a driver error to its caller-facing message and status, matching
+    /// what an ADBC consumer ultimately sees.
+    fn render(error: driverbase::error::Error<ErrorHelper>) -> (String, Status) {
+        let adbc: adbc_core::error::Error = error.into();
+        (adbc.message, adbc.status)
+    }
+
+    #[test]
+    fn from_aws_service_error_is_sanitized_by_default() {
+        let (message, status) = render(ErrorHelper::from_aws_with_verbose(
+            sample_sdk_error(),
+            false,
+        ));
+        assert_eq!(
+            status,
+            Status::Internal,
+            "InternalServerException must still classify as Internal: {message}"
+        );
+        assert!(
+            !message.contains(LEAK_MARKER),
+            "default ServiceError message must not leak the service message: {message}"
+        );
+        assert!(
+            !message.contains(REQUEST_ID),
+            "default ServiceError message must not leak the request ID: {message}"
+        );
+        assert!(
+            message.contains(ERROR_CODE),
+            "default ServiceError message should keep the error code / exception name: {message}"
+        );
+    }
+
+    #[test]
+    fn from_aws_service_error_includes_detail_when_verbose() {
+        let (message, status) =
+            render(ErrorHelper::from_aws_with_verbose(sample_sdk_error(), true));
+        assert_eq!(
+            status,
+            Status::Internal,
+            "verbose rendering must not change classification: {message}"
+        );
+        assert!(
+            message.contains(LEAK_MARKER),
+            "verbose ServiceError message should include the service message: {message}"
+        );
+        assert!(
+            message.contains(REQUEST_ID),
+            "verbose ServiceError message should include the request ID: {message}"
+        );
+    }
+
+    #[test]
+    fn from_aws_non_service_error_remains_gated() {
+        let (default_message, default_status) = render(ErrorHelper::from_aws_with_verbose(
+            sample_construction_error(),
+            false,
+        ));
+        assert_eq!(
+            default_status,
+            Status::InvalidArguments,
+            "construction failure must classify as InvalidArguments: {default_message}"
+        );
+        assert!(
+            !default_message.contains(CONSTRUCTION_DETAIL),
+            "default message must not leak the construction source: {default_message}"
+        );
+
+        let (verbose_message, verbose_status) = render(ErrorHelper::from_aws_with_verbose(
+            sample_construction_error(),
+            true,
+        ));
+        assert_eq!(
+            verbose_status,
+            Status::InvalidArguments,
+            "verbose rendering must not change classification: {verbose_message}"
+        );
+        assert!(
+            verbose_message.contains(CONSTRUCTION_DETAIL),
+            "verbose message should include the construction source: {verbose_message}"
         );
     }
 }
