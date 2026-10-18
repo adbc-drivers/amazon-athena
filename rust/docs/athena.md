@@ -200,6 +200,44 @@ dbapi.connect(
   (e.g., `s3://my-bucket/staging/`). Required for all ingest modes. Must
   start with `s3://`. Staging files are removed after ingest completes.
 
+## Security Considerations
+
+### S3 result access and `aws:CalledVia`
+
+Athena writes query results to the S3 location given by
+`athena.output_location`. How the driver reads those results back determines
+whether the resulting S3 requests carry the [`aws:CalledVia`][called-via]
+condition-key context:
+
+- In the default `getqueryresults` execution mode, result rows are retrieved
+  through the Athena `GetQueryResults` API. Athena reads the result object from
+  S3 *on your behalf*, so those S3 requests are made by the Athena service and
+  carry an `aws:CalledVia` value that includes `athena.amazonaws.com`.
+- In `unload_parquet` execution mode, and whenever partitioned results are read
+  back via `read_partition`, the driver reads the result objects (and the
+  `UNLOAD` manifest) *directly* from S3 using the connection's own AWS
+  credentials. These are ordinary S3 requests made by your principal; they do
+  **not** carry `aws:CalledVia=athena.amazonaws.com`.
+
+`aws:CalledVia` is populated by AWS when one service calls another on your
+behalf. It cannot be set, forged, or added by a client such as this driver, and
+the AWS SDK exposes no option to do so. The driver therefore does not — and
+cannot — attach an Athena `aws:CalledVia` context to its own direct S3 reads
+and writes. The practical consequences:
+
+- If a bucket policy or IAM policy on the result location grants read access
+  *only* when `aws:CalledVia` includes `athena.amazonaws.com`, the driver's
+  direct reads (`unload_parquet` mode and `read_partition`) will be denied with
+  an authorization error. Grant the connection's principal direct
+  `s3:GetObject` (and `s3:ListBucket`) access to the result location, or use the
+  default `getqueryresults` mode, where Athena performs the S3 read.
+- Bulk ingest writes staging Parquet to S3 directly from the client, so the
+  ingest principal needs direct S3 write access to
+  `athena.ingest.staging_location` and the managed-table location rather than
+  relying on an Athena `aws:CalledVia` context.
+
+[called-via]: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html#condition-keys-calledvia
+
 ## Compatibility
 
 {{ compatibility_info|safe }}
