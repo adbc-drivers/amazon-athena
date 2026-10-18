@@ -111,6 +111,12 @@ pub(crate) struct AthenaState {
     pub(crate) unload_reader_target_partitions: usize,
     pub(crate) reuse_results: bool,
     pub(crate) reuse_results_max_age_minutes: Option<i32>,
+    /// Initial delay in milliseconds between query-status polls while waiting
+    /// for a query to finish. The delay grows geometrically (1.25x) up to
+    /// `poll_max_interval_ms`.
+    pub(crate) poll_initial_interval_ms: u64,
+    /// Maximum delay in milliseconds between query-status polls.
+    pub(crate) poll_max_interval_ms: u64,
     // Credential fields used by build_object_store:
     pub(crate) aws_region: Option<String>,
     pub(crate) aws_credentials: Option<SharedCredentialsProvider>,
@@ -156,6 +162,32 @@ pub(crate) fn parse_auth_type(v: &str) -> Result<AuthType> {
             .message("value must be \"iam\", \"access_key\", or \"profile\"")
             .to_adbc()),
     }
+}
+
+/// Validate `athena.statement.poll.initial_interval_ms` (milliseconds). The
+/// initial inter-poll delay must be a positive, modest value; an upper bound of
+/// one minute guards against pathological configurations.
+pub(crate) fn validate_poll_initial_interval_ms(n: i64) -> Result<u64> {
+    if !(1..=60_000).contains(&n) {
+        return Err(ErrorHelper::invalid_argument()
+            .context("set athena.statement.poll.initial_interval_ms")
+            .message("value must be between 1 and 60000 (inclusive)")
+            .to_adbc());
+    }
+    Ok(n as u64)
+}
+
+/// Validate `athena.statement.poll.max_interval_ms` (milliseconds). This is the
+/// ceiling the inter-poll delay backs off to; an upper bound of ten minutes
+/// guards against pathological configurations.
+pub(crate) fn validate_poll_max_interval_ms(n: i64) -> Result<u64> {
+    if !(1..=600_000).contains(&n) {
+        return Err(ErrorHelper::invalid_argument()
+            .context("set athena.statement.poll.max_interval_ms")
+            .message("value must be between 1 and 600000 (inclusive)")
+            .to_adbc());
+    }
+    Ok(n as u64)
 }
 
 impl AthenaState {
@@ -222,6 +254,16 @@ impl AthenaState {
                 self.reuse_results_max_age_minutes = Some(n as i32);
                 Ok(true)
             }
+            "athena.statement.poll.initial_interval_ms" => {
+                let n = ErrorHelper::option_as_int(&key, value)?;
+                self.poll_initial_interval_ms = validate_poll_initial_interval_ms(n)?;
+                Ok(true)
+            }
+            "athena.statement.poll.max_interval_ms" => {
+                let n = ErrorHelper::option_as_int(&key, value)?;
+                self.poll_max_interval_ms = validate_poll_max_interval_ms(n)?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -251,6 +293,12 @@ impl AthenaState {
             "athena.query.reuse_results.max_age_minutes" => self
                 .reuse_results_max_age_minutes
                 .map(|v| Ok(v.to_string())),
+            "athena.statement.poll.initial_interval_ms" => {
+                Some(Ok(self.poll_initial_interval_ms.to_string()))
+            }
+            "athena.statement.poll.max_interval_ms" => {
+                Some(Ok(self.poll_max_interval_ms.to_string()))
+            }
             _ => None,
         }
     }
@@ -277,5 +325,63 @@ impl AthenaState {
                 .to_adbc()
         })?;
         Ok(Arc::new(store))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_auth_type, parse_execution_mode, validate_poll_initial_interval_ms,
+        validate_poll_max_interval_ms, validate_s3_location,
+    };
+
+    #[test]
+    fn poll_initial_interval_accepts_in_range() {
+        assert_eq!(validate_poll_initial_interval_ms(1).unwrap(), 1);
+        assert_eq!(validate_poll_initial_interval_ms(100).unwrap(), 100);
+        assert_eq!(validate_poll_initial_interval_ms(60_000).unwrap(), 60_000);
+    }
+
+    #[test]
+    fn poll_initial_interval_rejects_out_of_range() {
+        assert!(validate_poll_initial_interval_ms(0).is_err());
+        assert!(validate_poll_initial_interval_ms(-1).is_err());
+        assert!(validate_poll_initial_interval_ms(60_001).is_err());
+    }
+
+    #[test]
+    fn poll_max_interval_accepts_in_range() {
+        assert_eq!(validate_poll_max_interval_ms(1).unwrap(), 1);
+        assert_eq!(validate_poll_max_interval_ms(750).unwrap(), 750);
+        assert_eq!(validate_poll_max_interval_ms(600_000).unwrap(), 600_000);
+    }
+
+    #[test]
+    fn poll_max_interval_rejects_out_of_range() {
+        assert!(validate_poll_max_interval_ms(0).is_err());
+        assert!(validate_poll_max_interval_ms(-5).is_err());
+        assert!(validate_poll_max_interval_ms(600_001).is_err());
+    }
+
+    #[test]
+    fn auth_type_round_trip_and_rejection() {
+        assert!(parse_auth_type("iam").is_ok());
+        assert!(parse_auth_type("").is_ok());
+        assert!(parse_auth_type("access_key").is_ok());
+        assert!(parse_auth_type("profile").is_ok());
+        assert!(parse_auth_type("bogus").is_err());
+    }
+
+    #[test]
+    fn execution_mode_rejection() {
+        assert!(parse_execution_mode("getqueryresults").is_ok());
+        assert!(parse_execution_mode("unload_parquet").is_ok());
+        assert!(parse_execution_mode("nonsense").is_err());
+    }
+
+    #[test]
+    fn s3_location_requires_scheme() {
+        assert!(validate_s3_location("athena.output_location", "s3://bucket/x").is_ok());
+        assert!(validate_s3_location("athena.output_location", "https://bucket/x").is_err());
     }
 }

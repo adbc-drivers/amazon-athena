@@ -148,6 +148,21 @@ dbapi.connect(
   a few thousand rows of data. It cannot query nested types, however it does
   properly handle TIME and TIMESTAMP WITH TIME ZONE.
 
+``athena.statement.poll.initial_interval_ms``
+: Type: integer. Default: `100`.
+
+  Initial delay, in milliseconds, between successive query-status polls while
+  waiting for a query to finish. The delay grows geometrically (1.25x) after
+  each poll, up to `athena.statement.poll.max_interval_ms`. Lower values reduce
+  latency for fast queries at the cost of more polling API calls. Must be
+  between 1 and 60000 (inclusive).
+
+``athena.statement.poll.max_interval_ms``
+: Type: integer. Default: `750`.
+
+  Maximum delay, in milliseconds, that the query-status poll interval backs off
+  to. Must be between 1 and 600000 (inclusive).
+
 ### Options Affecting AWS Authentication
 
 ``athena.aws.region``

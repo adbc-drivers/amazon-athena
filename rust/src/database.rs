@@ -16,7 +16,8 @@ use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
 use crate::state::{
     AthenaState, AuthType, ExecutionMode, parse_auth_type, parse_execution_mode,
-    validate_output_location, validate_s3_location,
+    validate_output_location, validate_poll_initial_interval_ms, validate_poll_max_interval_ms,
+    validate_s3_location,
 };
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
@@ -44,6 +45,8 @@ pub struct AthenaDatabase {
     schema: String,
     reuse_results: bool,
     reuse_results_max_age_minutes: Option<i32>,
+    poll_initial_interval_ms: u64,
+    poll_max_interval_ms: u64,
     rt: Mutex<Option<Arc<Runtime>>>,
 }
 
@@ -65,6 +68,8 @@ impl Default for AthenaDatabase {
             schema: "default".to_string(),
             reuse_results: false,
             reuse_results_max_age_minutes: None,
+            poll_initial_interval_ms: 100,
+            poll_max_interval_ms: 750,
             rt: Mutex::new(None),
         }
     }
@@ -148,6 +153,8 @@ impl Database for AthenaDatabase {
         let schema = self.schema.clone();
         let reuse_results = self.reuse_results;
         let reuse_results_max_age_minutes = self.reuse_results_max_age_minutes;
+        let poll_initial_interval_ms = self.poll_initial_interval_ms;
+        let poll_max_interval_ms = self.poll_max_interval_ms;
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
             let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest()).app_name(
@@ -271,6 +278,8 @@ impl Database for AthenaDatabase {
             aws_credentials: credentials_provider,
             reuse_results,
             reuse_results_max_age_minutes,
+            poll_initial_interval_ms,
+            poll_max_interval_ms,
         };
         Ok(AthenaConnection::new(state))
     }
@@ -371,6 +380,20 @@ impl Optionable for AthenaDatabase {
                 self.reuse_results_max_age_minutes = Some(n as i32);
                 Ok(())
             }
+            (OptionDatabase::Other(k), _)
+                if k.as_str() == "athena.statement.poll.initial_interval_ms" =>
+            {
+                let n = ErrorHelper::option_as_int(&key, &value)?;
+                self.poll_initial_interval_ms = validate_poll_initial_interval_ms(n)?;
+                Ok(())
+            }
+            (OptionDatabase::Other(k), _)
+                if k.as_str() == "athena.statement.poll.max_interval_ms" =>
+            {
+                let n = ErrorHelper::option_as_int(&key, &value)?;
+                self.poll_max_interval_ms = validate_poll_max_interval_ms(n)?;
+                Ok(())
+            }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
         }
     }
@@ -411,6 +434,12 @@ impl Optionable for AthenaDatabase {
                     .reuse_results_max_age_minutes
                     .map(|v| v.to_string())
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
+                "athena.statement.poll.initial_interval_ms" => {
+                    Ok(self.poll_initial_interval_ms.to_string())
+                }
+                "athena.statement.poll.max_interval_ms" => {
+                    Ok(self.poll_max_interval_ms.to_string())
+                }
                 _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
             },
             _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),

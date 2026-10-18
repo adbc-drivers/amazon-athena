@@ -84,6 +84,8 @@ async fn submit_and_wait(
     current_query_id: &Arc<Mutex<Option<String>>>,
     reuse_results: bool,
     reuse_results_max_age_minutes: Option<i32>,
+    poll_initial_interval_ms: u64,
+    poll_max_interval_ms: u64,
 ) -> Result<QueryResult> {
     let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
     let _guard = span.enter();
@@ -143,7 +145,7 @@ async fn submit_and_wait(
         "query submitted",
     );
 
-    let mut backoff = Backoff::new(100, 750, 1.25);
+    let mut backoff = Backoff::new(poll_initial_interval_ms, poll_max_interval_ms, 1.25);
     let mut poll_count: u32 = 0;
     loop {
         let status_resp = client
@@ -297,6 +299,8 @@ impl AthenaStatement {
             &self.current_query_id,
             self.state.reuse_results,
             self.state.reuse_results_max_age_minutes,
+            self.state.poll_initial_interval_ms,
+            self.state.poll_max_interval_ms,
         ))?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
@@ -363,6 +367,8 @@ impl AthenaStatement {
         let workgroup = self.state.workgroup.clone();
         let cancel_token = self.cancel_token.clone();
         let current_query_id = Arc::clone(&self.current_query_id);
+        let poll_initial = self.state.poll_initial_interval_ms;
+        let poll_max = self.state.poll_max_interval_ms;
 
         let db_schema = self
             .ingest_state
@@ -397,7 +403,7 @@ impl AthenaStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_sql, &cancel_token, &current_query_id, false, None, poll_initial, poll_max).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -479,7 +485,7 @@ impl AthenaStatement {
                 staging_bucket,
                 staging_key_prefix
             );
-            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &create_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &create_staging_sql, &cancel_token, &current_query_id, false, None, poll_initial, poll_max).await?;
 
             match resolved_mode {
                 IngestMode::Create => {
@@ -505,7 +511,7 @@ impl AthenaStatement {
                         "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
                         table_name, final_bucket, final_prefix, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &ctas_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &ctas_sql, &cancel_token, &current_query_id, false, None, poll_initial, poll_max).await?;
                 }
                 IngestMode::Append => {
                     // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
@@ -514,7 +520,7 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None)
+                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None, poll_initial, poll_max)
                         .await
                         .map_err(|mut error| {
                             // An incompatible existing table is a conflict in both append modes.
@@ -532,7 +538,7 @@ impl AthenaStatement {
             // Clean up the staging table and uploaded parquet file.
             let drop_staging_sql =
                 format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_staging_sql, &cancel_token, &current_query_id, false, None, poll_initial, poll_max).await?;
             let _ = s3_client
                 .delete_object()
                 .bucket(&staging_bucket)
@@ -580,6 +586,8 @@ impl AthenaStatement {
             &self.current_query_id,
             self.state.reuse_results,
             self.state.reuse_results_max_age_minutes,
+            self.state.poll_initial_interval_ms,
+            self.state.poll_max_interval_ms,
         ))?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
@@ -676,6 +684,8 @@ impl AthenaStatement {
             &self.current_query_id,
             self.state.reuse_results,
             self.state.reuse_results_max_age_minutes,
+            self.state.poll_initial_interval_ms,
+            self.state.poll_max_interval_ms,
         ))?;
 
         let csv_location = result.output_location.ok_or_else(|| {
@@ -791,6 +801,8 @@ impl Statement for AthenaStatement {
                 &self.current_query_id,
                 self.state.reuse_results,
                 self.state.reuse_results_max_age_minutes,
+                self.state.poll_initial_interval_ms,
+                self.state.poll_max_interval_ms,
             ))?;
             let query_id = result.query_id;
 
@@ -834,6 +846,8 @@ impl Statement for AthenaStatement {
             &self.current_query_id,
             self.state.reuse_results,
             self.state.reuse_results_max_age_minutes,
+            self.state.poll_initial_interval_ms,
+            self.state.poll_max_interval_ms,
         ))?;
         Ok(None)
     }
