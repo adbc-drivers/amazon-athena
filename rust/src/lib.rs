@@ -21,6 +21,8 @@ mod error;
 mod get_objects;
 mod parquet_reader;
 mod partition;
+#[cfg(test)]
+mod security_regression;
 mod state;
 mod statement;
 
