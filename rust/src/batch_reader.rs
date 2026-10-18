@@ -401,6 +401,21 @@ pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo
     Arc::new(Schema::new(fields))
 }
 
+/// Return `true` when the first row of the first result page is a header row
+/// that merely repeats the column labels. Athena's `GetQueryResults` prepends
+/// such a header for most queries, but omits it for statements like SHOW and
+/// DESCRIBE whose first row is already data. Comparing the row against the
+/// result-set metadata — rather than assuming a header is always present —
+/// avoids dropping the first data row of header-less results.
+fn first_row_is_header(row: &[Datum], column_labels: &[String]) -> bool {
+    if row.is_empty() || row.len() != column_labels.len() {
+        return false;
+    }
+    row.iter()
+        .zip(column_labels)
+        .all(|(datum, label)| datum.var_char_value() == Some(label.as_str()))
+}
+
 pub(crate) struct AthenaBatchReader {
     client: Client,
     query_id: String,
@@ -410,7 +425,7 @@ pub(crate) struct AthenaBatchReader {
     max_results: i32,
     next_token: Option<String>,
     is_done: bool,
-    skip_header: bool,
+    column_labels: Vec<String>,
     page: u32,
     cancel_token: CancellationToken,
 }
@@ -460,6 +475,14 @@ impl AthenaBatchReader {
         let columns = metadata.column_info();
         let schema = column_info_to_schema(columns);
 
+        // Column labels from the result-set metadata, used by
+        // `first_row_is_header` to decide whether the first row of the first
+        // page is a header row that must be skipped.
+        let column_labels: Vec<String> = columns
+            .iter()
+            .map(|col| col.label().unwrap_or_else(|| col.name()).to_string())
+            .collect();
+
         let mut appenders: Vec<Box<dyn JsonResultAppender + Send>> =
             Vec::with_capacity(columns.len());
 
@@ -495,7 +518,7 @@ impl AthenaBatchReader {
             max_results: max_results.min(1000) as i32,
             next_token: None,
             is_done: false,
-            skip_header: true,
+            column_labels,
             page: 0,
             cancel_token,
         })
@@ -576,11 +599,20 @@ impl Iterator for AthenaBatchReader {
             }
         };
 
-        let mut rows = rs.rows().iter();
+        let mut rows = rs.rows().iter().peekable();
 
-        if self.skip_header {
-            rows.next(); // Skip header
-            self.skip_header = false;
+        // Athena prepends a header row (the column labels) to the first page of
+        // `GetQueryResults` for most queries, but omits it for statements such
+        // as SHOW and DESCRIBE, whose first row is already data. Decide whether
+        // the first row is a header from the result-set metadata rather than
+        // assuming one is always present, which previously dropped the first
+        // data row of header-less results.
+        if self.page == 0
+            && rows
+                .peek()
+                .is_some_and(|first| first_row_is_header(first.data(), &self.column_labels))
+        {
+            rows.next();
         }
 
         let process_start = Instant::now();
@@ -665,5 +697,52 @@ impl Iterator for SingleBatchReader {
 impl RecordBatchReader for SingleBatchReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_row_is_header;
+    use aws_sdk_athena::types::Datum;
+
+    fn datum(v: &str) -> Datum {
+        Datum::builder().var_char_value(v).build()
+    }
+
+    #[test]
+    fn header_row_detected_when_values_match_labels() {
+        let labels = vec!["id".to_string(), "name".to_string()];
+        let row = vec![datum("id"), datum("name")];
+        assert!(first_row_is_header(&row, &labels));
+    }
+
+    #[test]
+    fn first_data_row_not_treated_as_header() {
+        // SHOW/DESCRIBE emit no header row; the first row is already data. The
+        // previous unconditional skip dropped exactly this row.
+        let labels = vec!["tab_name".to_string()];
+        let row = vec![datum("my_table")];
+        assert!(!first_row_is_header(&row, &labels));
+    }
+
+    #[test]
+    fn partial_label_match_not_treated_as_header() {
+        let labels = vec!["id".to_string(), "name".to_string()];
+        let row = vec![datum("id"), datum("Alice")];
+        assert!(!first_row_is_header(&row, &labels));
+    }
+
+    #[test]
+    fn arity_mismatch_not_treated_as_header() {
+        let labels = vec!["a".to_string(), "b".to_string()];
+        let row = vec![datum("a")];
+        assert!(!first_row_is_header(&row, &labels));
+    }
+
+    #[test]
+    fn null_first_value_not_treated_as_header() {
+        let labels = vec!["id".to_string()];
+        let row = vec![Datum::builder().build()];
+        assert!(!first_row_is_header(&row, &labels));
     }
 }
