@@ -261,6 +261,68 @@ impl RecordBatchReader for ExecuteResult {
 }
 
 impl AthenaStatement {
+    /// Resolve the SQL to execute, substituting any positional `?` parameters
+    /// with the bound values.
+    ///
+    /// When the query has no placeholders this returns it unchanged. When it
+    /// has placeholders, the bound batch is consumed and its first (and only)
+    /// row supplies the parameter values; Athena has no server-side binding, so
+    /// values are formatted into the SQL as escaped literals. Multi-row
+    /// parameter sets are not supported.
+    fn resolve_query(&mut self) -> Result<String> {
+        let query = self
+            .query
+            .as_ref()
+            .ok_or_else(|| {
+                ErrorHelper::invalid_state()
+                    .message("No SQL query set")
+                    .to_adbc()
+            })?
+            .clone();
+
+        let n = crate::params::count_placeholders(&query);
+        if n == 0 {
+            return Ok(query);
+        }
+
+        let mut reader = self.bind_stream.take().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .context("bind query parameters")
+                .message(format!(
+                    "query has {n} parameter placeholder(s) but no parameters were bound"
+                ))
+                .to_adbc()
+        })?;
+
+        let batch = reader
+            .next()
+            .transpose()
+            .map_err(|e| {
+                ErrorHelper::invalid_argument()
+                    .context("read bound parameters")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })?
+            .ok_or_else(|| {
+                ErrorHelper::invalid_state()
+                    .context("bind query parameters")
+                    .message("no parameter values were bound")
+                    .to_adbc()
+            })?;
+
+        if batch.num_rows() != 1 {
+            return Err(ErrorHelper::not_implemented()
+                .context("bind query parameters")
+                .message(format!(
+                    "parameter binding supports exactly one row of values; got {}",
+                    batch.num_rows()
+                ))
+                .to_adbc());
+        }
+
+        crate::params::bind_parameters(&query, &batch, 0)
+    }
+
     fn execute_unload(&self, query: &str) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let output_location = self.state.output_location.as_ref().ok_or_else(|| {
             ErrorHelper::invalid_state()
@@ -752,15 +814,7 @@ impl Statement for AthenaStatement {
 
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         self.reset_cancel_state();
-        let query = self
-            .query
-            .as_ref()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("No SQL query set")
-                    .to_adbc()
-            })?
-            .clone();
+        let query = self.resolve_query()?;
 
         let trimmed_upper = query.trim_start().to_ascii_uppercase();
         let is_select_query = trimmed_upper.starts_with("SELECT")
@@ -810,15 +864,7 @@ impl Statement for AthenaStatement {
             return self.execute_bulk_ingest();
         }
 
-        let query = self
-            .query
-            .as_ref()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("No SQL query set")
-                    .to_adbc()
-            })?
-            .clone();
+        let query = self.resolve_query()?;
 
         let client = self.state.client.clone();
         let output_location = self.state.output_location.clone();
@@ -846,15 +892,7 @@ impl Statement for AthenaStatement {
 
     fn execute_partitions(&mut self) -> Result<PartitionedResult> {
         self.reset_cancel_state();
-        let query = self
-            .query
-            .as_ref()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("No SQL query set")
-                    .to_adbc()
-            })?
-            .clone();
+        let query = self.resolve_query()?;
 
         let trimmed_upper = query.trim_start().to_ascii_uppercase();
         let is_select_query = trimmed_upper.starts_with("SELECT")

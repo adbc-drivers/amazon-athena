@@ -19,6 +19,7 @@ mod database;
 mod driver;
 mod error;
 mod get_objects;
+mod params;
 mod parquet_reader;
 mod partition;
 mod state;
