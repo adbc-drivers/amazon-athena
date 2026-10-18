@@ -1,0 +1,78 @@
+# Copyright (c) 2026 ADBC Drivers Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Configuration for cargo-deny (https://embarkstudios.github.io/cargo-deny/).
+# Supply-chain gate for the dependency closure in Cargo.lock: RustSec
+# advisories, approved licenses, vetted sources, and ban policy.
+
+[graph]
+# Vet the shipped closure only. Dev-dependencies (test/mock tooling) are not
+# distributed in the driver artifact and are outside the scope that about.toml
+# / cargo-about already vet for licenses.
+exclude-dev = true
+
+# --- Security advisories (RustSec) -----------------------------------------
+# Vulnerabilities are denied by default. Yanked crates are also rejected.
+[advisories]
+yanked = "deny"
+# To accept a reviewed, time-bound exception, add its RustSec id here with a
+# justification comment, e.g.:
+#   ignore = ["RUSTSEC-0000-0000"]  # reason + link, revisit by <date>
+ignore = []
+
+# --- License policy ---------------------------------------------------------
+# Mirrors the accepted-license set in about.toml so the two gates agree.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+# zstd-sys bundles zstd (dual-licensed BSD-3-Clause OR GPL-2.0); the
+# BSD-3-Clause option is already covered by the allow list above, matching the
+# clarification in about.toml.
+# tiny-keccak is a compile-time-only transitive (ahash's optional
+# compile-time-rng seed generation); it is not linked into the shipped driver,
+# which is why about.toml / cargo-about do not list it. CC0-1.0 is a
+# public-domain-equivalent, FSF Free/Libre dedication; scope the acceptance to
+# this one crate rather than widening the global allow list.
+exceptions = [
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+]
+
+# --- Source policy ----------------------------------------------------------
+# Only the crates.io registry (allowed by default) and the pinned driverbase
+# git source are permitted; anything else is rejected.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/adbc-drivers/driverbase-rs"]
+
+# --- Ban policy -------------------------------------------------------------
+[bans]
+multiple-versions = "warn"
+# The crate pulls driverbase via a pinned git revision, which carries no semver
+# requirement and therefore reads as a wildcard for a publishable crate.
+# cargo-deny cannot exempt a single allowed git source from a hard wildcard
+# ban (allow-wildcard-paths does not apply to publishable crates), so this is a
+# warning rather than a hard failure; the source itself is pinned in Cargo.lock
+# and allow-listed under [sources] above.
+wildcards = "warn"
+# Deny specific crates here when a concrete reason exists, e.g.:
+#   deny = [{ crate = "openssl", reason = "use the rustls/aws-lc stack" }]
+deny = []
