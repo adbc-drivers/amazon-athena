@@ -23,6 +23,7 @@ use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_sdk_s3::config::IdentityCache;
+use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use driverbase::error::ErrorHelper as _;
 use iref::Uri;
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,7 @@ pub struct AthenaDatabase {
     workgroup: String,
     catalog: String,
     schema: String,
+    athena_endpoint: Option<String>,
     reuse_results: bool,
     reuse_results_max_age_minutes: Option<i32>,
     rt: Mutex<Option<Arc<Runtime>>>,
@@ -63,6 +65,7 @@ impl Default for AthenaDatabase {
             workgroup: "primary".to_string(),
             catalog: "AwsDataCatalog".to_string(),
             schema: "default".to_string(),
+            athena_endpoint: None,
             reuse_results: false,
             reuse_results_max_age_minutes: None,
             rt: Mutex::new(None),
@@ -160,6 +163,7 @@ impl AthenaDatabase {
     fn create_connection(
         &self,
         _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
+        http_client: Option<SharedHttpClient>,
     ) -> Result<AthenaConnection> {
         let rt = {
             let mut guard = self.rt.lock().map_err(|e| {
@@ -195,6 +199,7 @@ impl AthenaDatabase {
         let workgroup = self.workgroup.clone();
         let catalog = self.catalog.clone();
         let schema = self.schema.clone();
+        let athena_endpoint = self.athena_endpoint.clone();
         let reuse_results = self.reuse_results;
         let reuse_results_max_age_minutes = self.reuse_results_max_age_minutes;
 
@@ -276,11 +281,18 @@ impl AthenaDatabase {
                     .load_timeout(std::time::Duration::from_secs(30))
                     .build(),
             );
+            if let Some(http_client) = http_client {
+                builder = builder.http_client(http_client);
+            }
             let config = builder.load().await;
             let credentials_provider: Option<SharedCredentialsProvider> =
                 config.credentials_provider();
             let resolved_region: Option<String> = config.region().map(|r| r.to_string());
-            let athena_client = aws_sdk_athena::Client::new(&config);
+            let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
+            if let Some(endpoint_url) = athena_endpoint {
+                athena_config = athena_config.endpoint_url(endpoint_url);
+            }
+            let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
             let s3_client = aws_sdk_s3::Client::new(&config);
 
             athena_client
@@ -344,7 +356,7 @@ impl Database for AthenaDatabase {
         &self,
         opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
     ) -> Result<Self::ConnectionType> {
-        self.create_connection(opts)
+        self.create_connection(opts, None)
     }
 }
 
@@ -384,6 +396,11 @@ impl Optionable for AthenaDatabase {
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.region" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.aws_region = Some(v.to_string());
+                Ok(())
+            }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.athena_endpoint" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.athena_endpoint = Some(v.to_string());
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.auth_type" => {
@@ -473,6 +490,10 @@ impl Optionable for AthenaDatabase {
                     .aws_region
                     .clone()
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
+                "athena.athena_endpoint" => self
+                    .athena_endpoint
+                    .clone()
+                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
                 "athena.auth_type" => Ok(match self.auth_type {
                     AuthType::Iam => "iam".to_string(),
                     AuthType::AccessKey => "access_key".to_string(),
@@ -504,8 +525,40 @@ impl Optionable for AthenaDatabase {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_uri, validate_auth_options};
-    use crate::state::AuthType;
+    use super::*;
+    use adbc_core::options::{IngestMode, OptionDatabase, OptionStatement, OptionValue};
+    use adbc_core::{Connection, Optionable, Statement};
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
+
+    /// A request sent through the client returned by [`recording_http_client`].
+    #[derive(Debug)]
+    struct RecordedRequest {
+        uri: String,
+        /// Whether this was an Athena API call (identified by its X-Amz-Target
+        /// header), as opposed to e.g. an S3 call.
+        is_athena: bool,
+    }
+
+    /// An HTTP client that records every request and answers each one with an
+    /// empty 200 response.
+    fn recording_http_client() -> (SharedHttpClient, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let http_client = infallible_client_fn(move |req| {
+            let is_athena = req
+                .headers()
+                .get("x-amz-target")
+                .is_some_and(|t| t.as_bytes().starts_with(b"AmazonAthena."));
+            recorded.lock().unwrap().push(RecordedRequest {
+                uri: req.uri().to_string(),
+                is_athena,
+            });
+            http::Response::builder().status(200).body("").unwrap()
+        });
+        (http_client, requests)
+    }
 
     #[test]
     fn test_parse_uri_with_workgroup() {
@@ -563,5 +616,153 @@ mod tests {
             validate_auth_options(AuthType::Profile, Some("AKIA"), None, None, Some("dev"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_has_no_initial_endpoint() {
+        let db = AthenaDatabase::default();
+        let err = db
+            .get_option_string(OptionDatabase::Other("athena.athena_endpoint".to_string()))
+            .expect_err("athena.athena_endpoint should be unset by default");
+        assert_eq!(err.status, adbc_core::error::Status::NotFound);
+        assert!(
+            err.message.contains("unknown option")
+                && err.message.contains("athena.athena_endpoint"),
+            "unexpected error message: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn test_can_get_configured_endpoint() {
+        let opt = OptionDatabase::Other("athena.athena_endpoint".to_string());
+        let mut db = AthenaDatabase::default();
+        db.set_option(
+            opt.clone(),
+            OptionValue::String("http://localhost:1234".to_string()),
+        )
+        .expect("the athena.athena_endpoint option to be set");
+        let actual_value = db
+            .get_option_string(opt)
+            .expect("the athena.athena_endpoint option to be returned");
+        assert_eq!("http://localhost:1234".to_string(), actual_value);
+    }
+
+    #[test]
+    fn test_connection_uses_default_athena_endpoint() {
+        let mut db = AthenaDatabase::default();
+        for (key, value) in [
+            ("athena.region", "us-east-1"),
+            ("athena.auth_type", "access_key"),
+            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
+            ("athena.aws.secret_access_key", "secret"),
+        ] {
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+        }
+
+        let (http_client, rx) = capture_request(None);
+        let _ = db.create_connection(vec![], Some(SharedHttpClient::new(http_client)));
+
+        let request = rx.expect_request();
+        assert!(
+            request.uri().contains("athena.us-east-1"),
+            "expected request to default Athena endpoint, got {}",
+            request.uri()
+        );
+    }
+
+    #[test]
+    fn test_connection_uses_overridden_athena_endpoint() {
+        let endpoint = "http://localhost:1234";
+        let mut db = AthenaDatabase::default();
+        for (key, value) in [
+            ("athena.athena_endpoint", endpoint),
+            ("athena.region", "us-east-1"),
+            ("athena.auth_type", "access_key"),
+            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
+            ("athena.aws.secret_access_key", "secret"),
+        ] {
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+        }
+
+        // create_connection validates the workgroup with GetWorkGroup, which is
+        // the first request sent by the Athena client.
+        let (http_client, rx) = capture_request(None);
+        let _ = db.create_connection(vec![], Some(SharedHttpClient::new(http_client)));
+
+        let request = rx.expect_request();
+        assert!(
+            request.uri().starts_with(endpoint),
+            "expected request to {endpoint}, got {}",
+            request.uri()
+        );
+    }
+
+    #[test]
+    fn test_athena_endpoint_is_not_used_for_s3() {
+        let endpoint = "http://localhost:1234";
+        let mut db = AthenaDatabase::default();
+        for (key, value) in [
+            ("athena.athena_endpoint", endpoint),
+            ("athena.region", "us-east-1"),
+            ("athena.auth_type", "access_key"),
+            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
+            ("athena.aws.secret_access_key", "secret"),
+            (
+                "athena.ingest.staging_location",
+                "s3://staging-bucket/staging/",
+            ),
+        ] {
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+        }
+
+        let (http_client, requests) = recording_http_client();
+
+        // ensure an S3 API call by initiating a bulk ingest
+        let mut conn = db.create_connection(vec![], Some(http_client)).unwrap();
+        let mut stmt = conn.new_statement().unwrap();
+        stmt.set_option(
+            OptionStatement::TargetTable,
+            OptionValue::String("target_table".to_string()),
+        )
+        .unwrap();
+        stmt.set_option(OptionStatement::IngestMode, IngestMode::Create.into())
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        stmt.bind(batch).unwrap();
+        // the statement will fail because of the faked HTTP responses
+        // but that is ok, we are only interested in the S3 calls
+        let _ = stmt.execute_update();
+
+        let requests = requests.lock().unwrap();
+        let s3_uris: Vec<&String> = requests
+            .iter()
+            .filter(|r| !r.is_athena)
+            .map(|r| &r.uri)
+            .collect();
+        assert!(
+            !s3_uris.is_empty(),
+            "expected bulk ingest to send an S3 request, got {requests:?}"
+        );
+        for uri in s3_uris {
+            assert!(
+                !uri.contains("localhost:1234"),
+                "S3 request should not use the Athena endpoint {endpoint}, got {uri}"
+            );
+        }
     }
 }
