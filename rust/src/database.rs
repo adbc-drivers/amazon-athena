@@ -156,17 +156,11 @@ fn validate_auth_options(
     Ok(())
 }
 
-impl Database for AthenaDatabase {
-    type ConnectionType = AthenaConnection;
-
-    fn new_connection(&self) -> Result<Self::ConnectionType> {
-        self.new_connection_with_opts(vec![])
-    }
-
-    fn new_connection_with_opts(
+impl AthenaDatabase {
+    fn create_connection(
         &self,
         _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
-    ) -> Result<Self::ConnectionType> {
+    ) -> Result<AthenaConnection> {
         let rt = {
             let mut guard = self.rt.lock().map_err(|e| {
                 ErrorHelper::internal(driverbase::location!())
@@ -336,6 +330,21 @@ impl Database for AthenaDatabase {
             reuse_results_max_age_minutes,
         };
         Ok(AthenaConnection::new(state))
+    }
+}
+
+impl Database for AthenaDatabase {
+    type ConnectionType = AthenaConnection;
+
+    fn new_connection(&self) -> Result<Self::ConnectionType> {
+        self.new_connection_with_opts(vec![])
+    }
+
+    fn new_connection_with_opts(
+        &self,
+        opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
+    ) -> Result<Self::ConnectionType> {
+        self.create_connection(opts)
     }
 }
 
