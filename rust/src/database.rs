@@ -213,16 +213,13 @@ impl AthenaDatabase {
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
             let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest()).app_name(
-                aws_config::AppName::new(format!(
-                    "ColumnarAdbcDriverAthena{}",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("set application name")
-                        .message(e.to_string())
-                        .to_adbc()
-                })?,
+                aws_config::AppName::new(format!("AthenaADBC-{}", env!("CARGO_PKG_VERSION")))
+                    .map_err(|e| {
+                        ErrorHelper::internal(driverbase::location!())
+                            .context("set application name")
+                            .message(e.to_string())
+                            .to_adbc()
+                    })?,
             );
             if let Some(region) = aws_region {
                 builder = builder.region(aws_sdk_athena::config::Region::new(region));
@@ -703,6 +700,39 @@ mod tests {
             request.uri().starts_with(endpoint),
             "expected request to {endpoint}, got {}",
             request.uri()
+        );
+    }
+
+    #[test]
+    fn test_user_agent() {
+        let mut db = AthenaDatabase::default();
+        for (key, value) in [
+            ("athena.region", "us-east-1"),
+            ("athena.auth_type", "access_key"),
+            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
+            ("athena.aws.secret_access_key", "secret"),
+        ] {
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+        }
+
+        // create_connection validates the workgroup with GetWorkGroup, which is
+        // the first request sent by the Athena client.
+        let (http_client, rx) = capture_request(None);
+        let _ = db.create_connection(vec![], Some(SharedHttpClient::new(http_client)));
+
+        let request = rx.expect_request();
+        let user_agent = request
+            .headers()
+            .get("User-Agent")
+            .expect("User-Agent header to be set");
+        let pattern = regex::Regex::new(r"AthenaADBC-\d+\.\d+\.\d+").unwrap();
+        assert!(
+            pattern.is_match(user_agent),
+            "expected user agent to match {pattern}, got {user_agent}"
         );
     }
 
