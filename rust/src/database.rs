@@ -106,6 +106,61 @@ fn parse_uri(uri: &str) -> Result<String> {
     }
 }
 
+/// Reject ambiguous or conflicting AWS auth-option combinations before a
+/// connection is opened.
+///
+/// `athena.auth_type` selects exactly one credential source. Options that
+/// belong to a different source are rejected rather than silently ignored, so a
+/// connection can never be opened with a credential configuration the caller
+/// did not intend (avoids a confusing or insecure default identity).
+fn validate_auth_options(
+    auth_type: AuthType,
+    access_key_id: Option<&str>,
+    secret_access_key: Option<&str>,
+    session_token: Option<&str>,
+    profile: Option<&str>,
+) -> Result<()> {
+    let has_static_key =
+        access_key_id.is_some() || secret_access_key.is_some() || session_token.is_some();
+    let conflict = |option: &str, auth_type: &str| {
+        Err(ErrorHelper::invalid_argument()
+            .context("configure credentials")
+            .message(format!(
+                "{option} conflicts with athena.auth_type={auth_type}; set \
+                 athena.auth_type to match the credentials you provide, or \
+                 remove the conflicting option"
+            ))
+            .to_adbc())
+    };
+    match auth_type {
+        AuthType::Iam => {
+            if has_static_key {
+                return conflict(
+                    "athena.aws.access_key_id/secret_access_key/session_token",
+                    "\"iam\"",
+                );
+            }
+            if profile.is_some() {
+                return conflict("athena.aws.profile", "\"iam\"");
+            }
+        }
+        AuthType::AccessKey => {
+            if profile.is_some() {
+                return conflict("athena.aws.profile", "\"access_key\"");
+            }
+        }
+        AuthType::Profile => {
+            if has_static_key {
+                return conflict(
+                    "athena.aws.access_key_id/secret_access_key/session_token",
+                    "\"profile\"",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Database for AthenaDatabase {
     type ConnectionType = AthenaConnection;
 
@@ -155,6 +210,14 @@ impl Database for AthenaDatabase {
         let reuse_results_max_age_minutes = self.reuse_results_max_age_minutes;
         let poll_initial_interval_ms = self.poll_initial_interval_ms;
         let poll_max_interval_ms = self.poll_max_interval_ms;
+
+        validate_auth_options(
+            auth_type,
+            aws_access_key_id.as_deref(),
+            aws_secret_access_key.as_deref(),
+            aws_session_token.as_deref(),
+            aws_profile.as_deref(),
+        )?;
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
             let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest()).app_name(
@@ -461,7 +524,8 @@ impl Optionable for AthenaDatabase {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_uri;
+    use super::{parse_uri, validate_auth_options};
+    use crate::state::AuthType;
 
     #[test]
     fn test_parse_uri_with_workgroup() {
@@ -479,5 +543,44 @@ mod tests {
     fn test_parse_uri_wrong_scheme_errors() {
         assert!(parse_uri("jdbc:athena://myworkgroup").is_err());
         assert!(parse_uri("https://myworkgroup").is_err());
+    }
+
+    #[test]
+    fn test_validate_auth_options_accepts_matching_configs() {
+        assert!(validate_auth_options(AuthType::Iam, None, None, None, None).is_ok());
+        assert!(
+            validate_auth_options(
+                AuthType::AccessKey,
+                Some("AKIA"),
+                Some("secret"),
+                Some("token"),
+                None,
+            )
+            .is_ok()
+        );
+        assert!(validate_auth_options(AuthType::Profile, None, None, None, Some("dev")).is_ok());
+    }
+
+    #[test]
+    fn test_validate_auth_options_rejects_conflicts() {
+        // iam (default chain) must not carry static keys or a named profile.
+        assert!(validate_auth_options(AuthType::Iam, Some("AKIA"), None, None, None).is_err());
+        assert!(validate_auth_options(AuthType::Iam, None, Some("secret"), None, None).is_err());
+        assert!(validate_auth_options(AuthType::Iam, None, None, None, Some("dev")).is_err());
+        // access_key must not also name a profile.
+        assert!(
+            validate_auth_options(
+                AuthType::AccessKey,
+                Some("AKIA"),
+                Some("secret"),
+                None,
+                Some("dev"),
+            )
+            .is_err()
+        );
+        // profile must not also carry static keys.
+        assert!(
+            validate_auth_options(AuthType::Profile, Some("AKIA"), None, None, Some("dev")).is_err()
+        );
     }
 }
