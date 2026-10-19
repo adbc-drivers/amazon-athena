@@ -22,6 +22,7 @@ edition = "2024"
 adbc_core = "0.23.0"
 adbc_ffi = "0.23.0"
 arrow-array = "58.1"
+arrow-cast = { version = "58.1", features = ["prettyprint"], optional = true }
 arrow-schema = "58.1"
 bytes = "1"
 async-trait = "0.1"
@@ -60,17 +61,22 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 iref = "4.0.0"
-clap = { version = "4.6.1", optional = true }
+clap = { version = "4.6.1", optional = true, features = ["derive"] }
 
 [lib]
 crate-type = ["lib", "cdylib"]
 
 [features]
-cli = ["clap", "datafusion-tracing"]
+cli = ["arrow-cast", "clap", "datafusion-tracing"]
 
 [[bin]]
 name = "athena-reader"
 path = "src/cmd_athena_reader.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "athena-query"
+path = "src/cmd_athena_query.rs"
 required-features = ["cli"]
 
 [profile.profiling]
