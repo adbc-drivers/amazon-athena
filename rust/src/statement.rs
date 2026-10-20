@@ -67,6 +67,37 @@ fn poll_timeout_from(raw: Option<String>) -> Duration {
         .min(MAX_POLL_TIMEOUT)
 }
 
+/// Fire a best-effort, fire-and-forget `StopQueryExecution` for an abandoned
+/// query.
+///
+/// The call is spawned onto the current runtime and is not awaited, so a slow
+/// or hung stop cannot delay the caller's return. Any error is ignored:
+/// stopping the query keeps it from running (and billing) after the client has
+/// stopped waiting, but is a courtesy, not a correctness guarantee.
+fn stop_query_best_effort(client: &Client, query_id: &str) {
+    let client = client.clone();
+    let query_id = query_id.to_string();
+    tokio::spawn(async move {
+        let _ = client
+            .stop_query_execution()
+            .query_execution_id(query_id)
+            .send()
+            .await;
+    });
+}
+
+/// Fire a best-effort stop and build the [`Status::Timeout`] error returned
+/// when `poll_timeout` elapses before the query reaches a terminal state.
+fn poll_timed_out(client: &Client, query_id: &str, poll_timeout: Duration) -> Result<QueryResult> {
+    stop_query_best_effort(client, query_id);
+    Err(ErrorHelper::timeout()
+        .context("execute query")
+        .message(format!(
+            "query {query_id} did not reach a terminal state within {poll_timeout:?}"
+        ))
+        .to_adbc())
+}
+
 pub struct AthenaStatement {
     state: AthenaState,
     query: Option<String>,
@@ -142,12 +173,14 @@ async fn submit_and_wait(
 /// Submit a query to Athena and poll until it reaches a terminal state or the
 /// client-side wall-clock `poll_timeout` elapses, whichever comes first.
 ///
-/// The fixed backoff cadence and the succeeded, failed and cancelled paths are
-/// unchanged; `poll_timeout` is an additional upper bound so a query that never
-/// reaches a terminal state (and is never cancelled by the caller) fails with a
-/// [`Status::Timeout`] error instead of looping forever. On timeout the query
-/// is also sent a best-effort `StopQueryExecution` so it does not keep running
-/// on Athena after the client gives up.
+/// Polling follows a fixed exponential backoff cadence. The query returns as
+/// soon as it is observed to have succeeded, failed or been cancelled.
+/// `poll_timeout` is a wall-clock upper bound enforced around each poll and the
+/// waits between polls, so a query that never reaches a terminal state (and is
+/// never cancelled by the caller) fails with a [`Status::Timeout`] error
+/// instead of looping forever. On timeout the query is sent a best-effort
+/// `StopQueryExecution` so it does not keep running on Athena after the client
+/// gives up.
 #[allow(clippy::too_many_arguments)]
 async fn submit_and_wait_bounded(
     client: &Client,
@@ -224,16 +257,39 @@ async fn submit_and_wait_bounded(
     let mut backoff = Backoff::new(100, 750, 1.25);
     let mut poll_count: u32 = 0;
     loop {
-        let status_resp = client
-            .get_query_execution()
-            .query_execution_id(&query_id)
-            .send()
-            .await
-            .map_err(|e| {
-                ErrorHelper::from_aws(e)
-                    .context("poll query execution")
-                    .to_adbc()
-            })?;
+        // Enforce the wall-clock deadline around the GetQueryExecution await
+        // itself, not just between polls: the poll races the cancel token and a
+        // sleep that fires at the deadline, so a hung call — or a terminal
+        // status that only arrives after the deadline — trips the timeout
+        // instead of slipping past it. `biased` makes the deadline win a tie
+        // against a poll that completes at the same instant.
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(remaining) => remaining,
+            None => return poll_timed_out(client, &query_id, poll_timeout),
+        };
+
+        let status_resp = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Err(ErrorHelper::cancelled()
+                    .context("execute query")
+                    .message("cancelled")
+                    .to_adbc());
+            }
+            _ = tokio::time::sleep(remaining) => {
+                return poll_timed_out(client, &query_id, poll_timeout);
+            }
+            resp = client
+                .get_query_execution()
+                .query_execution_id(&query_id)
+                .send() => {
+                resp.map_err(|e| {
+                    ErrorHelper::from_aws(e)
+                        .context("poll query execution")
+                        .to_adbc()
+                })?
+            }
+        };
 
         let execution = status_resp.query_execution().ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -297,23 +353,14 @@ async fn submit_and_wait_bounded(
                     .to_adbc());
             }
             _ => {
-                if Instant::now() >= deadline {
-                    // Best-effort: ask Athena to stop the abandoned query so it
-                    // does not keep running (and billing) after the client has
-                    // given up. Any error here is ignored; the timeout is the
-                    // error we surface.
-                    let _ = client
-                        .stop_query_execution()
-                        .query_execution_id(&query_id)
-                        .send()
-                        .await;
-                    return Err(ErrorHelper::timeout()
-                        .context("execute query")
-                        .message(format!(
-                            "query {query_id} did not reach a terminal state within {poll_timeout:?}"
-                        ))
-                        .to_adbc());
-                }
+                // Non-terminal: wait out the backoff before polling again, but
+                // let a cancellation or the deadline cut the wait short. A wait
+                // truncated by the deadline falls through to the top of the
+                // loop, which returns the timeout.
+                let delay = match deadline.checked_duration_since(Instant::now()) {
+                    Some(remaining) => backoff.next_delay().min(remaining),
+                    None => return poll_timed_out(client, &query_id, poll_timeout),
+                };
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
@@ -322,7 +369,7 @@ async fn submit_and_wait_bounded(
                             .message("cancelled")
                             .to_adbc());
                     }
-                    _ = tokio::time::sleep(backoff.next_delay()) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
         }
@@ -1106,8 +1153,7 @@ mod tests {
     use aws_smithy_mocks::{RuleMode, mock, mock_client};
 
     #[test]
-    fn poll_timeout_from_resolves_overrides_and_clamps() {
-        // Absent or unparseable values fall back to the default.
+    fn poll_timeout_falls_back_to_default_for_absent_or_unparseable_values() {
         assert_eq!(poll_timeout_from(None), DEFAULT_POLL_TIMEOUT);
         assert_eq!(
             poll_timeout_from(Some("abc".to_string())),
@@ -1121,14 +1167,21 @@ mod tests {
             poll_timeout_from(Some("1.5".to_string())),
             DEFAULT_POLL_TIMEOUT
         );
-        // A valid override is honoured, including zero.
+    }
+
+    #[test]
+    fn poll_timeout_honours_a_valid_override_including_zero() {
         assert_eq!(
             poll_timeout_from(Some("900".to_string())),
             Duration::from_secs(900)
         );
         assert_eq!(poll_timeout_from(Some("0".to_string())), Duration::ZERO);
-        // An absurdly large override is clamped to the ceiling without
-        // overflowing the later deadline arithmetic.
+    }
+
+    #[test]
+    fn poll_timeout_clamps_an_absurdly_large_override_to_the_ceiling() {
+        // Clamping keeps the later `deadline` arithmetic (`Instant + Duration`)
+        // from overflowing and panicking.
         assert_eq!(
             poll_timeout_from(Some(u64::MAX.to_string())),
             MAX_POLL_TIMEOUT
