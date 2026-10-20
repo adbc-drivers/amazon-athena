@@ -148,7 +148,7 @@ dbapi.connect(
   a few thousand rows of data. It cannot query nested types, however it does
   properly handle TIME and TIMESTAMP WITH TIME ZONE.
 
-### Options Affecting AWS Authentication
+### Options Affecting API Requests
 
 ``athena.aws.region``
 : Type: string. Default: not set (uses AWS SDK default, e.g. the `AWS_REGION`
@@ -156,6 +156,15 @@ dbapi.connect(
 
   AWS region to use when making requests, overriding the AWS SDK's default
   region resolution.
+
+``athena.athena_endpoint``
+: Type: string. Default: not set (uses AWS SDK default).
+
+  The endpoint to use when making API requests, overriding the default endpoint
+  constructed by the AWS SDK. Even though the endpoint often contains the
+  region, the region must be set separately.
+
+### Options Affecting AWS Authentication
 
 ``athena.aws.profile``
 : Type: string. Default: not set (uses the AWS SDK default, e.g. the
