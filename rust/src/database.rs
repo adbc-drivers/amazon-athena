@@ -212,15 +212,19 @@ impl AthenaDatabase {
         )?;
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
-            let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest()).app_name(
-                aws_config::AppName::new(format!("AthenaADBC-{}", env!("CARGO_PKG_VERSION")))
+            let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .framework_metadata(
+                    aws_config::FrameworkMetadata::new(
+                        "AthenaADBC",
+                        Some(env!("CARGO_PKG_VERSION")),
+                    )
                     .map_err(|e| {
                         ErrorHelper::internal(driverbase::location!())
-                            .context("set application name")
+                            .context("set framework metadata")
                             .message(e.to_string())
                             .to_adbc()
                     })?,
-            );
+                );
             if let Some(region) = aws_region {
                 builder = builder.region(aws_sdk_athena::config::Region::new(region));
             }
@@ -729,7 +733,7 @@ mod tests {
             .headers()
             .get("User-Agent")
             .expect("User-Agent header to be set");
-        let pattern = regex::Regex::new(r"AthenaADBC-\d+\.\d+\.\d+").unwrap();
+        let pattern = regex::Regex::new(r"lib/AthenaADBC/\d+\.\d+\.\d+").unwrap();
         assert!(
             pattern.is_match(user_agent),
             "expected user agent to match {pattern}, got {user_agent}"
