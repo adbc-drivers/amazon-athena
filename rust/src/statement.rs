@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use crate::backoff::Backoff;
-use crate::batch_reader::{AthenaBatchReader, column_info_to_schema};
+use crate::batch_reader::{AthenaBatchReader, column_info_to_schema, fetch_result_set_metadata};
 use crate::error::ErrorHelper;
 use crate::parquet_reader::{AthenaParquetReader, UnloadCleanupScope};
 use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
+use crate::sql_text::{is_select_query, schema_probe_query};
 use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::{Result, Status};
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -261,6 +262,40 @@ impl RecordBatchReader for ExecuteResult {
 }
 
 impl AthenaStatement {
+    fn require_query(&self) -> Result<String> {
+        self.query.clone().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("No SQL query set")
+                .to_adbc()
+        })
+    }
+
+    fn run_query(&self, query: &str, reuse_results: bool) -> Result<QueryResult> {
+        self.state.rt.handle().block_on(submit_and_wait(
+            &self.state.client,
+            &self.state.output_location,
+            &self.state.workgroup,
+            &self.state.catalog,
+            &self.state.schema,
+            query,
+            &self.cancel_token,
+            &self.current_query_id,
+            reuse_results,
+            self.state.reuse_results_max_age_minutes,
+        ))
+    }
+
+    fn fetch_query_schema(&self, query_id: &str) -> Result<Schema> {
+        let metadata = self
+            .state
+            .rt
+            .handle()
+            .block_on(fetch_result_set_metadata(&self.state.client, query_id))?;
+        Ok(column_info_to_schema(metadata.column_info())
+            .as_ref()
+            .clone())
+    }
+
     fn execute_unload(&self, query: &str) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let output_location = self.state.output_location.as_ref().ok_or_else(|| {
             ErrorHelper::invalid_state()
@@ -284,20 +319,7 @@ impl AthenaStatement {
             query, unload_s3_uri
         );
 
-        let client = self.state.client.clone();
-        let output_loc = self.state.output_location.clone();
-        let result = self.state.rt.handle().block_on(submit_and_wait(
-            &client,
-            &output_loc,
-            &self.state.workgroup,
-            &self.state.catalog,
-            &self.state.schema,
-            &unload_sql,
-            &self.cancel_token,
-            &self.current_query_id,
-            self.state.reuse_results,
-            self.state.reuse_results_max_age_minutes,
-        ))?;
+        let result = self.run_query(&unload_sql, self.state.reuse_results)?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -567,20 +589,7 @@ impl AthenaStatement {
             query, unload_s3_uri
         );
 
-        let client = self.state.client.clone();
-        let output_loc = self.state.output_location.clone();
-        let result = self.state.rt.handle().block_on(submit_and_wait(
-            &client,
-            &output_loc,
-            &self.state.workgroup,
-            &self.state.catalog,
-            &self.state.schema,
-            &unload_sql,
-            &self.cancel_token,
-            &self.current_query_id,
-            self.state.reuse_results,
-            self.state.reuse_results_max_age_minutes,
-        ))?;
+        let result = self.run_query(&unload_sql, self.state.reuse_results)?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -662,21 +671,7 @@ impl AthenaStatement {
     }
 
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
-        let client = self.state.client.clone();
-        let output_location = self.state.output_location.clone();
-
-        let result = self.state.rt.handle().block_on(submit_and_wait(
-            &client,
-            &output_location,
-            &self.state.workgroup,
-            &self.state.catalog,
-            &self.state.schema,
-            query,
-            &self.cancel_token,
-            &self.current_query_id,
-            self.state.reuse_results,
-            self.state.reuse_results_max_age_minutes,
-        ))?;
+        let result = self.run_query(query, self.state.reuse_results)?;
 
         let csv_location = result.output_location.ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -684,44 +679,8 @@ impl AthenaStatement {
                 .message("no output_location in query result")
                 .to_adbc()
         })?;
-        let query_id = result.query_id.clone();
-
-        // Probe GetQueryResults once to obtain the schema. Note: AthenaBatchReader::try_new
-        // makes an identical probe call when read_partition is later invoked, because the
-        // partition descriptor does not embed schema information. Both probes are lightweight
-        // (max_results=1, metadata only), so the redundancy is an acceptable trade-off.
-        let schema = self.state.rt.handle().block_on(async {
-            let resp = client
-                .get_query_results()
-                .query_execution_id(&query_id)
-                .max_results(1)
-                .send()
-                .await
-                .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("fetch query results for schema")
-                        .message(format!("{e:?}"))
-                        .to_adbc()
-                })?;
-
-            let rs = resp.result_set().ok_or_else(|| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("fetch query results for schema")
-                    .message("no result set returned")
-                    .to_adbc()
-            })?;
-
-            let meta = rs.result_set_metadata().ok_or_else(|| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("fetch query results for schema")
-                    .message("no result set metadata returned")
-                    .to_adbc()
-            })?;
-
-            Ok::<_, adbc_core::error::Error>(
-                column_info_to_schema(meta.column_info()).as_ref().clone(),
-            )
-        })?;
+        let query_id = result.query_id;
+        let schema = self.fetch_query_schema(&query_id)?;
 
         let partition = PartitionDescriptor {
             location: csv_location,
@@ -752,21 +711,10 @@ impl Statement for AthenaStatement {
 
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         self.reset_cancel_state();
-        let query = self
-            .query
-            .as_ref()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("No SQL query set")
-                    .to_adbc()
-            })?
-            .clone();
+        let query = self.require_query()?;
 
-        let trimmed_upper = query.trim_start().to_ascii_uppercase();
-        let is_select_query = trimmed_upper.starts_with("SELECT")
-            || (trimmed_upper.starts_with("WITH") && trimmed_upper.contains("SELECT"));
         let should_unload =
-            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query;
+            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query(&query);
 
         self.last_execution_mode = Some(if should_unload {
             ExecutionMode::UnloadParquet
@@ -777,21 +725,7 @@ impl Statement for AthenaStatement {
         if should_unload {
             self.execute_unload(&query)
         } else {
-            let client = self.state.client.clone();
-            let output_location = self.state.output_location.clone();
-
-            let result = self.state.rt.handle().block_on(submit_and_wait(
-                &client,
-                &output_location,
-                &self.state.workgroup,
-                &self.state.catalog,
-                &self.state.schema,
-                &query,
-                &self.cancel_token,
-                &self.current_query_id,
-                self.state.reuse_results,
-                self.state.reuse_results_max_age_minutes,
-            ))?;
+            let result = self.run_query(&query, self.state.reuse_results)?;
             let query_id = result.query_id;
 
             Ok(Box::new(ExecuteResult::Api(AthenaBatchReader::try_new(
@@ -810,57 +744,31 @@ impl Statement for AthenaStatement {
             return self.execute_bulk_ingest();
         }
 
-        let query = self
-            .query
-            .as_ref()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("No SQL query set")
-                    .to_adbc()
-            })?
-            .clone();
+        let query = self.require_query()?;
 
-        let client = self.state.client.clone();
-        let output_location = self.state.output_location.clone();
-
-        self.state.rt.handle().block_on(submit_and_wait(
-            &client,
-            &output_location,
-            &self.state.workgroup,
-            &self.state.catalog,
-            &self.state.schema,
-            &query,
-            &self.cancel_token,
-            &self.current_query_id,
-            self.state.reuse_results,
-            self.state.reuse_results_max_age_minutes,
-        ))?;
+        self.run_query(&query, self.state.reuse_results)?;
         Ok(None)
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
-        Err(ErrorHelper::not_implemented()
-            .message("execute_schema not implemented")
-            .to_adbc())
+        self.reset_cancel_state();
+        let query = self.require_query()?;
+        match schema_probe_query(&query)? {
+            Some(probe) => {
+                self.last_execution_mode = Some(ExecutionMode::GetQueryResults);
+                let result = self.run_query(&probe, false)?;
+                self.fetch_query_schema(&result.query_id)
+            }
+            None => Ok(Schema::empty()),
+        }
     }
 
     fn execute_partitions(&mut self) -> Result<PartitionedResult> {
         self.reset_cancel_state();
-        let query = self
-            .query
-            .as_ref()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("No SQL query set")
-                    .to_adbc()
-            })?
-            .clone();
+        let query = self.require_query()?;
 
-        let trimmed_upper = query.trim_start().to_ascii_uppercase();
-        let is_select_query = trimmed_upper.starts_with("SELECT")
-            || (trimmed_upper.starts_with("WITH") && trimmed_upper.contains("SELECT"));
         let should_unload =
-            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query;
+            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query(&query);
 
         if should_unload {
             self.execute_partitions_unload(&query)

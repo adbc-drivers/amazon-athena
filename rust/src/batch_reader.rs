@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::error::ErrorHelper;
-use adbc_core::error::{Error, Result};
+use adbc_core::error::Result;
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
     Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
@@ -358,6 +358,7 @@ fn canonical_type_name(col: &aws_sdk_athena::types::ColumnInfo) -> String {
     let raw = col.r#type();
     match raw {
         "binary" | "varbinary" => "VARBINARY".to_string(),
+        "float" | "real" => "FLOAT".to_string(),
         t if t == "decimal" || t.starts_with("decimal(") => {
             format!("DECIMAL({},{})", col.precision(), col.scale())
         }
@@ -401,6 +402,32 @@ pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo
     Arc::new(Schema::new(fields))
 }
 
+pub(crate) async fn fetch_result_set_metadata(
+    client: &Client,
+    query_id: &str,
+) -> Result<aws_sdk_athena::types::ResultSetMetadata> {
+    let resp = client
+        .get_query_results()
+        .query_execution_id(query_id)
+        .max_results(1)
+        .send()
+        .await
+        .map_err(|e| {
+            ErrorHelper::from_aws(e)
+                .context("fetch query results")
+                .to_adbc()
+        })?;
+    resp.result_set()
+        .and_then(|rs| rs.result_set_metadata())
+        .cloned()
+        .ok_or_else(|| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("fetch query results")
+                .message("no result set metadata returned")
+                .to_adbc()
+        })
+}
+
 pub(crate) struct AthenaBatchReader {
     client: Client,
     query_id: String,
@@ -423,39 +450,7 @@ impl AthenaBatchReader {
         max_results: u32,
         cancel_token: CancellationToken,
     ) -> Result<Self> {
-        let client_clone = client.clone();
-        let query_id_clone = query_id.clone();
-
-        let metadata = rt_handle.block_on(async move {
-            let resp = client_clone
-                .get_query_results()
-                .query_execution_id(&query_id_clone)
-                .max_results(1)
-                .send()
-                .await
-                .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("fetch query results")
-                        .message(format!("{e:?}"))
-                        .to_adbc()
-                })?;
-
-            let rs = resp.result_set().ok_or_else(|| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("fetch query results")
-                    .message("no result set returned")
-                    .to_adbc()
-            })?;
-
-            let meta = rs.result_set_metadata().ok_or_else(|| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("fetch query results")
-                    .message("no result set metadata returned")
-                    .to_adbc()
-            })?;
-
-            Ok::<_, Error>(meta.clone())
-        })?;
+        let metadata = rt_handle.block_on(fetch_result_set_metadata(&client, &query_id))?;
 
         let columns = metadata.column_info();
         let schema = column_info_to_schema(columns);
@@ -665,5 +660,75 @@ impl Iterator for SingleBatchReader {
 impl RecordBatchReader for SingleBatchReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_athena::types::ColumnInfo;
+
+    fn column(name: &str, type_name: &str, precision: i32, scale: i32) -> Result<ColumnInfo> {
+        ColumnInfo::builder()
+            .name(name)
+            .r#type(type_name)
+            .precision(precision)
+            .scale(scale)
+            .build()
+            .map_err(|e| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("build column info")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })
+    }
+
+    #[test]
+    fn test_column_info_to_schema_maps_types_and_metadata() -> Result<()> {
+        let columns = vec![
+            column("b", "boolean", 0, 0)?,
+            column("i", "integer", 10, 0)?,
+            column("f", "float", 17, 0)?,
+            column("r", "real", 0, 0)?,
+            column("d", "decimal", 12, 3)?,
+            column("ts", "timestamp with time zone", 3, 0)?,
+            column("s", "varchar", 2147483647, 0)?,
+            column("arr", "array", 0, 0)?,
+        ];
+        let schema = column_info_to_schema(&columns);
+        let types: Vec<&DataType> = schema.fields().iter().map(|f| f.data_type()).collect();
+        assert_eq!(
+            types,
+            vec![
+                &DataType::Boolean,
+                &DataType::Int32,
+                &DataType::Float32,
+                &DataType::Float32,
+                &DataType::Decimal128(12, 3),
+                &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                &DataType::Utf8,
+                &DataType::Utf8,
+            ]
+        );
+        let athena_types: Vec<&str> = schema
+            .fields()
+            .iter()
+            .filter_map(|f| f.metadata().get("ATHENA:type").map(String::as_str))
+            .collect();
+        assert_eq!(
+            athena_types,
+            vec![
+                "BOOLEAN",
+                "INTEGER",
+                "FLOAT",
+                "FLOAT",
+                "DECIMAL(12,3)",
+                "TIMESTAMP WITH TIME ZONE",
+                "VARCHAR",
+                "ARRAY"
+            ]
+        );
+        assert!(schema.fields().iter().all(|f| f.is_nullable()));
+        Ok(())
     }
 }

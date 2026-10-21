@@ -52,6 +52,7 @@ class AthenaQuirks(model.DriverQuirks):
         secondary_catalog="s3tablescatalog/columnar-test-ghatestcatalog",
         secondary_schema="myschema",
         metadata_type_name=True,
+        statement_execute_schema=True,
     )
     setup = model.DriverSetup(
         database={
@@ -129,6 +130,11 @@ class AthenaQuirks(model.DriverQuirks):
     def query_override(self, context: str, default: str) -> str:
         if context == "TestIngest.test_many_columns":
             return default.replace("COUNT(*)", "COUNT(*) AS count")
+        if context == "TestStatement.sample_table":
+            return (
+                "CREATE EXTERNAL TABLE `sample_table` (id INT, value VARCHAR(100)) "
+                f"LOCATION '{_athena_tables()}/sample_table/'"
+            )
         if context == "TestConnection.test_get_table_schema_schema":
             # The base query is a Trino DML `CREATE TABLE "myschema"."..." (...)`,
             # which Athena rejects: a managed CREATE TABLE requires CTAS, and

@@ -98,6 +98,16 @@ dbapi.connect(
 
 {{ features|safe }}
 
+`execute_schema` runs a real Athena query for `SELECT`, `WITH`, `VALUES`,
+`TABLE` and UDF (`USING`) statements: the statement is wrapped in
+`SELECT * FROM (...) LIMIT 0` and only its result metadata is read, so it is
+expected to scan no data, but each call still takes an Athena round trip and
+counts toward the account's query quotas. `SHOW`, `EXPLAIN`, `DESCRIBE` and
+`DESC` run as written. DDL, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `UNLOAD` and
+the other update-count statements return an empty schema without running a
+query. `EXECUTE` and `EXPLAIN ANALYZE` would run the underlying statement, so
+they fail with `NOT_IMPLEMENTED`; use `execute` for those.
+
 ### Types
 
 {{ types|safe }}

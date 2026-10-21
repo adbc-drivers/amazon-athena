@@ -30,6 +30,7 @@
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
+| `sql_text.rs` | SQL text classification: `is_select_query` (UNLOAD routing) and `schema_probe_query` (the `LIMIT 0` probe behind `execute_schema`) |
 
 All modules are private (`mod`, not `pub mod`). Only `AthenaDriver` is `pub`;
 everything else is `pub(crate)` at most.
@@ -449,6 +450,16 @@ SELECT * FROM (<user_query>) AS _adbc_schema_probe LIMIT 0
 ```
 
 This returns an empty result set with full column metadata at minimal cost (no data scanned). Used for `AdbcStatementExecuteSchema`.
+
+The wrapped query is a real Athena query: it takes a round trip, counts toward query quotas, always reads metadata via `GetQueryResults` (also in `unload_parquet` mode), and never uses result reuse.
+
+Handling by statement type (`schema_probe_query` in `sql_text.rs`, keyed on the first keyword after comments and parentheses):
+- `SELECT`, `WITH`, `VALUES`, `TABLE`, `USING`: wrapped as above
+- `SHOW`, `EXPLAIN`, `DESCRIBE`, `DESC`: run as written (cannot be nested in `FROM`)
+- DDL, DML, `UNLOAD` and other update-count statements: empty schema, no query run
+- `EXECUTE`, `EXPLAIN ANALYZE`, anything else: `NOT_IMPLEMENTED`; empty text: `INVALID_ARGUMENT`
+
+Known differences from `execute()`: nested types (`ARRAY`, `MAP`, `ROW`) are `Utf8` because `ColumnInfo` carries only the type name; Athena reports `FLOAT` as `real` under `LIMIT 0`, which the driver folds back to `FLOAT`; bound parameters are ignored.
 
 ### Prepared Statements
 
