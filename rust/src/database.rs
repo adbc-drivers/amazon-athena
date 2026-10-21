@@ -393,12 +393,12 @@ impl Optionable for AthenaDatabase {
                 self.execution_mode = parse_execution_mode(v)?;
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.region" => {
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.region" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.aws_region = Some(v.to_string());
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.athena_endpoint" => {
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.athena_endpoint" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.athena_endpoint = Some(v.to_string());
                 Ok(())
@@ -486,11 +486,11 @@ impl Optionable for AthenaDatabase {
                 "athena.work_group" => Ok(self.workgroup.clone()),
                 "athena.catalog" => Ok(self.catalog.clone()),
                 "athena.schema" => Ok(self.schema.clone()),
-                "athena.region" => self
+                "athena.aws.region" => self
                     .aws_region
                     .clone()
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
-                "athena.athena_endpoint" => self
+                "athena.aws.athena_endpoint" => self
                     .athena_endpoint
                     .clone()
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
@@ -622,12 +622,14 @@ mod tests {
     fn test_has_no_initial_endpoint() {
         let db = AthenaDatabase::default();
         let err = db
-            .get_option_string(OptionDatabase::Other("athena.athena_endpoint".to_string()))
-            .expect_err("athena.athena_endpoint should be unset by default");
+            .get_option_string(OptionDatabase::Other(
+                "athena.aws.athena_endpoint".to_string(),
+            ))
+            .expect_err("athena.aws.athena_endpoint should be unset by default");
         assert_eq!(err.status, adbc_core::error::Status::NotFound);
         assert!(
             err.message.contains("unknown option")
-                && err.message.contains("athena.athena_endpoint"),
+                && err.message.contains("athena.aws.athena_endpoint"),
             "unexpected error message: {}",
             err.message
         );
@@ -635,16 +637,16 @@ mod tests {
 
     #[test]
     fn test_can_get_configured_endpoint() {
-        let opt = OptionDatabase::Other("athena.athena_endpoint".to_string());
+        let opt = OptionDatabase::Other("athena.aws.athena_endpoint".to_string());
         let mut db = AthenaDatabase::default();
         db.set_option(
             opt.clone(),
             OptionValue::String("http://localhost:1234".to_string()),
         )
-        .expect("the athena.athena_endpoint option to be set");
+        .expect("the athena.aws.athena_endpoint option to be set");
         let actual_value = db
             .get_option_string(opt)
-            .expect("the athena.athena_endpoint option to be returned");
+            .expect("the athena.aws.athena_endpoint option to be returned");
         assert_eq!("http://localhost:1234".to_string(), actual_value);
     }
 
@@ -652,7 +654,7 @@ mod tests {
     fn test_connection_uses_default_athena_endpoint() {
         let mut db = AthenaDatabase::default();
         for (key, value) in [
-            ("athena.region", "us-east-1"),
+            ("athena.aws.region", "us-east-1"),
             ("athena.auth_type", "access_key"),
             ("athena.aws.access_key_id", "AKIDEXAMPLE"),
             ("athena.aws.secret_access_key", "secret"),
@@ -680,8 +682,8 @@ mod tests {
         let endpoint = "http://localhost:1234";
         let mut db = AthenaDatabase::default();
         for (key, value) in [
-            ("athena.athena_endpoint", endpoint),
-            ("athena.region", "us-east-1"),
+            ("athena.aws.athena_endpoint", endpoint),
+            ("athena.aws.region", "us-east-1"),
             ("athena.auth_type", "access_key"),
             ("athena.aws.access_key_id", "AKIDEXAMPLE"),
             ("athena.aws.secret_access_key", "secret"),
@@ -711,8 +713,8 @@ mod tests {
         let endpoint = "http://localhost:1234";
         let mut db = AthenaDatabase::default();
         for (key, value) in [
-            ("athena.athena_endpoint", endpoint),
-            ("athena.region", "us-east-1"),
+            ("athena.aws.athena_endpoint", endpoint),
+            ("athena.aws.region", "us-east-1"),
             ("athena.auth_type", "access_key"),
             ("athena.aws.access_key_id", "AKIDEXAMPLE"),
             ("athena.aws.secret_access_key", "secret"),

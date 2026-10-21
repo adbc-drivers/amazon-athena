@@ -37,7 +37,7 @@ def test_region(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     params = {
         **db_kwargs,
         # Use a region where there are no data catalogs for this account
-        "athena.region": "ap-east-1",
+        "athena.aws.region": "ap-east-1",
     }
     with (
         pytest.raises(adbc_driver_manager.ProgrammingError),
@@ -55,7 +55,7 @@ def test_access_key(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
         "athena.auth_type": "access_key",
         "athena.aws.access_key_id": "invalid_access_key",
         "athena.aws.secret_access_key": "invalid_secret_key",
-        "athena.region": "us-east-1",
+        "athena.aws.region": "us-east-1",
     }
     with (
         pytest.raises(

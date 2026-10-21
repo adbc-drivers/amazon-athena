@@ -157,7 +157,7 @@ dbapi.connect(
   AWS region to use when making requests, overriding the AWS SDK's default
   region resolution.
 
-``athena.athena_endpoint``
+``athena.aws.athena_endpoint``
 : Type: string. Default: not set (uses AWS SDK default).
 
   The endpoint to use when making API requests, overriding the default endpoint
