@@ -671,6 +671,7 @@ impl RecordBatchReader for SingleBatchReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asserting::prelude::*;
     use aws_sdk_athena::types::ColumnInfo;
 
     fn column(name: &str, type_name: &str, precision: i32, scale: i32) -> Result<ColumnInfo> {
@@ -702,38 +703,32 @@ mod tests {
         ];
         let schema = column_info_to_schema(&columns);
         let types: Vec<&DataType> = schema.fields().iter().map(|f| f.data_type()).collect();
-        assert_eq!(
-            types,
-            vec![
-                &DataType::Boolean,
-                &DataType::Int32,
-                &DataType::Float32,
-                &DataType::Float32,
-                &DataType::Decimal128(12, 3),
-                &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-                &DataType::Utf8,
-                &DataType::Utf8,
-            ]
-        );
+        assert_that!(types).contains_exactly(vec![
+            &DataType::Boolean,
+            &DataType::Int32,
+            &DataType::Float32,
+            &DataType::Float32,
+            &DataType::Decimal128(12, 3),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            &DataType::Utf8,
+            &DataType::Utf8,
+        ]);
         let athena_types: Vec<&str> = schema
             .fields()
             .iter()
             .filter_map(|f| f.metadata().get("ATHENA:type").map(String::as_str))
             .collect();
-        assert_eq!(
-            athena_types,
-            vec![
-                "BOOLEAN",
-                "INTEGER",
-                "FLOAT",
-                "FLOAT",
-                "DECIMAL(12,3)",
-                "TIMESTAMP WITH TIME ZONE",
-                "VARCHAR",
-                "ARRAY"
-            ]
-        );
-        assert!(schema.fields().iter().all(|f| f.is_nullable()));
+        assert_that!(athena_types).contains_exactly(vec![
+            "BOOLEAN",
+            "INTEGER",
+            "FLOAT",
+            "FLOAT",
+            "DECIMAL(12,3)",
+            "TIMESTAMP WITH TIME ZONE",
+            "VARCHAR",
+            "ARRAY",
+        ]);
+        assert_that!(schema.fields()).all_satisfy(|f| f.is_nullable());
         Ok(())
     }
 }

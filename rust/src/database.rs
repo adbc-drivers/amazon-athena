@@ -535,64 +535,126 @@ mod tests {
     use adbc_core::{Connection, Optionable, Statement};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
+    use asserting::prelude::*;
     use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
 
-    #[test]
-    fn test_parse_uri_with_workgroup() {
-        let result = parse_uri("athena://myworkgroup").unwrap();
-        assert_eq!(result, "myworkgroup");
+    mod parse_uri {
+        use super::*;
+
+        #[test]
+        fn test_with_workgroup() {
+            let result = parse_uri("athena://myworkgroup").unwrap();
+            assert_that!(result).is_equal_to("myworkgroup");
+        }
+
+        #[test]
+        fn test_empty_host_defaults_to_primary() {
+            let result = parse_uri("athena://").unwrap();
+            assert_that!(result).is_equal_to("primary");
+        }
+
+        #[test]
+        fn test_wrong_scheme_errors() {
+            assert_that!(parse_uri("jdbc:athena://myworkgroup")).is_err();
+            assert_that!(parse_uri("https://myworkgroup")).is_err();
+        }
     }
 
-    #[test]
-    fn test_parse_uri_empty_host_defaults_to_primary() {
-        let result = parse_uri("athena://").unwrap();
-        assert_eq!(result, "primary");
-    }
+    mod validate_auth_options {
+        use super::*;
 
-    #[test]
-    fn test_parse_uri_wrong_scheme_errors() {
-        assert!(parse_uri("jdbc:athena://myworkgroup").is_err());
-        assert!(parse_uri("https://myworkgroup").is_err());
-    }
+        #[test]
+        fn test_default_chain() {
+            assert_that!(validate_auth_options(AuthType::Iam, None, None, None, None)).is_ok();
+        }
 
-    #[test]
-    fn test_validate_auth_options_accepts_matching_configs() {
-        assert!(validate_auth_options(AuthType::Iam, None, None, None, None).is_ok());
-        assert!(
-            validate_auth_options(
+        #[test]
+        fn test_access_key() {
+            assert_that!(validate_auth_options(
                 AuthType::AccessKey,
                 Some("AKIA"),
                 Some("secret"),
                 Some("token"),
                 None,
-            )
-            .is_ok()
-        );
-        assert!(validate_auth_options(AuthType::Profile, None, None, None, Some("dev")).is_ok());
-    }
+            ))
+            .is_ok();
+        }
 
-    #[test]
-    fn test_validate_auth_options_rejects_conflicts() {
-        // iam (default chain) must not carry static keys or a named profile.
-        assert!(validate_auth_options(AuthType::Iam, Some("AKIA"), None, None, None).is_err());
-        assert!(validate_auth_options(AuthType::Iam, None, Some("secret"), None, None).is_err());
-        assert!(validate_auth_options(AuthType::Iam, None, None, None, Some("dev")).is_err());
-        // access_key must not also name a profile.
-        assert!(
-            validate_auth_options(
+        #[test]
+        fn test_profile() {
+            assert_that!(validate_auth_options(
+                AuthType::Profile,
+                None,
+                None,
+                None,
+                Some("dev")
+            ))
+            .is_ok();
+        }
+
+        #[test]
+        fn test_default_chain_does_not_accept_access_keys() {
+            assert_that!(validate_auth_options(
+                AuthType::Iam,
+                Some("AKIA"),
+                None,
+                None,
+                None
+            ))
+            .is_err();
+            assert_that!(validate_auth_options(
+                AuthType::Iam,
+                None,
+                Some("secret"),
+                None,
+                None
+            ))
+            .is_err();
+        }
+
+        #[test]
+        fn test_default_chain_does_not_accept_a_profile() {
+            assert_that!(validate_auth_options(
+                AuthType::Iam,
+                None,
+                None,
+                None,
+                Some("dev")
+            ))
+            .is_err();
+        }
+
+        #[test]
+        fn test_access_key_does_not_accept_a_profile() {
+            assert_that!(validate_auth_options(
                 AuthType::AccessKey,
                 Some("AKIA"),
                 Some("secret"),
                 None,
                 Some("dev"),
-            )
-            .is_err()
-        );
-        // profile must not also carry static keys.
-        assert!(
-            validate_auth_options(AuthType::Profile, Some("AKIA"), None, None, Some("dev"))
-                .is_err()
-        );
+            ))
+            .is_err();
+        }
+
+        #[test]
+        fn test_profile_does_not_accept_access_keys() {
+            assert_that!(validate_auth_options(
+                AuthType::Profile,
+                Some("AKIA"),
+                None,
+                None,
+                Some("dev")
+            ))
+            .is_err();
+            assert_that!(validate_auth_options(
+                AuthType::Profile,
+                None,
+                Some("secret"),
+                None,
+                Some("dev")
+            ))
+            .is_err();
+        }
     }
 
     #[test]

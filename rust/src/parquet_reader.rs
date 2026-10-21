@@ -446,71 +446,67 @@ mod tests {
     use super::*;
     use arrow_array::{Array, Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
+    use asserting::prelude::*;
     use bytes::Bytes;
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use parquet::arrow::ArrowWriter;
+    use rstest::rstest;
     use std::sync::Arc;
 
-    #[test]
-    fn test_filter_cleanup_path() {
+    #[rstest]
+    #[case(
+        "s3://test/results/unload_123/part.parquet",
+        Some("results/unload_123/part.parquet")
+    )]
+    #[case(
+        "s3://test/results/unload_123/nested/part.parquet",
+        Some("results/unload_123/nested/part.parquet")
+    )]
+    #[case(
+        "s3://test/results/unload_123/part%20one.parquet",
+        Some("results/unload_123/part one.parquet")
+    )]
+    #[case(
+        "s3://test/results/unload_123/nested%2Fpart.parquet",
+        Some("results/unload_123/nested/part.parquet")
+    )]
+    #[case(
+        "s3://test/results/unload_123/part%2520one.parquet",
+        Some("results/unload_123/part%20one.parquet")
+    )]
+    #[case("s3://test/results/unload_123_other/part.parquet", None)]
+    #[case("s3://test/results/unload_123", None)]
+    #[case("s3://test/results/unload_123/", None)]
+    #[case("s3://test/results/unload_123/nested/", None)]
+    #[case("s3://test/results/other/part.parquet", None)]
+    #[case("s3://other/results/unload_123/part.parquet", None)]
+    #[case("https://test/results/unload_123/part.parquet", None)]
+    #[case("not a URL", None)]
+    #[case("s3://test/results/unload_123/../part.parquet", None)]
+    #[case("s3://test/results/unload_123/%2e%2e/part.parquet", None)]
+    #[case("s3://test/results/unload_123/nested%2F..%2F..%2Fpart.parquet", None)]
+    #[case("s3://user@test/results/unload_123/part.parquet", None)]
+    #[case("s3://test:9000/results/unload_123/part.parquet", None)]
+    #[case("s3://test/results/unload_123/part.parquet?versionId=other", None)]
+    #[case("s3://test/results/unload_123/part.parquet#fragment", None)]
+    fn test_filter_cleanup_path(#[case] url: &str, #[case] expected: Option<&str>) {
         let scope = UnloadCleanupScope {
             bucket: "test".to_string(),
             prefix: "results/unload_123/".to_string(),
         };
-        let cases = [
-            (
-                "s3://test/results/unload_123/part.parquet",
-                Some("results/unload_123/part.parquet"),
-            ),
-            (
-                "s3://test/results/unload_123/nested/part.parquet",
-                Some("results/unload_123/nested/part.parquet"),
-            ),
-            (
-                "s3://test/results/unload_123/part%20one.parquet",
-                Some("results/unload_123/part one.parquet"),
-            ),
-            (
-                "s3://test/results/unload_123/nested%2Fpart.parquet",
-                Some("results/unload_123/nested/part.parquet"),
-            ),
-            (
-                "s3://test/results/unload_123/part%2520one.parquet",
-                Some("results/unload_123/part%20one.parquet"),
-            ),
-            ("s3://test/results/unload_123_other/part.parquet", None),
-            ("s3://test/results/unload_123", None),
-            ("s3://test/results/unload_123/", None),
-            ("s3://test/results/unload_123/nested/", None),
-            ("s3://test/results/other/part.parquet", None),
-            ("s3://other/results/unload_123/part.parquet", None),
-            ("https://test/results/unload_123/part.parquet", None),
-            ("not a URL", None),
-            ("s3://test/results/unload_123/../part.parquet", None),
-            ("s3://test/results/unload_123/%2e%2e/part.parquet", None),
-            (
-                "s3://test/results/unload_123/nested%2F..%2F..%2Fpart.parquet",
-                None,
-            ),
-            ("s3://user@test/results/unload_123/part.parquet", None),
-            ("s3://test:9000/results/unload_123/part.parquet", None),
-            (
-                "s3://test/results/unload_123/part.parquet?versionId=other",
-                None,
-            ),
-            ("s3://test/results/unload_123/part.parquet#fragment", None),
-        ];
-        for (url, expected) in cases {
-            let actual = filter_cleanup_path(url, &scope);
-            assert_eq!(actual.as_ref().map(Path::as_ref), expected, "{url}");
-        }
+        let actual = filter_cleanup_path(url, &scope);
+        assert_that!(actual.as_ref().map(Path::as_ref)).is_equal_to(expected);
+    }
+
+    #[test]
+    fn test_filter_cleanup_path_with_empty_scope() {
         let empty_scope = UnloadCleanupScope {
             bucket: "test".to_string(),
             prefix: String::new(),
         };
-        assert!(filter_cleanup_path("s3://test/part.parquet", &empty_scope).is_none());
+        assert_that!(filter_cleanup_path("s3://test/part.parquet", &empty_scope)).is_none();
     }
 
     fn to_parquet_bytes(batch: &RecordBatch) -> Bytes {
@@ -601,16 +597,19 @@ mod tests {
         .unwrap();
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(
-            batches[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .values(),
-            &[1, 2, 3]
-        );
+        assert_that!(batches)
+            .has_length(1)
+            .and()
+            .nth_element(0)
+            .extracting_ref("first column values", |b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .as_ref()
+            })
+            .contains_exactly([1, 2, 3]);
     }
 
     #[test]
@@ -658,7 +657,7 @@ mod tests {
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 5);
+        assert_that!(total_rows).is_equal_to(5);
     }
 
     #[test]
@@ -704,14 +703,18 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            reader.schema().field(0).data_type(),
-            &DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
-        );
+        assert_that!(reader.schema())
+            .extracting_ref("the data type of the first field", |s| {
+                s.field(0).data_type()
+            })
+            .is_equal_to(DataType::Timestamp(
+                arrow_schema::TimeUnit::Millisecond,
+                None,
+            ));
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 4);
+        assert_that!(total_rows).is_equal_to(4);
     }
 
     #[test]
@@ -736,9 +739,9 @@ mod tests {
             CancellationToken::new(),
         );
 
-        assert!(result.is_err());
-        let msg = format!("{:?}", result.err().unwrap());
-        assert!(msg.contains("manifest is empty"));
+        assert_that!(result.err().map(|e| e.message))
+            .single_element()
+            .contains("manifest is empty");
     }
 
     fn make_string_binary_batch() -> RecordBatch {
@@ -793,12 +796,16 @@ mod tests {
         .unwrap();
 
         // Schema must expose Utf8 and Binary — not Utf8View / BinaryView
-        assert_eq!(reader.schema().field(0).data_type(), &DataType::Utf8);
-        assert_eq!(reader.schema().field(1).data_type(), &DataType::Binary);
+        assert_that!(reader.schema())
+            .extracting_ref("data type of the first field", |s| s.field(0).data_type())
+            .is_equal_to(DataType::Utf8);
+        assert_that!(reader.schema())
+            .extracting_ref("data type of the second field", |s| s.field(1).data_type())
+            .is_equal_to(DataType::Binary);
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 2);
+        assert_that!(total_rows).is_equal_to(2);
     }
 
     /// Write a Parquet file with INT96 timestamps (the legacy format used by
@@ -892,22 +899,24 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            reader.schema().field(0).data_type(),
-            &DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
-        );
+        assert_that!(reader.schema())
+            .extracting_ref("data type of the first field", |s| s.field(0).data_type())
+            .is_equal_to(DataType::Timestamp(
+                arrow_schema::TimeUnit::Millisecond,
+                None,
+            ));
 
         let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-        assert_eq!(batches.len(), 1);
+        assert_that!(batches.len()).is_equal_to(1);
         let col = batches[0]
             .column(0)
             .as_any()
             .downcast_ref::<arrow_array::TimestampMillisecondArray>()
             .unwrap();
-        assert_eq!(col.len(), 3);
-        assert_eq!(col.value(0), year_1_ms);
-        assert_eq!(col.value(1), year_9999_ms);
-        assert_eq!(col.null_count(), 1);
+        assert_that!(col.len()).is_equal_to(3);
+        assert_that!(col.value(0)).is_equal_to(year_1_ms);
+        assert_that!(col.value(1)).is_equal_to(year_9999_ms);
+        assert_that!(col.null_count()).is_equal_to(1);
     }
 
     #[test]
@@ -955,18 +964,9 @@ mod tests {
         let results: Vec<_> = reader.collect();
 
         // There must be at least one cancellation error in the output.
-        let has_cancel_error = results.iter().any(|r| match r {
+        assert_that!(results).any_satisfies(|r| match r {
             Err(e) => format!("{e:?}").to_lowercase().contains("cancel"),
             Ok(_) => false,
         });
-        assert!(
-            has_cancel_error,
-            "expected a cancellation error; got {} results: {:?}",
-            results.len(),
-            results
-                .iter()
-                .map(|r| r.as_ref().map(|b| b.num_rows()).map_err(|e| format!("{e}")))
-                .collect::<Vec<_>>()
-        );
     }
 }

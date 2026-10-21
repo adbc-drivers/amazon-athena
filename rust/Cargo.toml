@@ -95,3 +95,4 @@ aws-sdk-s3 = { version = "1.127.0", default-features = false, features = [
 ] }
 aws-smithy-mocks = "0.3"
 rstest = "0.28"
+asserting = "0.17.0"

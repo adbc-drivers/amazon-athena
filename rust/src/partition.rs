@@ -34,7 +34,7 @@ pub(crate) enum FileType {
     Csv,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct PartitionDescriptor {
     pub location: String,
     pub file_type: FileType,
@@ -137,6 +137,7 @@ pub(crate) fn read_parquet_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asserting::prelude::*;
 
     #[test]
     fn test_round_trip_parquet() {
@@ -147,45 +148,47 @@ mod tests {
         };
         let bytes = desc.to_bytes();
         let decoded = PartitionDescriptor::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.location, desc.location);
-        assert_eq!(decoded.file_type, desc.file_type);
-        assert_eq!(decoded.query_id, desc.query_id);
+        assert_that!(decoded).is_equal_to(desc);
     }
 
     #[test]
     fn test_round_trip_csv() {
-        let desc = PartitionDescriptor {
+        let bytes = PartitionDescriptor {
             location: "s3://bucket/query.csv".to_string(),
             file_type: FileType::Csv,
             query_id: "def456".to_string(),
-        };
-        let bytes = desc.to_bytes();
+        }
+        .to_bytes();
         let decoded = PartitionDescriptor::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.file_type, FileType::Csv);
-        assert_eq!(decoded.query_id, "def456");
+        assert_that!(decoded)
+            .extracting_ref("file type", |d| &d.file_type)
+            .is_equal_to(FileType::Csv)
+            .and()
+            .extracting_ref("query ID", |d| &d.query_id)
+            .is_equal_to("def456");
     }
 
     #[test]
     fn test_from_bytes_invalid() {
         let result = PartitionDescriptor::from_bytes(b"not json");
-        assert!(result.is_err());
+        assert_that!(result).is_err();
     }
 
     #[test]
     fn test_file_type_serialized_as_snake_case() {
-        let desc = PartitionDescriptor {
+        let desc1 = PartitionDescriptor {
             location: "s3://b/f".to_string(),
             file_type: FileType::Parquet,
             query_id: "q".to_string(),
         };
-        let json = String::from_utf8(desc.to_bytes()).unwrap();
-        assert!(json.contains("\"parquet\""), "got: {json}");
         let desc2 = PartitionDescriptor {
             location: "s3://b/f".to_string(),
             file_type: FileType::Csv,
             query_id: "q".to_string(),
         };
+        let json1 = String::from_utf8(desc1.to_bytes()).unwrap();
         let json2 = String::from_utf8(desc2.to_bytes()).unwrap();
-        assert!(json2.contains("\"csv\""), "got: {json2}");
+        assert_that!(json1).contains("\"parquet\"");
+        assert_that!(json2).contains("\"csv\"");
     }
 }
