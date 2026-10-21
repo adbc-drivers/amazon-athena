@@ -212,14 +212,11 @@ impl AthenaDatabase {
         )?;
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
-            builder = builder.app_name(
-                aws_config::AppName::new(format!(
-                    "ColumnarAdbcDriverAthena{}",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .map_err(|e| {
+            builder = builder.framework_metadata(
+                aws_config::FrameworkMetadata::new("AthenaADBC", Some(env!("CARGO_PKG_VERSION")))
+                    .map_err(|e| {
                     ErrorHelper::internal(driverbase::location!())
-                        .context("set application name")
+                        .context("set framework metadata")
                         .message(e.to_string())
                         .to_adbc()
                 })?,
@@ -543,6 +540,24 @@ mod tests {
     use googletest::prelude::*;
     use rstest::*;
 
+    #[fixture]
+    fn configured_db() -> AthenaDatabase {
+        let mut db = AthenaDatabase::default();
+        for (key, value) in [
+            ("athena.aws.region", "us-east-1"),
+            ("athena.auth_type", "access_key"),
+            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
+            ("athena.aws.secret_access_key", "secret"),
+        ] {
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+        }
+        db
+    }
+
     mod set_work_group_option {
         use super::*;
 
@@ -705,24 +720,6 @@ mod tests {
     mod set_athena_endpoint_option {
         use super::*;
 
-        #[fixture]
-        fn configured_db() -> AthenaDatabase {
-            let mut db = AthenaDatabase::default();
-            for (key, value) in [
-                ("athena.aws.region", "us-east-1"),
-                ("athena.auth_type", "access_key"),
-                ("athena.aws.access_key_id", "AKIDEXAMPLE"),
-                ("athena.aws.secret_access_key", "secret"),
-            ] {
-                db.set_option(
-                    OptionDatabase::Other(key.to_string()),
-                    OptionValue::String(value.to_string()),
-                )
-                .unwrap();
-            }
-            db
-        }
-
         #[test]
         fn test_has_no_initial_endpoint() {
             let db = AthenaDatabase::default();
@@ -868,6 +865,25 @@ mod tests {
                     each(not(contains_substring("localhost:1234")))
                 ]
             );
+        }
+    }
+
+    mod connecting {
+        use super::*;
+
+        #[rstest]
+        fn test_user_agent(configured_db: AthenaDatabase) {
+            let (http_client, rx) = capture_request(None);
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+            let _ = configured_db.create_connection(vec![], builder);
+
+            let request = rx.expect_request();
+            let user_agent = request
+                .headers()
+                .get("User-Agent")
+                .expect("User-Agent header to be set");
+            assert_that!(user_agent, contains_regex(r"lib/AthenaADBC/\d+\.\d+\.\d+"));
         }
     }
 }
