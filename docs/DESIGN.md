@@ -449,7 +449,7 @@ Athena does not expose `DESCRIBE OUTPUT` or `EXPLAIN` returning column types wit
 SELECT * FROM (<user_query>) AS _adbc_schema_probe LIMIT 0
 ```
 
-This returns an empty result set with full column metadata at minimal cost (no data scanned). Used for `AdbcStatementExecuteSchema`.
+This returns an empty result set with full column metadata at minimal cost (no data scanned in testing). Used for `AdbcStatementExecuteSchema`.
 
 The wrapped query is a real Athena query: it takes a round trip, counts toward query quotas, always reads metadata via `GetQueryResults` (also in `unload_parquet` mode), and never uses result reuse.
 
@@ -457,9 +457,15 @@ Handling by statement type (`schema_probe_query` in `sql_text.rs`, keyed on the 
 - `SELECT`, `WITH`, `VALUES`, `TABLE`, `USING`: wrapped as above
 - `SHOW`, `EXPLAIN`, `DESCRIBE`, `DESC`: run as written (cannot be nested in `FROM`)
 - DDL, DML, `UNLOAD` and other update-count statements: empty schema, no query run
-- `EXECUTE`, `EXPLAIN ANALYZE`, anything else: `NOT_IMPLEMENTED`; empty text: `INVALID_ARGUMENT`
+- `EXECUTE`, `EXPLAIN ANALYZE`, any other leading keyword: `NOT_IMPLEMENTED`; empty, comment-only or keyword-less text (e.g. `1 + 1`): `INVALID_ARGUMENT`
 
-Known differences from `execute()`: nested types (`ARRAY`, `MAP`, `ROW`) are `Utf8` because `ColumnInfo` carries only the type name; Athena reports `FLOAT` as `real` under `LIMIT 0`, which the driver folds back to `FLOAT`; bound parameters are ignored.
+Known differences from `execute()`:
+- in `unload_parquet` mode, nested types (`ARRAY`, `MAP`, `ROW`) are `Utf8` because `ColumnInfo` carries only the type name, while the Parquet path yields `List`/`Map`/`Struct`
+- Athena reports table-backed `FLOAT` columns as `real` under `LIMIT 0`; the driver folds it back to `FLOAT`
+- in `unload_parquet` mode, `TIME` and `TIMESTAMP WITH TIME ZONE` queries succeed in `execute_schema` but fail in `execute()` because UNLOAD rejects those types
+- `INSERT` reports a `rows` BIGINT column through `execute()`; the probe returns an empty schema
+
+Bound parameters are not sent on either path; a `?` placeholder fails in Athena (`INVALID_PARAMETER_USAGE`). Statement routing and the `real` fold are verified against Athena engine v3.
 
 ### Prepared Statements
 

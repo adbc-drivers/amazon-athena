@@ -27,7 +27,7 @@ fn split_leading_keyword(sql: &str) -> (String, &str) {
     let head = loop {
         let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
         rest = if let Some(after) = trimmed.strip_prefix("--") {
-            after.find('\n').map_or("", |i| &after[i..])
+            after.find(['\r', '\n']).map_or("", |i| &after[i..])
         } else if let Some(after) = trimmed.strip_prefix("/*") {
             after.find("*/").map_or("", |i| &after[i + 2..])
         } else {
@@ -161,6 +161,30 @@ mod tests {
     }
 
     #[test]
+    fn test_schema_probe_ends_line_comments_at_carriage_returns() {
+        assert_eq!(
+            error_status("EXPLAIN -- c\rANALYZE SELECT 1"),
+            Some(Status::NotImplemented)
+        );
+        assert_eq!(
+            error_status("EXPLAIN -- c\r\nANALYZE SELECT 1"),
+            Some(Status::NotImplemented)
+        );
+        assert_eq!(
+            schema_probe_query("-- c\rSELECT 1"),
+            wrapped("-- c\rSELECT 1")
+        );
+        assert_eq!(
+            schema_probe_query("-- c\r\nSELECT 1"),
+            wrapped("-- c\r\nSELECT 1")
+        );
+        assert_eq!(
+            schema_probe_query("SELECT 1 -- c\r"),
+            wrapped("SELECT 1 -- c")
+        );
+    }
+
+    #[test]
     fn test_every_select_routed_query_has_a_schema_probe() {
         for query in [
             "SELECT 1",
@@ -193,6 +217,7 @@ mod tests {
             "execute p",
             "EXPLAIN ANALYZE SELECT 1",
             "explain /* c */ analyze insert into t select 1",
+            "EXPLAIN /* a /* b */ ANALYZE SELECT 1 -- */",
         ] {
             assert_eq!(error_status(query), Some(Status::NotImplemented), "{query}");
         }
