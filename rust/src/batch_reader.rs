@@ -368,7 +368,7 @@ fn canonical_type_name(col: &aws_sdk_athena::types::ColumnInfo) -> String {
 
 /// Convert a slice of Athena `ColumnInfo` into an Arrow `Schema`.
 /// This is the same type mapping used by [`AthenaBatchReader`].
-pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo]) -> Arc<Schema> {
+fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo]) -> Arc<Schema> {
     let fields: Vec<Field> = columns
         .iter()
         .map(|col| {
@@ -402,7 +402,12 @@ pub(crate) fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo
     Arc::new(Schema::new(fields))
 }
 
-pub(crate) async fn fetch_result_set_metadata(
+pub(crate) async fn fetch_result_set_schema(client: &Client, query_id: &str) -> Result<SchemaRef> {
+    let metadata = fetch_result_set_metadata(client, query_id).await?;
+    Ok(column_info_to_schema(metadata.column_info()))
+}
+
+async fn fetch_result_set_metadata(
     client: &Client,
     query_id: &str,
 ) -> Result<aws_sdk_athena::types::ResultSetMetadata> {

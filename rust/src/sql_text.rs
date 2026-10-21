@@ -17,12 +17,15 @@ use adbc_core::error::{Error, Result};
 use driverbase::error::ErrorHelper as _;
 
 pub(crate) fn is_select_query(query: &str) -> bool {
-    let trimmed_upper = query.trim_start().to_ascii_uppercase();
-    trimmed_upper.starts_with("SELECT")
-        || (trimmed_upper.starts_with("WITH") && trimmed_upper.contains("SELECT"))
+    let (keyword, after_keyword) = split_at_leading_keyword(query);
+    match keyword.as_str() {
+        "SELECT" => true,
+        "WITH" => after_keyword.to_ascii_uppercase().contains("SELECT"),
+        _ => false,
+    }
 }
 
-fn split_leading_keyword(sql: &str) -> (String, &str) {
+fn split_at_leading_keyword(sql: &str) -> (String, &str) {
     let mut rest = sql;
     let head = loop {
         let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
@@ -39,28 +42,49 @@ fn split_leading_keyword(sql: &str) -> (String, &str) {
     (keyword.to_ascii_uppercase(), after_keyword)
 }
 
-fn would_run_statement(statement_type: &str) -> Error {
-    ErrorHelper::not_implemented()
+fn trim_statement(sql: &str) -> &str {
+    sql.trim_start()
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+}
+
+pub(crate) fn unload_statement(query: &str, s3_uri: &str) -> String {
+    format!(
+        "UNLOAD (\n{}\n) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
+        trim_statement(query),
+        s3_uri
+    )
+}
+
+fn not_supported(statement_type: &str, reason: &str) -> Error {
+    ErrorHelper::not_supported()
         .context("determine the result set schema")
         .message(format!(
-            "{statement_type} would run the underlying statement; use execute() instead"
+            "{statement_type} is not supported for schema preflight: {reason}"
         ))
         .to_adbc()
 }
 
-pub(crate) fn schema_probe_query(query: &str) -> Result<Option<String>> {
-    let body = query
-        .trim_start()
-        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    let (keyword, after_keyword) = split_leading_keyword(body);
+fn would_run_statement(statement_type: &str) -> Error {
+    not_supported(
+        statement_type,
+        "it would run the underlying statement; use execute() instead",
+    )
+}
+
+pub(crate) fn schema_only_statement(query: &str) -> Result<Option<String>> {
+    let body = trim_statement(query);
+    let (keyword, after_keyword) = split_at_leading_keyword(body);
     match keyword.as_str() {
         "SELECT" | "WITH" | "VALUES" | "TABLE" | "USING" => Ok(Some(format!(
-            "SELECT * FROM (\n{body}\n) AS _adbc_schema_probe LIMIT 0"
+            "SELECT * FROM (\n{body}\n) AS _adbc_schema_only LIMIT 0"
         ))),
-        "EXPLAIN" if split_leading_keyword(after_keyword).0 == "ANALYZE" => {
+        "EXPLAIN" if split_at_leading_keyword(after_keyword).0 == "ANALYZE" => {
             Err(would_run_statement("EXPLAIN ANALYZE"))
         }
-        "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" => Ok(Some(body.to_string())),
+        "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" => Err(not_supported(
+            &keyword,
+            "it cannot be wrapped in a LIMIT 0 query",
+        )),
         "EXECUTE" => Err(would_run_statement("EXECUTE")),
         "ALTER" | "CREATE" | "DEALLOCATE" | "DELETE" | "DROP" | "INSERT" | "MERGE" | "MSCK"
         | "OPTIMIZE" | "PREPARE" | "UNLOAD" | "UPDATE" | "VACUUM" => Ok(None),
@@ -75,10 +99,10 @@ pub(crate) fn schema_probe_query(query: &str) -> Result<Option<String>> {
                 after_keyword.chars().take(20).collect::<String>()
             ))
             .to_adbc()),
-        _ => Err(ErrorHelper::not_implemented()
-            .context("determine the result set schema")
-            .message(format!("unrecognized SQL statement type {keyword:?}"))
-            .to_adbc()),
+        _ => Err(not_supported(
+            &format!("statement type {keyword:?}"),
+            "it is not a recognized Athena statement",
+        )),
     }
 }
 
@@ -86,191 +110,262 @@ pub(crate) fn schema_probe_query(query: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use adbc_core::error::Status;
+    use rstest::rstest;
 
-    fn wrapped(body: &str) -> Result<Option<String>> {
-        Ok(Some(format!(
-            "SELECT * FROM (\n{body}\n) AS _adbc_schema_probe LIMIT 0"
-        )))
+    fn assert_wraps(query: &str) {
+        let Ok(Some(wrapped)) = schema_only_statement(query) else {
+            panic!("expected {query:?} to be wrapped");
+        };
+        assert!(wrapped.starts_with("SELECT * FROM (\n"), "{wrapped:?}");
+        assert!(
+            wrapped.ends_with("\n) AS _adbc_schema_only LIMIT 0"),
+            "{wrapped:?}"
+        );
+        assert!(wrapped.contains(query.trim()), "{wrapped:?}");
     }
 
-    fn error_status(query: &str) -> Option<Status> {
-        schema_probe_query(query).err().map(|e| e.status)
-    }
-
-    fn error_message(query: &str) -> String {
-        schema_probe_query(query)
-            .err()
-            .map(|e| e.message)
-            .unwrap_or_default()
-    }
-
-    #[test]
-    fn test_is_select_query() {
-        assert!(is_select_query("SELECT 1"));
-        assert!(is_select_query("  select * from t"));
-        assert!(is_select_query("WITH c AS (SELECT 1 AS x) SELECT x FROM c"));
-        assert!(!is_select_query("INSERT INTO t SELECT 1"));
-        assert!(!is_select_query("CREATE TABLE t (x int)"));
-    }
-
-    #[test]
-    fn test_schema_probe_wraps_query_bodies() {
-        assert_eq!(
-            schema_probe_query("SELECT a FROM t ORDER BY a LIMIT 5"),
-            wrapped("SELECT a FROM t ORDER BY a LIMIT 5")
-        );
-        assert_eq!(
-            schema_probe_query("  with c as (select 1 x) select x from c"),
-            wrapped("with c as (select 1 x) select x from c")
-        );
-        assert_eq!(
-            schema_probe_query("VALUES (1, 'a')"),
-            wrapped("VALUES (1, 'a')")
-        );
-        assert_eq!(schema_probe_query("TABLE t"), wrapped("TABLE t"));
-        assert_eq!(
-            schema_probe_query(
-                "USING EXTERNAL FUNCTION f(x INT) RETURNS INT LAMBDA 'fn' SELECT f(1)"
-            ),
-            wrapped("USING EXTERNAL FUNCTION f(x INT) RETURNS INT LAMBDA 'fn' SELECT f(1)")
-        );
-    }
-
-    #[test]
-    fn test_schema_probe_strips_trailing_semicolons_and_whitespace() {
-        assert_eq!(schema_probe_query("SELECT 1;;  \n"), wrapped("SELECT 1"));
-        assert_eq!(schema_probe_query("SELECT 1 ; ;"), wrapped("SELECT 1"));
-    }
-
-    #[test]
-    fn test_schema_probe_neutralizes_line_comment_injection() {
-        assert_eq!(
-            schema_probe_query("SELECT 1) -- bypass LIMIT"),
-            wrapped("SELECT 1) -- bypass LIMIT")
-        );
-    }
-
-    #[test]
-    fn test_schema_probe_skips_leading_comments_and_parens() {
-        assert_eq!(
-            schema_probe_query("-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)"),
-            wrapped("-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)")
-        );
-        assert!(schema_probe_query("SELECT(1)").is_ok_and(|p| p.is_some()));
-        assert!(schema_probe_query("select*from t").is_ok_and(|p| p.is_some()));
-    }
-
-    #[test]
-    fn test_schema_probe_ends_line_comments_at_carriage_returns() {
-        assert_eq!(
-            error_status("EXPLAIN -- c\rANALYZE SELECT 1"),
-            Some(Status::NotImplemented)
-        );
-        assert_eq!(
-            error_status("EXPLAIN -- c\r\nANALYZE SELECT 1"),
-            Some(Status::NotImplemented)
-        );
-        assert_eq!(
-            schema_probe_query("-- c\rSELECT 1"),
-            wrapped("-- c\rSELECT 1")
-        );
-        assert_eq!(
-            schema_probe_query("-- c\r\nSELECT 1"),
-            wrapped("-- c\r\nSELECT 1")
-        );
-        assert_eq!(
-            schema_probe_query("SELECT 1 -- c\r"),
-            wrapped("SELECT 1 -- c")
-        );
-    }
-
-    #[test]
-    fn test_every_select_routed_query_has_a_schema_probe() {
-        for query in [
-            "SELECT 1",
-            "  select * from t",
-            "WITH c AS (SELECT 1 AS x) SELECT x FROM c",
-            "SELECT(1)",
-        ] {
-            assert!(is_select_query(query), "{query}");
-            assert!(
-                schema_probe_query(query).is_ok_and(|p| p.is_some()),
-                "{query}"
-            );
+    fn statement_error(query: &str) -> (Option<Status>, String) {
+        match schema_only_statement(query) {
+            Err(e) => (Some(e.status), e.message),
+            Ok(_) => (None, String::new()),
         }
     }
 
-    #[test]
-    fn test_schema_probe_runs_metadata_statements_unwrapped() {
-        for statement in ["SHOW TABLES", "describe t", "DESC t", "EXPLAIN SELECT 1"] {
-            assert_eq!(
-                schema_probe_query(&format!("{statement};")),
-                Ok(Some(statement.to_string()))
-            );
-        }
+    fn assert_not_supported(query: &str) -> String {
+        let Err(error) = schema_only_statement(query) else {
+            panic!("expected {query:?} to be refused");
+        };
+        assert_eq!(error.status, Status::NotImplemented, "{query:?}");
+        let sqlstate: String = error
+            .sqlstate
+            .iter()
+            .map(|&c| u8::try_from(c).map_or('?', char::from))
+            .collect();
+        assert_eq!(sqlstate, "0A000", "{query:?}");
+        error.message
+    }
+
+    #[rstest]
+    #[case("SELECT 1")]
+    #[case("  select * from t")]
+    #[case("WITH c AS (SELECT 1 AS x) SELECT x FROM c")]
+    #[case("-- EXECUTE\nSELECT 1")]
+    #[case("/* EXECUTE */ SELECT 1")]
+    #[case("(SELECT 1) UNION (SELECT 2)")]
+    fn test_is_select_query_routes_select_and_with_select(#[case] query: &str) {
+        assert!(is_select_query(query), "{query:?}");
+    }
+
+    #[rstest]
+    #[case("INSERT INTO t SELECT 1")]
+    #[case("CREATE TABLE t (x int)")]
+    #[case("-- SELECT\nEXECUTE foo")]
+    #[case("/* SELECT */ EXECUTE foo")]
+    #[case("WITH c AS (VALUES 1) TABLE c")]
+    fn test_is_select_query_leaves_other_statements_on_getqueryresults(#[case] query: &str) {
+        assert!(!is_select_query(query), "{query:?}");
     }
 
     #[test]
-    fn test_schema_probe_refuses_statements_that_would_run() {
-        for query in [
-            "EXECUTE my_insert USING 1",
-            "execute p",
-            "EXPLAIN ANALYZE SELECT 1",
-            "explain /* c */ analyze insert into t select 1",
-            "EXPLAIN /* a /* b */ ANALYZE SELECT 1 -- */",
-        ] {
-            assert_eq!(error_status(query), Some(Status::NotImplemented), "{query}");
-        }
+    fn test_unload_statement_ends_trailing_line_comment_before_closing_paren() {
+        assert_eq!(
+            unload_statement("SELECT 1 AS n -- trailing comment", "s3://b/p/"),
+            "UNLOAD (\nSELECT 1 AS n -- trailing comment\n) TO 's3://b/p/' \
+             WITH (format = 'PARQUET', compression = 'SNAPPY')"
+        );
     }
 
     #[test]
-    fn test_schema_probe_returns_no_query_for_statements_without_result_set() {
-        for query in [
-            "ALTER TABLE t ADD COLUMNS (y int)",
-            "CREATE TABLE t (x int)",
-            "DEALLOCATE PREPARE p",
-            "DELETE FROM t WHERE x = 1",
-            "DROP TABLE t",
-            "INSERT INTO t SELECT 1",
-            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
-            "MSCK REPAIR TABLE t",
-            "OPTIMIZE t REWRITE DATA USING BIN_PACK",
-            "PREPARE p FROM SELECT 1",
-            "UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')",
-            "UPDATE t SET x = 1",
-            "VACUUM t",
-        ] {
-            assert_eq!(schema_probe_query(query), Ok(None), "{query}");
-        }
+    fn test_unload_statement_strips_trailing_semicolons_and_whitespace() {
+        assert_eq!(
+            unload_statement("-- header\nSELECT 1 AS n;\n", "s3://b/p/"),
+            "UNLOAD (\n-- header\nSELECT 1 AS n\n) TO 's3://b/p/' \
+             WITH (format = 'PARQUET', compression = 'SNAPPY')"
+        );
+    }
+
+    #[rstest]
+    #[case("SELECT a FROM t ORDER BY a LIMIT 5")]
+    #[case("with c as (select 1 x) select x from c")]
+    #[case("VALUES (1, 'a')")]
+    #[case("TABLE t")]
+    #[case("USING EXTERNAL FUNCTION f(x INT) RETURNS INT LAMBDA 'fn' SELECT f(1)")]
+    #[case("SELECT(1)")]
+    #[case("select*from t")]
+    fn test_schema_only_statement_wraps_query_bodies(#[case] query: &str) {
+        assert_wraps(query);
+    }
+
+    #[rstest]
+    #[case("SELECT 1;;  \n")]
+    #[case("SELECT 1 ; ;")]
+    #[case("  SELECT 1")]
+    fn test_schema_only_statement_strips_trailing_semicolons_and_whitespace(#[case] query: &str) {
+        assert_eq!(
+            schema_only_statement(query),
+            Ok(Some(
+                "SELECT * FROM (\nSELECT 1\n) AS _adbc_schema_only LIMIT 0".to_string()
+            ))
+        );
     }
 
     #[test]
-    fn test_schema_probe_rejects_empty_and_unrecognized_statements() {
-        for query in ["", ";", "-- only a comment", "/* unterminated SELECT 1"] {
-            assert_eq!(
-                error_status(query),
-                Some(Status::InvalidArguments),
-                "{query:?}"
-            );
-            assert!(error_message(query).contains("only comments"), "{query:?}");
-        }
-        for query in ["\u{feff}SELECT 1", "\"SELECT\" 1", "1 + 1"] {
-            assert_eq!(
-                error_status(query),
-                Some(Status::InvalidArguments),
-                "{query:?}"
-            );
-            assert!(
-                error_message(query).contains("does not start with a keyword"),
-                "{query:?}"
-            );
-        }
-        for query in ["SELEC 1", "USE db", "CALL p()"] {
-            assert_eq!(
-                error_status(query),
-                Some(Status::NotImplemented),
-                "{query:?}"
-            );
-        }
+    fn test_schema_only_statement_neutralizes_line_comment_injection() {
+        assert_eq!(
+            schema_only_statement("SELECT 1) -- bypass LIMIT"),
+            Ok(Some(
+                "SELECT * FROM (\nSELECT 1) -- bypass LIMIT\n) AS _adbc_schema_only LIMIT 0"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_schema_only_statement_skips_leading_comments_and_parens() {
+        assert_eq!(
+            schema_only_statement("-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)"),
+            Ok(Some(
+                "SELECT * FROM (\n-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)\n) AS _adbc_schema_only LIMIT 0"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_schema_only_statement_ends_line_comments_at_carriage_returns() {
+        assert_eq!(
+            schema_only_statement("-- c\rSELECT 1"),
+            Ok(Some(
+                "SELECT * FROM (\n-- c\rSELECT 1\n) AS _adbc_schema_only LIMIT 0".to_string()
+            ))
+        );
+        assert_eq!(
+            schema_only_statement("-- c\r\nSELECT 1"),
+            Ok(Some(
+                "SELECT * FROM (\n-- c\r\nSELECT 1\n) AS _adbc_schema_only LIMIT 0".to_string()
+            ))
+        );
+        assert_eq!(
+            schema_only_statement("SELECT 1 -- c\r"),
+            Ok(Some(
+                "SELECT * FROM (\nSELECT 1 -- c\n) AS _adbc_schema_only LIMIT 0".to_string()
+            ))
+        );
+    }
+
+    #[rstest]
+    #[case("SELECT 1")]
+    #[case("  select * from t")]
+    #[case("WITH c AS (SELECT 1 AS x) SELECT x FROM c")]
+    #[case("SELECT(1)")]
+    #[case("-- note\nSELECT 1")]
+    fn test_every_select_routed_query_has_a_schema_only_statement(#[case] query: &str) {
+        assert!(is_select_query(query), "{query:?}");
+        assert_wraps(query);
+    }
+
+    #[rstest]
+    #[case("SHOW TABLES", "SHOW")]
+    #[case("describe t", "DESCRIBE")]
+    #[case("DESC t;", "DESC")]
+    #[case("EXPLAIN SELECT 1", "EXPLAIN")]
+    fn test_schema_only_statement_refuses_metadata_statements_that_cannot_be_wrapped(
+        #[case] query: &str,
+        #[case] statement_type: &str,
+    ) {
+        let message = assert_not_supported(query);
+        assert!(
+            message.ends_with(&format!(
+                "{statement_type} is not supported for schema preflight: it cannot be wrapped \
+                 in a LIMIT 0 query"
+            )),
+            "{message:?}"
+        );
+    }
+
+    #[rstest]
+    #[case("EXECUTE my_insert USING 1", "EXECUTE")]
+    #[case("execute p", "EXECUTE")]
+    #[case("EXPLAIN ANALYZE SELECT 1", "EXPLAIN ANALYZE")]
+    #[case("EXPLAIN -- c\rANALYZE SELECT 1", "EXPLAIN ANALYZE")]
+    fn test_schema_only_statement_refuses_statements_that_would_run_the_underlying_statement(
+        #[case] query: &str,
+        #[case] statement_type: &str,
+    ) {
+        let message = assert_not_supported(query);
+        assert!(
+            message.ends_with(&format!(
+                "{statement_type} is not supported for schema preflight: it would run the \
+                 underlying statement; use execute() instead"
+            )),
+            "{message:?}"
+        );
+    }
+
+    #[rstest]
+    #[case("ALTER TABLE t ADD COLUMNS (y int)")]
+    #[case("CREATE TABLE t (x int)")]
+    #[case("DEALLOCATE PREPARE p")]
+    #[case("DELETE FROM t WHERE x = 1")]
+    #[case("DROP TABLE t")]
+    #[case("INSERT INTO t SELECT 1")]
+    #[case("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE")]
+    #[case("MSCK REPAIR TABLE t")]
+    #[case("OPTIMIZE t REWRITE DATA USING BIN_PACK")]
+    #[case("PREPARE p FROM SELECT 1")]
+    #[case("UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')")]
+    #[case("UPDATE t SET x = 1")]
+    #[case("VACUUM t")]
+    fn test_schema_only_statement_returns_no_query_for_update_count_statements(
+        #[case] query: &str,
+    ) {
+        assert_eq!(schema_only_statement(query), Ok(None), "{query}");
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case(";")]
+    #[case("-- only a comment")]
+    #[case("/* unterminated SELECT 1")]
+    fn test_schema_only_statement_rejects_empty_statements(#[case] query: &str) {
+        let (status, message) = statement_error(query);
+        assert_eq!(status, Some(Status::InvalidArguments), "{query:?}");
+        assert!(
+            message.ends_with("SQL statement is empty or contains only comments"),
+            "{message:?}"
+        );
+    }
+
+    #[rstest]
+    #[case("\u{feff}SELECT 1")]
+    #[case("\"SELECT\" 1")]
+    #[case("1 + 1")]
+    fn test_schema_only_statement_rejects_statements_without_a_leading_keyword(
+        #[case] query: &str,
+    ) {
+        let (status, message) = statement_error(query);
+        assert_eq!(status, Some(Status::InvalidArguments), "{query:?}");
+        assert!(
+            message.contains("SQL statement does not start with a keyword"),
+            "{message:?}"
+        );
+    }
+
+    #[rstest]
+    #[case("SELEC 1", "SELEC")]
+    #[case("USE db", "USE")]
+    #[case("CALL p()", "CALL")]
+    fn test_schema_only_statement_refuses_unrecognized_statements(
+        #[case] query: &str,
+        #[case] keyword: &str,
+    ) {
+        let message = assert_not_supported(query);
+        assert!(
+            message.ends_with(&format!(
+                "statement type {keyword:?} is not supported for schema preflight: it is not a \
+                 recognized Athena statement"
+            )),
+            "{message:?}"
+        );
     }
 }

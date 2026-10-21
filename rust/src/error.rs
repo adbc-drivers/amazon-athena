@@ -18,6 +18,7 @@ use aws_smithy_json::deserialize::error::DeserializeError;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::error::display::DisplayErrorContext;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
+use std::os::raw::c_char;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ErrorHelper {}
@@ -27,6 +28,13 @@ impl driverbase::error::ErrorHelper for ErrorHelper {
 }
 
 impl ErrorHelper {
+    pub(crate) fn not_supported() -> driverbase::error::Error<Self> {
+        use driverbase::error::ErrorHelper as EH;
+
+        let feature_not_supported = b"0A000".map(|byte| byte as c_char);
+        <Self as EH>::not_implemented().sqlstate(feature_not_supported)
+    }
+
     /// Convert a failed query execution status into a driver error.
     /// Add the call site's context and location to the result.
     pub(crate) fn from_query_execution_status(

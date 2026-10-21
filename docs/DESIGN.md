@@ -30,7 +30,7 @@
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
-| `sql_text.rs` | SQL text classification: `is_select_query` (UNLOAD routing) and `schema_probe_query` (the `LIMIT 0` probe behind `execute_schema`) |
+| `sql_text.rs` | SQL text handling: `is_select_query` (UNLOAD routing), `unload_statement` (the UNLOAD wrapper) and `schema_only_statement` (the `LIMIT 0` wrapper behind `execute_schema`) |
 
 All modules are private (`mod`, not `pub mod`). Only `AthenaDriver` is `pub`;
 everything else is `pub(crate)` at most.
@@ -446,24 +446,28 @@ table types in use; these are the values reported by `GetTableMetadata` /
 Athena does not expose `DESCRIBE OUTPUT` or `EXPLAIN` returning column types without execution. The driver approximates this by executing:
 
 ```sql
-SELECT * FROM (<user_query>) AS _adbc_schema_probe LIMIT 0
+SELECT * FROM (<user_query>) AS _adbc_schema_only LIMIT 0
 ```
 
-This returns an empty result set with full column metadata at minimal cost (no data scanned in testing). Used for `AdbcStatementExecuteSchema`.
+This returns an empty result set with full column metadata. Used for `AdbcStatementExecuteSchema`.
 
-The wrapped query is a real Athena query: it takes a round trip, counts toward query quotas, always reads metadata via `GetQueryResults` (also in `unload_parquet` mode), and never uses result reuse.
+`execute_schema` runs a query. It counts toward query quotas and is eligible for billing. It always reads metadata via `GetQueryResults`, also in `unload_parquet` mode, and never uses result reuse.
 
-Handling by statement type (`schema_probe_query` in `sql_text.rs`, keyed on the first keyword after comments and parentheses):
+Handling by statement type (`schema_only_statement` in `sql_text.rs`, keyed on the first keyword after comments and parentheses):
 - `SELECT`, `WITH`, `VALUES`, `TABLE`, `USING`: wrapped as above
-- `SHOW`, `EXPLAIN`, `DESCRIBE`, `DESC`: run as written (cannot be nested in `FROM`)
-- DDL, DML, `UNLOAD` and other update-count statements: empty schema, no query run
-- `EXECUTE`, `EXPLAIN ANALYZE`, any other leading keyword: `NOT_IMPLEMENTED`; empty, comment-only or keyword-less text (e.g. `1 + 1`): `INVALID_ARGUMENT`
+- update-count statements (`INSERT`, `CREATE TABLE AS`, `ALTER TABLE`, `DROP`, ...): empty schema, no query run
+- `SHOW`, `EXPLAIN`, `DESCRIBE`, `DESC`: not supported; they cannot be nested in `FROM`, and engine v3 returns incorrect metadata for them
+- `EXECUTE`, `EXPLAIN ANALYZE`: not supported; they would run the underlying statement
+- any other leading keyword: not supported
+- empty, comment-only or keyword-less text: `INVALID_ARGUMENT`
+
+Not-supported cases are reported as `NOT_IMPLEMENTED` with SQLSTATE `0A000`, since ADBC has no separate not-supported status.
 
 Known differences from `execute()`:
-- in `unload_parquet` mode, nested types (`ARRAY`, `MAP`, `ROW`) are `Utf8` because `ColumnInfo` carries only the type name, while the Parquet path yields `List`/`Map`/`Struct`
+- in `unload_parquet` mode, nested types (`ARRAY`, `MAP`, `ROW`) are `Utf8`, because `ColumnInfo` carries only the type name; the Parquet path yields `List`/`Map`/`Struct`
 - Athena reports table-backed `FLOAT` columns as `real` under `LIMIT 0`; the driver folds it back to `FLOAT`
-- in `unload_parquet` mode, `TIME` and `TIMESTAMP WITH TIME ZONE` queries succeed in `execute_schema` but fail in `execute()` because UNLOAD rejects those types
-- `INSERT` reports a `rows` BIGINT column through `execute()`; the probe returns an empty schema
+- in `unload_parquet` mode, `TIME` and `TIMESTAMP WITH TIME ZONE` queries succeed in `execute_schema` but fail in `execute()`, because UNLOAD rejects those types
+- `INSERT` reports a `rows` BIGINT column through `execute()`; `execute_schema` returns an empty schema
 
 Bound parameters are not sent on either path; a `?` placeholder fails in Athena (`INVALID_PARAMETER_USAGE`). Statement routing and the `real` fold are verified against Athena engine v3.
 

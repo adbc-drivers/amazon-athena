@@ -83,3 +83,6 @@ debug = true
 # performance of exception handling might be affected" but this isn't a big
 # deal
 linker_messages = "allow"
+
+[dev-dependencies]
+rstest = "0.28"

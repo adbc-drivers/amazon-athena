@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use crate::backoff::Backoff;
-use crate::batch_reader::{AthenaBatchReader, column_info_to_schema, fetch_result_set_metadata};
+use crate::batch_reader::{AthenaBatchReader, fetch_result_set_schema};
 use crate::error::ErrorHelper;
 use crate::parquet_reader::{AthenaParquetReader, UnloadCleanupScope};
 use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
-use crate::sql_text::{is_select_query, schema_probe_query};
+use crate::sql_text::{is_select_query, schema_only_statement, unload_statement};
 use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::{Result, Status};
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -285,15 +285,17 @@ impl AthenaStatement {
         ))
     }
 
-    fn fetch_query_schema(&self, query_id: &str) -> Result<Schema> {
-        let metadata = self
-            .state
-            .rt
-            .handle()
-            .block_on(fetch_result_set_metadata(&self.state.client, query_id))?;
-        Ok(column_info_to_schema(metadata.column_info())
-            .as_ref()
-            .clone())
+    fn run_query_and_fetch_schema(
+        &self,
+        query: &str,
+        reuse_results: bool,
+    ) -> Result<(QueryResult, Schema)> {
+        let result = self.run_query(query, reuse_results)?;
+        let schema = self.state.rt.handle().block_on(fetch_result_set_schema(
+            &self.state.client,
+            &result.query_id,
+        ))?;
+        Ok((result, schema.as_ref().clone()))
     }
 
     fn execute_unload(&self, query: &str) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
@@ -314,10 +316,7 @@ impl AthenaStatement {
         let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
         let unload_s3_uri = format!("s3://{}/{}", bucket, unload_prefix);
 
-        let unload_sql = format!(
-            "UNLOAD ({}) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
-            query, unload_s3_uri
-        );
+        let unload_sql = unload_statement(query, &unload_s3_uri);
 
         let result = self.run_query(&unload_sql, self.state.reuse_results)?;
 
@@ -584,10 +583,7 @@ impl AthenaStatement {
         let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
         let unload_s3_uri = format!("s3://{}/{}", bucket, unload_prefix);
 
-        let unload_sql = format!(
-            "UNLOAD ({}) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
-            query, unload_s3_uri
-        );
+        let unload_sql = unload_statement(query, &unload_s3_uri);
 
         let result = self.run_query(&unload_sql, self.state.reuse_results)?;
 
@@ -671,7 +667,7 @@ impl AthenaStatement {
     }
 
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
-        let result = self.run_query(query, self.state.reuse_results)?;
+        let (result, schema) = self.run_query_and_fetch_schema(query, self.state.reuse_results)?;
 
         let csv_location = result.output_location.ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -680,7 +676,6 @@ impl AthenaStatement {
                 .to_adbc()
         })?;
         let query_id = result.query_id;
-        let schema = self.fetch_query_schema(&query_id)?;
 
         let partition = PartitionDescriptor {
             location: csv_location,
@@ -753,11 +748,10 @@ impl Statement for AthenaStatement {
     fn execute_schema(&mut self) -> Result<Schema> {
         self.reset_cancel_state();
         let query = self.require_query()?;
-        match schema_probe_query(&query)? {
-            Some(probe) => {
+        match schema_only_statement(&query)? {
+            Some(schema_only) => {
                 self.last_execution_mode = Some(ExecutionMode::GetQueryResults);
-                let result = self.run_query(&probe, false)?;
-                self.fetch_query_schema(&result.query_id)
+                Ok(self.run_query_and_fetch_schema(&schema_only, false)?.1)
             }
             None => Ok(Schema::empty()),
         }
@@ -905,4 +899,69 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_athena::config::{BehaviorVersion, Region};
+    use rstest::*;
+
+    #[fixture]
+    fn offline_statement() -> AthenaStatement {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
+        let client = Client::from_conf(
+            aws_sdk_athena::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-west-2"))
+                .build(),
+        );
+        let s3_client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-west-2"))
+                .build(),
+        );
+        AthenaStatement::new(AthenaState {
+            rt: Arc::new(rt),
+            client,
+            s3_client,
+            output_location: None,
+            ingest_location: None,
+            ingest_staging_location: None,
+            execution_mode: ExecutionMode::GetQueryResults,
+            workgroup: "primary".to_string(),
+            catalog: "AwsDataCatalog".to_string(),
+            schema: "default".to_string(),
+            read_batch_rows: 1000,
+            unload_reader_target_partitions: 1,
+            reuse_results: false,
+            reuse_results_max_age_minutes: None,
+            aws_region: None,
+            aws_credentials: None,
+        })
+    }
+
+    #[rstest]
+    fn test_execute_schema_returns_empty_schema_for_update_count_statements(
+        mut offline_statement: AthenaStatement,
+    ) -> Result<()> {
+        offline_statement.set_sql_query("INSERT INTO t SELECT 1")?;
+        assert_eq!(offline_statement.execute_schema()?, Schema::empty());
+        assert!(offline_statement.last_execution_mode.is_none());
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_execute_schema_refuses_unsupported_statements_before_running_anything(
+        mut offline_statement: AthenaStatement,
+    ) -> Result<()> {
+        offline_statement.set_sql_query("SHOW TABLES")?;
+        let error = offline_statement.execute_schema().err().map(|e| e.status);
+        assert_eq!(error, Some(Status::NotImplemented));
+        assert!(offline_statement.last_execution_mode.is_none());
+        Ok(())
+    }
 }

@@ -678,3 +678,76 @@ def test_reuse_results_same_location(
     assert loc1 == loc2, (
         f"Expected same S3 location (result reuse), got:\n  first:  {loc1}\n  second: {loc2}"
     )
+
+
+def test_execute_schema_update_count_statement_returns_empty_schema(
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> None:
+    with conn.cursor() as cur:
+        schema = cur.adbc_execute_schema("INSERT INTO nonexistent_table SELECT 1")
+    assert len(schema) == 0
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SHOW TABLES",
+        "DESCRIBE t",
+        "EXECUTE p",
+        "EXPLAIN ANALYZE SELECT 1",
+    ],
+)
+def test_execute_schema_unsupported_statement_raises_not_supported(
+    conn: adbc_driver_manager.dbapi.Connection, sql: str
+) -> None:
+    with (
+        conn.cursor() as cur,
+        pytest.raises(adbc_driver_manager.NotSupportedError) as excinfo,
+    ):
+        cur.adbc_execute_schema(sql)
+    assert (
+        excinfo.value.status_code == adbc_driver_manager.AdbcStatusCode.NOT_IMPLEMENTED
+    )
+    assert excinfo.value.sqlstate == "0A000"
+    assert "not supported for schema preflight" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("sql", ["", "-- only a comment"])
+def test_execute_schema_empty_statement_raises_programming_error(
+    conn: adbc_driver_manager.dbapi.Connection, sql: str
+) -> None:
+    with (
+        conn.cursor() as cur,
+        pytest.raises(adbc_driver_manager.ProgrammingError) as excinfo,
+    ):
+        cur.adbc_execute_schema(sql)
+    assert (
+        excinfo.value.status_code == adbc_driver_manager.AdbcStatusCode.INVALID_ARGUMENT
+    )
+    assert excinfo.value.sqlstate is None
+
+
+@pytest.mark.parametrize("sql", ["-- note\nSELECT 1 AS n", "/* c */ SELECT 1 AS n"])
+def test_execute_schema_skips_leading_comments(
+    conn: adbc_driver_manager.dbapi.Connection, sql: str
+) -> None:
+    with conn.cursor() as cur:
+        expected = cur.adbc_execute_schema("SELECT 1 AS n")
+    with conn.cursor() as cur:
+        schema = cur.adbc_execute_schema(sql)
+    assert schema.equals(expected, check_metadata=True)
+
+
+@pytest.mark.parametrize("sql", ["-- note\nSELECT 1 AS n", "/* c */ SELECT 1 AS n;"])
+def test_unload_parquet_routes_comment_prefixed_select(
+    conn: adbc_driver_manager.dbapi.Connection, sql: str
+) -> None:
+    with conn.cursor() as cur:
+        cur.adbc_statement.set_options(
+            **{"athena.statement.execution_mode": "unload_parquet"}
+        )
+        cur.execute(sql)
+        table = cur.fetch_arrow_table()
+        mode = cur.adbc_statement.get_option("athena.statement.last_execution_mode")
+    assert mode == "unload_parquet"
+    assert table.column("n").to_pylist() == [1]
