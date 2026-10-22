@@ -43,7 +43,7 @@ use url::Url;
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Environment variable (whole seconds) that overrides [`DEFAULT_POLL_TIMEOUT`].
-/// An unset or unparseable value falls back to the default.
+/// An unset or unparsable value falls back to the default.
 const POLL_TIMEOUT_ENV_VAR: &str = "ATHENA_ADBC_POLL_TIMEOUT_SECS";
 
 /// Upper bound (24 hours) on the resolved poll timeout. An override is clamped
@@ -1153,7 +1153,7 @@ mod tests {
     use aws_smithy_mocks::{RuleMode, mock, mock_client};
 
     #[test]
-    fn poll_timeout_falls_back_to_default_for_absent_or_unparseable_values() {
+    fn poll_timeout_falls_back_to_default_for_absent_or_unparsable_values() {
         assert_eq!(poll_timeout_from(None), DEFAULT_POLL_TIMEOUT);
         assert_eq!(
             poll_timeout_from(Some("abc".to_string())),
