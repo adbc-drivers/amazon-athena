@@ -622,7 +622,8 @@ mod tests {
         );
         // profile must not also carry static keys.
         assert!(
-            validate_auth_options(AuthType::Profile, Some("AKIA"), None, None, Some("dev")).is_err()
+            validate_auth_options(AuthType::Profile, Some("AKIA"), None, None, Some("dev"))
+                .is_err()
         );
     }
 }

@@ -47,7 +47,7 @@ repos:
   - id: trailing-whitespace
 
 - repo: https://github.com/adbc-drivers/dev
-  rev: a52034825e151be8a2d3c3b7a075b9221d728093
+  rev: 9828b55d6941a1d8139350567dba053a6946465d
   hooks:
   - id: rat
 
