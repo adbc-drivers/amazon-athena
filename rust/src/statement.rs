@@ -904,26 +904,60 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_sdk_athena::config::{BehaviorVersion, Region};
+    use arrow_schema::{DataType, Field};
+    use aws_sdk_athena::operation::get_query_execution::GetQueryExecutionOutput;
+    use aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput;
+    use aws_sdk_athena::operation::start_query_execution::{
+        StartQueryExecutionError, StartQueryExecutionOutput,
+    };
+    use aws_sdk_athena::types::error::InternalServerException;
+    use aws_sdk_athena::types::{
+        ColumnInfo, QueryExecution, QueryExecutionState, QueryExecutionStatus, ResultSet,
+        ResultSetMetadata,
+    };
+    use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
+    use aws_smithy_types::error::ErrorMetadata;
     use rstest::*;
+    use std::collections::HashMap;
 
     #[fixture]
-    fn offline_statement() -> AthenaStatement {
+    fn refuses_start_query_execution() -> Rule {
+        mock!(Client::start_query_execution).then_error(|| {
+            StartQueryExecutionError::InternalServerException(
+                InternalServerException::builder()
+                    .meta(
+                        ErrorMetadata::builder()
+                            .code("InternalServerException")
+                            .message("execute_schema must not start a query for this statement")
+                            .build(),
+                    )
+                    .build(),
+            )
+        })
+    }
+
+    fn column_info(name: &str, athena_type: &str) -> ColumnInfo {
+        ColumnInfo::builder()
+            .name(name)
+            .r#type(athena_type)
+            .build()
+            .unwrap_or_else(|e| panic!("could not build ColumnInfo: {e}"))
+    }
+
+    fn athena_field(name: &str, data_type: DataType, athena_type: &str) -> Field {
+        Field::new(name, data_type, true).with_metadata(HashMap::from([(
+            "ATHENA:type".to_string(),
+            athena_type.to_string(),
+        )]))
+    }
+
+    fn offline_statement(athena_responses: &[&Rule]) -> AthenaStatement {
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
-        let client = Client::from_conf(
-            aws_sdk_athena::Config::builder()
-                .behavior_version(BehaviorVersion::latest())
-                .region(Region::new("us-west-2"))
-                .build(),
-        );
-        let s3_client = aws_sdk_s3::Client::from_conf(
-            aws_sdk_s3::Config::builder()
-                .behavior_version(BehaviorVersion::latest())
-                .region(Region::new("us-west-2"))
-                .build(),
-        );
+        let client = mock_client!(aws_sdk_athena, RuleMode::Sequential, athena_responses);
+        let s3_client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[]);
         AthenaStatement::new(AthenaState {
             rt: Arc::new(rt),
             client,
@@ -945,23 +979,128 @@ mod tests {
     }
 
     #[rstest]
+    #[case("INSERT INTO t SELECT 1")]
+    #[case("CREATE TABLE t (x int)")]
+    #[case("UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')")]
+    #[case("PREPARE p FROM SELECT 1")]
     fn test_execute_schema_returns_empty_schema_for_update_count_statements(
-        mut offline_statement: AthenaStatement,
+        #[case] query: &str,
+        refuses_start_query_execution: Rule,
     ) -> Result<()> {
-        offline_statement.set_sql_query("INSERT INTO t SELECT 1")?;
-        assert_eq!(offline_statement.execute_schema()?, Schema::empty());
-        assert!(offline_statement.last_execution_mode.is_none());
+        let mut statement = offline_statement(&[&refuses_start_query_execution]);
+        statement.set_sql_query(query)?;
+        assert_eq!(statement.execute_schema()?, Schema::empty());
         Ok(())
     }
 
     #[rstest]
-    fn test_execute_schema_refuses_unsupported_statements_before_running_anything(
-        mut offline_statement: AthenaStatement,
+    #[case("INSERT INTO t SELECT 1")]
+    #[case("CREATE TABLE t (x int)")]
+    #[case("UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')")]
+    #[case("PREPARE p FROM SELECT 1")]
+    fn test_execute_schema_does_not_start_a_query_for_update_count_statements(
+        #[case] query: &str,
+        refuses_start_query_execution: Rule,
     ) -> Result<()> {
-        offline_statement.set_sql_query("SHOW TABLES")?;
-        let error = offline_statement.execute_schema().err().map(|e| e.status);
+        let mut statement = offline_statement(&[&refuses_start_query_execution]);
+        statement.set_sql_query(query)?;
+        statement.execute_schema()?;
+        assert_eq!(refuses_start_query_execution.num_calls(), 0);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case("SHOW TABLES")]
+    #[case("DESCRIBE t")]
+    #[case("EXPLAIN SELECT 1")]
+    #[case("EXECUTE p")]
+    #[case("EXPLAIN ANALYZE SELECT 1")]
+    fn test_execute_schema_refuses_unsupported_statements_before_running_anything(
+        #[case] query: &str,
+        refuses_start_query_execution: Rule,
+    ) -> Result<()> {
+        let mut statement = offline_statement(&[&refuses_start_query_execution]);
+        statement.set_sql_query(query)?;
+        let error = statement.execute_schema().err().map(|e| e.status);
         assert_eq!(error, Some(Status::NotImplemented));
-        assert!(offline_statement.last_execution_mode.is_none());
+        assert_eq!(refuses_start_query_execution.num_calls(), 0);
+        Ok(())
+    }
+
+    #[fixture]
+    fn succeeded_two_column_query() -> [Rule; 3] {
+        let start = mock!(Client::start_query_execution)
+            .match_requests(|request| {
+                request.query_string()
+                    == Some(
+                        "SELECT * FROM (\nSELECT 1 AS n, 'a' AS s\n) AS _adbc_schema_only LIMIT 0",
+                    )
+            })
+            .then_output(|| {
+                StartQueryExecutionOutput::builder()
+                    .query_execution_id("query-1")
+                    .build()
+            });
+        let status = QueryExecutionStatus::builder()
+            .state(QueryExecutionState::Succeeded)
+            .build();
+        let query_execution = QueryExecution::builder()
+            .query_execution_id("query-1")
+            .status(status)
+            .build();
+        let poll = mock!(Client::get_query_execution)
+            .match_requests(|request| request.query_execution_id() == Some("query-1"))
+            .then_output(move || {
+                GetQueryExecutionOutput::builder()
+                    .query_execution(query_execution.clone())
+                    .build()
+            });
+        let metadata = ResultSetMetadata::builder()
+            .column_info(column_info("n", "integer"))
+            .column_info(column_info("s", "varchar"))
+            .build();
+        let result_set = ResultSet::builder().result_set_metadata(metadata).build();
+        let results = mock!(Client::get_query_results)
+            .match_requests(|request| request.query_execution_id() == Some("query-1"))
+            .then_output(move || {
+                GetQueryResultsOutput::builder()
+                    .result_set(result_set.clone())
+                    .build()
+            });
+        [start, poll, results]
+    }
+
+    #[rstest]
+    fn test_execute_schema_maps_result_set_metadata_to_arrow_schema(
+        succeeded_two_column_query: [Rule; 3],
+    ) -> Result<()> {
+        let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
+        statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
+
+        assert_eq!(
+            statement.execute_schema()?,
+            Schema::new(vec![
+                athena_field("n", DataType::Int32, "INTEGER"),
+                athena_field("s", DataType::Utf8, "VARCHAR"),
+            ])
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_execute_schema_records_get_query_results_as_the_execution_mode(
+        succeeded_two_column_query: [Rule; 3],
+    ) -> Result<()> {
+        let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
+        statement.state.execution_mode = ExecutionMode::UnloadParquet;
+        statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
+
+        statement.execute_schema()?;
+
+        assert_eq!(
+            statement.last_execution_mode,
+            Some(ExecutionMode::GetQueryResults)
+        );
         Ok(())
     }
 }

@@ -59,7 +59,7 @@ impl CredentialProvider for SdkCredentialProvider {
 }
 
 /// How SELECT results are fetched from Athena.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum ExecutionMode {
     /// Retrieve results page-by-page via `GetQueryResults` (the default).
     #[default]
