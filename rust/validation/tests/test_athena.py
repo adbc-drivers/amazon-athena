@@ -443,31 +443,9 @@ def test_unload_reader_parallelism_invalid(
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def partitions_table(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> typing.Generator[str, None, None]:
-    """Create a 100-row table for execute_partitions tests; drop on teardown."""
-    table_name = "test_execute_partitions"
-    data = pyarrow.table(
-        {
-            "id": list(range(100)),
-            "name": [f"name_{i:03d}" for i in range(100)],
-        }
-    )
-    with conn.cursor() as cur:
-        driver.try_drop_table(cur, table_name=table_name)
-        cur.adbc_ingest(table_name, data, mode="create")
-    yield table_name
-    with conn.cursor() as cur:
-        driver.try_drop_table(cur, table_name=table_name)
-
-
 def test_execute_partitions_csv(
     driver: model.DriverQuirks,
     conn: adbc_driver_manager.dbapi.Connection,
-    partitions_table: str,
 ) -> None:
     """execute_partitions in GetQueryResults mode returns one CSV partition."""
     with conn.cursor() as cur:
@@ -475,7 +453,7 @@ def test_execute_partitions_csv(
             **{"athena.statement.execution_mode": "getqueryresults"}
         )
         partitions, _schema = cur.adbc_execute_partitions(
-            f'SELECT * FROM "{partitions_table}"'
+            "SELECT * FROM TABLE(sequence(start => 1, stop => 100))"
         )
 
         assert len(partitions) == 1
@@ -493,12 +471,11 @@ def test_execute_partitions_csv(
 def test_execute_partitions_unload(
     driver: model.DriverQuirks,
     conn: adbc_driver_manager.dbapi.Connection,
-    partitions_table: str,
 ) -> None:
     """execute_partitions in UNLOAD mode returns one Parquet partition per file."""
     with conn.cursor() as cur:
         partitions, _schema = cur.adbc_execute_partitions(
-            f'SELECT * FROM "{partitions_table}"'
+            "SELECT * FROM TABLE(sequence(start => 1, stop => 100))"
         )
 
         assert len(partitions) >= 1
@@ -649,6 +626,27 @@ def test_reuse_results_max_age_invalid(
         pytest.raises(adbc_driver_manager.ProgrammingError),
     ):
         stmt.set_options(**{"athena.query.reuse_results.max_age_minutes": value})
+
+
+@pytest.fixture(scope="module")
+def partitions_table(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> typing.Generator[str, None, None]:
+    """Create a 100-row table for execute_partitions tests; drop on teardown."""
+    table_name = "test_execute_partitions"
+    data = pyarrow.table(
+        {
+            "id": list(range(100)),
+            "name": [f"name_{i:03d}" for i in range(100)],
+        }
+    )
+    with conn.cursor() as cur:
+        driver.try_drop_table(cur, table_name=table_name)
+        cur.adbc_ingest(table_name, data, mode="create")
+    yield table_name
+    with conn.cursor() as cur:
+        driver.try_drop_table(cur, table_name=table_name)
 
 
 def test_reuse_results_same_location(
