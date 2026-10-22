@@ -95,6 +95,25 @@ before running pre-commit.
 
 ---
 
+You generally do not need a Conventional Commits scope in your commits/PR
+titles. Use an appropriate category that is accepted by the CI checks
+(e.g. feat, fix, test, chore, docs). Commit messages/PR descriptions should
+not repeat the PR title (should not repeat the Conventional Commits
+header). Commit messages/PR descriptions should be brief, should not list
+files changed, should not summarize changes made unless there are significant
+design decisions made, should not list tests run or added, must disclose AI
+usage via `Generated-by` Git trailer. Motivation/problem should be documented
+by the linked GitHub issue already; if there is no issue then a very brief
+description of the rationale for the change is acceptable.
+
+---
+
+Comments, commit messages, PR descriptions should almost never reference how
+the code was before, because we can already see this in the diff. Comments
+should be used sparingly.
+
+---
+
 Athena has two SQL parsers with **different identifier quoting rules**:
 
 - **DDL (Hive SQL)** — `CREATE TABLE`, `DROP TABLE`, etc.: use **backticks** (`` ` ``).
