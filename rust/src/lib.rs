@@ -21,6 +21,7 @@ mod error;
 mod get_objects;
 mod parquet_reader;
 mod partition;
+mod sql_text;
 mod state;
 mod statement;
 
