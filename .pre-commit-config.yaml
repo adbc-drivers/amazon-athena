@@ -14,7 +14,7 @@
 
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: f12be1ebaa5351c1fc76472de98db2c3446c8253  # frozen: v0.16.10
+  rev: 38bfb07c0c64c304f47eb52090f8288150c77730  # frozen: v0.17.1
   hooks:
   - id: ruff-check
     name: "ruff check"
@@ -47,7 +47,7 @@ repos:
   - id: trailing-whitespace
 
 - repo: https://github.com/adbc-drivers/dev
-  rev: fb5949cf040cee7fd9c9189dc3ac684f656a597a
+  rev: 9828b55d6941a1d8139350567dba053a6946465d
   hooks:
   - id: rat
 
