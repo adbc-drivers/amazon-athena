@@ -21,9 +21,9 @@ use crate::state::{
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
+use aws_config::ConfigLoader;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_sdk_s3::config::IdentityCache;
-use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use driverbase::error::ErrorHelper as _;
 use iref::Uri;
 use std::sync::{Arc, Mutex};
@@ -163,7 +163,7 @@ impl AthenaDatabase {
     fn create_connection(
         &self,
         _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
-        http_client: Option<SharedHttpClient>,
+        mut builder: ConfigLoader,
     ) -> Result<AthenaConnection> {
         let rt = {
             let mut guard = self.rt.lock().map_err(|e| {
@@ -212,7 +212,7 @@ impl AthenaDatabase {
         )?;
 
         let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
-            let mut builder = aws_config::defaults(aws_config::BehaviorVersion::latest()).app_name(
+            builder = builder.app_name(
                 aws_config::AppName::new(format!(
                     "ColumnarAdbcDriverAthena{}",
                     env!("CARGO_PKG_VERSION")
@@ -281,9 +281,6 @@ impl AthenaDatabase {
                     .load_timeout(std::time::Duration::from_secs(30))
                     .build(),
             );
-            if let Some(http_client) = http_client {
-                builder = builder.http_client(http_client);
-            }
             let config = builder.load().await;
             let credentials_provider: Option<SharedCredentialsProvider> =
                 config.credentials_provider();
@@ -356,7 +353,8 @@ impl Database for AthenaDatabase {
         &self,
         opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
     ) -> Result<Self::ConnectionType> {
-        self.create_connection(opts, None)
+        let builder = aws_config::defaults(aws_config::BehaviorVersion::latest());
+        self.create_connection(opts, builder)
     }
 }
 
@@ -646,7 +644,9 @@ mod tests {
         }
 
         let (http_client, rx) = capture_request(None);
-        let _ = db.create_connection(vec![], Some(SharedHttpClient::new(http_client)));
+        let builder =
+            aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(http_client);
+        let _ = db.create_connection(vec![], builder);
 
         let request = rx.expect_request();
         assert!(
@@ -677,7 +677,9 @@ mod tests {
         // create_connection validates the workgroup with GetWorkGroup, which is
         // the first request sent by the Athena client.
         let (http_client, rx) = capture_request(None);
-        let _ = db.create_connection(vec![], Some(SharedHttpClient::new(http_client)));
+        let builder =
+            aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(http_client);
+        let _ = db.create_connection(vec![], builder);
 
         let request = rx.expect_request();
         assert!(
@@ -736,7 +738,9 @@ mod tests {
         });
 
         // ensure an S3 API call by initiating a bulk ingest
-        let mut conn = db.create_connection(vec![], Some(http_client)).unwrap();
+        let builder =
+            aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(http_client);
+        let mut conn = db.create_connection(vec![], builder).unwrap();
         let mut stmt = conn.new_statement().unwrap();
         stmt.set_option(
             OptionStatement::TargetTable,
