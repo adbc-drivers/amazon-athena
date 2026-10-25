@@ -127,7 +127,8 @@ should be used sparingly.
 
 ---
 
-Athena has two SQL parsers with **different identifier quoting rules**:
+Athena engine version 3 has two SQL parsers with **different identifier quoting
+rules**:
 
 - **DDL (Hive SQL)** — `CREATE TABLE`, `DROP TABLE`, etc.: use **backticks** (`` ` ``).
   Using double-quotes in DDL causes a `MALFORMED_QUERY` error.
@@ -141,6 +142,10 @@ In the Rust driver (`execute_bulk_ingest`):
 In the validation framework (`athena.py`), `quote_one_identifier` returns
 double-quotes (for DML), while `drop_table` is overridden to use backticks
 (for DDL). Do not "fix" this apparent inconsistency — it is intentional.
+
+Athena DuckDB has the same SQL parser for all queries. This uses DuckDB syntax
+and only **double-quotes** to quote identifiers. Using backticks in Athena
+DuckDB causes queries to fail.
 
 ---
 
