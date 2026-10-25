@@ -400,8 +400,15 @@ impl Optionable for AthenaDatabase {
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.athena_endpoint" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.athena_endpoint = Some(v.to_string());
-                Ok(())
+                if v.is_empty() {
+                    Err(ErrorHelper::invalid_argument()
+                        .context("set option")
+                        .message("Athena endpoint cannot be empty")
+                        .to_adbc())
+                } else {
+                    self.athena_endpoint = Some(v.to_string());
+                    Ok(())
+                }
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.auth_type" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
@@ -706,6 +713,19 @@ mod tests {
             "expected request to {endpoint}, got {}",
             request.uri()
         );
+    }
+
+    #[test]
+    fn test_connection_rejects_empty_athena_endpoint() {
+        let mut db = AthenaDatabase::default();
+        let err = db
+            .set_option(
+                OptionDatabase::Other("athena.aws.athena_endpoint".to_string()),
+                OptionValue::String("".to_string()),
+            )
+            .expect_err("empty endpoind should error");
+        assert_eq!(err.status, adbc_core::error::Status::InvalidArguments);
+        assert!(err.message.contains("Athena endpoint cannot be empty"));
     }
 
     #[test]
