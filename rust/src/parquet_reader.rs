@@ -448,525 +448,397 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use asserting::prelude::*;
     use bytes::Bytes;
-    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use parquet::arrow::ArrowWriter;
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
     use std::sync::Arc;
 
-    #[rstest]
-    #[case(
-        "s3://test/results/unload_123/part.parquet",
-        Some("results/unload_123/part.parquet")
-    )]
-    #[case(
-        "s3://test/results/unload_123/nested/part.parquet",
-        Some("results/unload_123/nested/part.parquet")
-    )]
-    #[case(
-        "s3://test/results/unload_123/part%20one.parquet",
-        Some("results/unload_123/part one.parquet")
-    )]
-    #[case(
-        "s3://test/results/unload_123/nested%2Fpart.parquet",
-        Some("results/unload_123/nested/part.parquet")
-    )]
-    #[case(
-        "s3://test/results/unload_123/part%2520one.parquet",
-        Some("results/unload_123/part%20one.parquet")
-    )]
-    #[case("s3://test/results/unload_123_other/part.parquet", None)]
-    #[case("s3://test/results/unload_123", None)]
-    #[case("s3://test/results/unload_123/", None)]
-    #[case("s3://test/results/unload_123/nested/", None)]
-    #[case("s3://test/results/other/part.parquet", None)]
-    #[case("s3://other/results/unload_123/part.parquet", None)]
-    #[case("https://test/results/unload_123/part.parquet", None)]
-    #[case("not a URL", None)]
-    #[case("s3://test/results/unload_123/../part.parquet", None)]
-    #[case("s3://test/results/unload_123/%2e%2e/part.parquet", None)]
-    #[case("s3://test/results/unload_123/nested%2F..%2F..%2Fpart.parquet", None)]
-    #[case("s3://user@test/results/unload_123/part.parquet", None)]
-    #[case("s3://test:9000/results/unload_123/part.parquet", None)]
-    #[case("s3://test/results/unload_123/part.parquet?versionId=other", None)]
-    #[case("s3://test/results/unload_123/part.parquet#fragment", None)]
-    fn test_filter_cleanup_path(#[case] url: &str, #[case] expected: Option<&str>) {
-        let scope = UnloadCleanupScope {
-            bucket: "test".to_string(),
-            prefix: "results/unload_123/".to_string(),
-        };
-        let actual = filter_cleanup_path(url, &scope);
-        assert_that!(actual.as_ref().map(Path::as_ref)).is_equal_to(expected);
-    }
+    mod filter_cleanup_path_tests {
+        use super::*;
 
-    #[test]
-    fn test_filter_cleanup_path_with_empty_scope() {
-        let empty_scope = UnloadCleanupScope {
-            bucket: "test".to_string(),
-            prefix: String::new(),
-        };
-        assert_that!(filter_cleanup_path("s3://test/part.parquet", &empty_scope)).is_none();
-    }
+        #[rstest]
+        #[case(
+            "s3://test/results/unload_123/part.parquet",
+            Some("results/unload_123/part.parquet")
+        )]
+        #[case(
+            "s3://test/results/unload_123/nested/part.parquet",
+            Some("results/unload_123/nested/part.parquet")
+        )]
+        #[case(
+            "s3://test/results/unload_123/part%20one.parquet",
+            Some("results/unload_123/part one.parquet")
+        )]
+        #[case(
+            "s3://test/results/unload_123/nested%2Fpart.parquet",
+            Some("results/unload_123/nested/part.parquet")
+        )]
+        #[case(
+            "s3://test/results/unload_123/part%2520one.parquet",
+            Some("results/unload_123/part%20one.parquet")
+        )]
+        #[case("s3://test/results/unload_123_other/part.parquet", None)]
+        #[case("s3://test/results/unload_123", None)]
+        #[case("s3://test/results/unload_123/", None)]
+        #[case("s3://test/results/unload_123/nested/", None)]
+        #[case("s3://test/results/other/part.parquet", None)]
+        #[case("s3://other/results/unload_123/part.parquet", None)]
+        #[case("https://test/results/unload_123/part.parquet", None)]
+        #[case("not a URL", None)]
+        #[case("s3://test/results/unload_123/../part.parquet", None)]
+        #[case("s3://test/results/unload_123/%2e%2e/part.parquet", None)]
+        #[case("s3://test/results/unload_123/nested%2F..%2F..%2Fpart.parquet", None)]
+        #[case("s3://user@test/results/unload_123/part.parquet", None)]
+        #[case("s3://test:9000/results/unload_123/part.parquet", None)]
+        #[case("s3://test/results/unload_123/part.parquet?versionId=other", None)]
+        #[case("s3://test/results/unload_123/part.parquet#fragment", None)]
+        fn test_returns_expected_path(#[case] url: &str, #[case] expected: Option<&str>) {
+            let scope = UnloadCleanupScope {
+                bucket: "test".to_string(),
+                prefix: "results/unload_123/".to_string(),
+            };
 
-    fn to_parquet_bytes(batch: &RecordBatch) -> Bytes {
-        let mut buf = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
-        writer.write(batch).unwrap();
-        writer.close().unwrap();
-        Bytes::from(buf)
-    }
+            let actual = filter_cleanup_path(url, &scope);
 
-    fn make_batch(values: &[i32]) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int32, false)]));
-        RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(values.to_vec()))],
-        )
-        .unwrap()
-    }
-
-    fn make_ts_batch(values: &[i64]) -> RecordBatch {
-        use arrow_array::TimestampMillisecondArray;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
-            false,
-        )]));
-        RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(TimestampMillisecondArray::from(values.to_vec()))],
-        )
-        .unwrap()
-    }
-
-    fn make_test_store() -> (Arc<InMemory>, tokio::runtime::Runtime) {
-        let store = Arc::new(InMemory::new());
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        (store, rt)
-    }
-
-    /// Write `manifest_content` (newline-delimited URLs) to the store at
-    /// `manifest_path`, then return the full `memory://test/<manifest_path>` URL.
-    fn put_manifest(
-        store: &Arc<InMemory>,
-        rt: &tokio::runtime::Runtime,
-        manifest_path: &str,
-        file_urls: &[&str],
-    ) -> String {
-        let content: String = file_urls.join("\n") + "\n";
-        rt.block_on(async {
-            store
-                .put(&Path::from(manifest_path), Bytes::from(content).into())
-                .await
-                .unwrap();
-        });
-        format!("memory://test/{}", manifest_path)
-    }
-
-    #[test]
-    fn test_single_file_roundtrip() {
-        let (store, rt) = make_test_store();
-        let batch = make_batch(&[1, 2, 3]);
-
-        rt.block_on(async {
-            store
-                .put(
-                    &Path::from("prefix/part-0.parquet"),
-                    to_parquet_bytes(&batch).into(),
-                )
-                .await
-                .unwrap();
-        });
-        let manifest_url = put_manifest(
-            &store,
-            &rt,
-            "prefix/manifest",
-            &["memory://test/prefix/part-0.parquet"],
-        );
-
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            &manifest_url,
-            2,
-            8192,
-            None,
-            CancellationToken::new(),
-        )
-        .unwrap();
-
-        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-        assert_that!(batches)
-            .has_length(1)
-            .and()
-            .nth_element(0)
-            .extracting_ref("first column values", |b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap()
-                    .values()
-                    .as_ref()
-            })
-            .contains_exactly([1, 2, 3]);
-    }
-
-    #[test]
-    fn test_multiple_files_all_read() {
-        let (store, rt) = make_test_store();
-        let batch_a = make_batch(&[10, 20]);
-        let batch_b = make_batch(&[30, 40, 50]);
-
-        rt.block_on(async {
-            store
-                .put(
-                    &Path::from("multi/part-0.parquet"),
-                    to_parquet_bytes(&batch_a).into(),
-                )
-                .await
-                .unwrap();
-            store
-                .put(
-                    &Path::from("multi/part-1.parquet"),
-                    to_parquet_bytes(&batch_b).into(),
-                )
-                .await
-                .unwrap();
-        });
-        let manifest_url = put_manifest(
-            &store,
-            &rt,
-            "multi/manifest",
-            &[
-                "memory://test/multi/part-0.parquet",
-                "memory://test/multi/part-1.parquet",
-            ],
-        );
-
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            &manifest_url,
-            2,
-            8192,
-            None,
-            CancellationToken::new(),
-        )
-        .unwrap();
-
-        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_that!(total_rows).is_equal_to(5);
-    }
-
-    #[test]
-    fn test_schema_coercion_parallel() {
-        let (store, rt) = make_test_store();
-        let batch_a = make_ts_batch(&[1_000_000, 2_000_000]);
-        let batch_b = make_ts_batch(&[3_000_000, 4_000_000]);
-
-        rt.block_on(async {
-            store
-                .put(
-                    &Path::from("ts/part-0.parquet"),
-                    to_parquet_bytes(&batch_a).into(),
-                )
-                .await
-                .unwrap();
-            store
-                .put(
-                    &Path::from("ts/part-1.parquet"),
-                    to_parquet_bytes(&batch_b).into(),
-                )
-                .await
-                .unwrap();
-        });
-        let manifest_url = put_manifest(
-            &store,
-            &rt,
-            "ts/manifest",
-            &[
-                "memory://test/ts/part-0.parquet",
-                "memory://test/ts/part-1.parquet",
-            ],
-        );
-
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            &manifest_url,
-            2,
-            8192,
-            None,
-            CancellationToken::new(),
-        )
-        .unwrap();
-
-        assert_that!(reader.schema())
-            .extracting_ref("the data type of the first field", |s| {
-                s.field(0).data_type()
-            })
-            .is_equal_to(DataType::Timestamp(
-                arrow_schema::TimeUnit::Millisecond,
-                None,
-            ));
-
-        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_that!(total_rows).is_equal_to(4);
-    }
-
-    #[test]
-    fn test_empty_manifest_returns_error() {
-        let (store, rt) = make_test_store();
-
-        // Put an empty manifest (no file URLs).
-        rt.block_on(async {
-            store
-                .put(&Path::from("empty/manifest"), Bytes::from("").into())
-                .await
-                .unwrap();
-        });
-
-        let result = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            "memory://test/empty/manifest",
-            2,
-            8192,
-            None,
-            CancellationToken::new(),
-        );
-
-        assert_that!(result.err().map(|e| e.message))
-            .single_element()
-            .contains("manifest is empty");
-    }
-
-    fn make_string_binary_batch() -> RecordBatch {
-        use arrow_array::{BinaryArray, StringArray};
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("data", DataType::Binary, false),
-        ]));
-        RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["hello", "world"])),
-                Arc::new(BinaryArray::from_vec(vec![
-                    b"abc".as_ref(),
-                    b"def".as_ref(),
-                ])),
-            ],
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn test_string_and_binary_not_view() {
-        let (store, rt) = make_test_store();
-        let batch = make_string_binary_batch();
-
-        rt.block_on(async {
-            store
-                .put(
-                    &Path::from("strbin/part-0.parquet"),
-                    to_parquet_bytes(&batch).into(),
-                )
-                .await
-                .unwrap();
-        });
-        let manifest_url = put_manifest(
-            &store,
-            &rt,
-            "strbin/manifest",
-            &["memory://test/strbin/part-0.parquet"],
-        );
-
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            &manifest_url,
-            1,
-            8192,
-            None,
-            CancellationToken::new(),
-        )
-        .unwrap();
-
-        // Schema must expose Utf8 and Binary — not Utf8View / BinaryView
-        assert_that!(reader.schema())
-            .extracting_ref("data type of the first field", |s| s.field(0).data_type())
-            .is_equal_to(DataType::Utf8);
-        assert_that!(reader.schema())
-            .extracting_ref("data type of the second field", |s| s.field(1).data_type())
-            .is_equal_to(DataType::Binary);
-
-        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_that!(total_rows).is_equal_to(2);
-    }
-
-    /// Write a Parquet file with INT96 timestamps (the legacy format used by
-    /// Athena UNLOAD) for the given millisecond-since-epoch values.  `None`
-    /// entries produce Parquet NULL rows.  The column is named "ts" and is
-    /// optional (nullable).
-    fn to_int96_parquet_bytes(timestamps_ms: &[Option<i64>]) -> Bytes {
-        use parquet::data_type::{Int96, Int96Type};
-        use parquet::file::properties::WriterProperties;
-        use parquet::file::writer::SerializedFileWriter;
-        use parquet::schema::parser::parse_message_type;
-
-        const JULIAN_EPOCH: i64 = 2_440_588;
-        const MS_PER_DAY: i64 = 86_400_000;
-        const NANOS_PER_MS: i64 = 1_000_000;
-
-        let schema = Arc::new(parse_message_type("message schema { OPTIONAL INT96 ts; }").unwrap());
-        let props = Arc::new(WriterProperties::builder().build());
-        let mut buf = Vec::new();
-        let mut fw = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
-        let mut rg = fw.next_row_group().unwrap();
-        let mut col = rg.next_column().unwrap().unwrap();
-        {
-            let w = col.typed::<Int96Type>();
-            let values: Vec<Int96> = timestamps_ms
-                .iter()
-                .filter_map(|opt| {
-                    opt.map(|ms| {
-                        let days = ms.div_euclid(MS_PER_DAY);
-                        let ms_in_day = ms.rem_euclid(MS_PER_DAY);
-                        let julian_day = (JULIAN_EPOCH + days) as u32;
-                        let nanos_in_day = ms_in_day * NANOS_PER_MS;
-                        let lo = (nanos_in_day & 0xFFFF_FFFF) as u32;
-                        let hi = ((nanos_in_day >> 32) & 0xFFFF_FFFF) as u32;
-                        let mut v = Int96::new();
-                        v.set_data(lo, hi, julian_day);
-                        v
-                    })
-                })
-                .collect();
-            let def_levels: Vec<i16> = timestamps_ms
-                .iter()
-                .map(|opt| if opt.is_some() { 1 } else { 0 })
-                .collect();
-            w.write_batch(&values, Some(&def_levels), None).unwrap();
+            assert_that!(actual.as_ref().map(Path::as_ref)).is_equal_to(expected);
         }
-        col.close().unwrap();
-        rg.close().unwrap();
-        fw.close().unwrap();
-        Bytes::from(buf)
+
+        #[test]
+        fn test_empty_scope_returns_none() {
+            let scope = UnloadCleanupScope {
+                bucket: "test".to_string(),
+                prefix: String::new(),
+            };
+
+            let actual = filter_cleanup_path("s3://test/part.parquet", &scope);
+
+            assert_that!(actual).is_none();
+        }
     }
 
-    /// INT96 timestamps for `0001-01-01T00:00:00` and `9999-12-31T23:59:59`
-    /// must be read back as the correct millisecond values.
-    ///
-    /// Without `with_coerce_int96(Some("ms"))`, DataFusion would first decode
-    /// INT96 to `Timestamp(Nanosecond)`.  The `9999-12-31` nanosecond value
-    /// (~2.53 × 10²⁰) overflows `i64`, producing a corrupted result.
-    #[test]
-    fn test_int96_extreme_timestamps() {
-        let (store, rt) = make_test_store();
+    mod try_new {
+        use super::*;
 
-        // 0001-01-01T00:00:00 UTC in milliseconds since Unix epoch
-        let year_1_ms: i64 = -62_135_596_800_000;
-        // 9999-12-31T23:59:59 UTC in milliseconds since Unix epoch
-        let year_9999_ms: i64 = 253_402_300_799_000;
+        fn to_parquet_bytes(batch: &RecordBatch) -> Bytes {
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+            writer.write(batch).unwrap();
+            writer.close().unwrap();
+            Bytes::from(buf)
+        }
 
-        let parquet_bytes = to_int96_parquet_bytes(&[Some(year_1_ms), Some(year_9999_ms), None]);
+        fn make_batch(values: &[i32]) -> RecordBatch {
+            let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int32, false)]));
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(values.to_vec()))],
+            )
+            .unwrap()
+        }
 
-        rt.block_on(async {
-            store
-                .put(&Path::from("int96/part-0.parquet"), parquet_bytes.into())
-                .await
+        fn make_ts_batch(values: &[i64]) -> RecordBatch {
+            use arrow_array::TimestampMillisecondArray;
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "ts",
+                DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+                false,
+            )]));
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(TimestampMillisecondArray::from(values.to_vec()))],
+            )
+            .unwrap()
+        }
+
+        fn make_string_binary_batch() -> RecordBatch {
+            use arrow_array::{BinaryArray, StringArray};
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("name", DataType::Utf8, false),
+                Field::new("data", DataType::Binary, false),
+            ]));
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["hello", "world"])),
+                    Arc::new(BinaryArray::from_vec(vec![
+                        b"abc".as_ref(),
+                        b"def".as_ref(),
+                    ])),
+                ],
+            )
+            .unwrap()
+        }
+
+        struct TestStore {
+            store: Arc<InMemory>,
+            rt: tokio::runtime::Runtime,
+        }
+
+        impl TestStore {
+            fn put_bytes(&self, path: &str, data: Bytes) {
+                self.rt.block_on(async {
+                    self.store
+                        .put(&Path::from(path), data.into())
+                        .await
+                        .unwrap();
+                });
+            }
+
+            fn put_parquet(&self, path: &str, batch: &RecordBatch) {
+                self.put_bytes(path, to_parquet_bytes(batch));
+            }
+
+            fn put_manifest(&self, manifest_path: &str, file_urls: &[&str]) -> String {
+                let content: String = file_urls.join("\n") + "\n";
+                self.put_bytes(manifest_path, Bytes::from(content));
+                format!("memory://test/{manifest_path}")
+            }
+
+            fn create_reader(
+                &self,
+                manifest_url: &str,
+                parallelism: usize,
+            ) -> adbc_core::error::Result<AthenaParquetReader> {
+                self.create_reader_with_token(manifest_url, parallelism, CancellationToken::new())
+            }
+
+            fn create_reader_with_token(
+                &self,
+                manifest_url: &str,
+                parallelism: usize,
+                token: CancellationToken,
+            ) -> adbc_core::error::Result<AthenaParquetReader> {
+                AthenaParquetReader::try_new(
+                    Arc::clone(&self.store) as Arc<dyn ObjectStore>,
+                    self.rt.handle().clone(),
+                    manifest_url,
+                    parallelism,
+                    8192,
+                    None,
+                    token,
+                )
+            }
+        }
+
+        #[fixture]
+        fn test_store() -> TestStore {
+            TestStore {
+                store: Arc::new(InMemory::new()),
+                rt: tokio::runtime::Runtime::new().unwrap(),
+            }
+        }
+
+        #[rstest]
+        fn test_single_file_roundtrip(test_store: TestStore) {
+            test_store.put_parquet("prefix/part-0.parquet", &make_batch(&[1, 2, 3]));
+            let manifest_url = test_store
+                .put_manifest("prefix/manifest", &["memory://test/prefix/part-0.parquet"]);
+
+            let reader = test_store.create_reader(&manifest_url, 2).unwrap();
+
+            let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+            assert_that!(batches)
+                .has_length(1)
+                .and()
+                .nth_element(0)
+                .extracting_ref("first column values", |b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .as_ref()
+                })
+                .contains_exactly([1, 2, 3]);
+        }
+
+        #[rstest]
+        fn test_reads_all_rows_from_multiple_files(test_store: TestStore) {
+            test_store.put_parquet("multi/part-0.parquet", &make_batch(&[10, 20]));
+            test_store.put_parquet("multi/part-1.parquet", &make_batch(&[30, 40, 50]));
+            let manifest_url = test_store.put_manifest(
+                "multi/manifest",
+                &[
+                    "memory://test/multi/part-0.parquet",
+                    "memory://test/multi/part-1.parquet",
+                ],
+            );
+
+            let reader = test_store.create_reader(&manifest_url, 2).unwrap();
+
+            let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_that!(total_rows).is_equal_to(5);
+        }
+
+        #[rstest]
+        fn test_schema_coercion_across_parallel_files(test_store: TestStore) {
+            test_store.put_parquet("ts/part-0.parquet", &make_ts_batch(&[1_000_000, 2_000_000]));
+            test_store.put_parquet("ts/part-1.parquet", &make_ts_batch(&[3_000_000, 4_000_000]));
+            let manifest_url = test_store.put_manifest(
+                "ts/manifest",
+                &[
+                    "memory://test/ts/part-0.parquet",
+                    "memory://test/ts/part-1.parquet",
+                ],
+            );
+
+            let reader = test_store.create_reader(&manifest_url, 2).unwrap();
+
+            assert_that!(reader.schema())
+                .extracting_ref("the data type of the first field", |s| {
+                    s.field(0).data_type()
+                })
+                .is_equal_to(DataType::Timestamp(
+                    arrow_schema::TimeUnit::Millisecond,
+                    None,
+                ));
+            let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_that!(total_rows).is_equal_to(4);
+        }
+
+        #[rstest]
+        fn test_empty_manifest_returns_error(test_store: TestStore) {
+            test_store.put_bytes("empty/manifest", Bytes::from(""));
+
+            let result = test_store.create_reader("memory://test/empty/manifest", 2);
+
+            assert_that!(result.err().map(|e| e.message))
+                .single_element()
+                .contains("manifest is empty");
+        }
+
+        #[rstest]
+        fn test_string_columns_use_utf8_not_view(test_store: TestStore) {
+            test_store.put_parquet("strbin/part-0.parquet", &make_string_binary_batch());
+            let manifest_url = test_store
+                .put_manifest("strbin/manifest", &["memory://test/strbin/part-0.parquet"]);
+
+            let reader = test_store.create_reader(&manifest_url, 1).unwrap();
+
+            assert_that!(reader.schema())
+                .extracting_ref("data type of the name field", |s| s.field(0).data_type())
+                .is_equal_to(DataType::Utf8);
+        }
+
+        #[rstest]
+        fn test_binary_columns_use_binary_not_view(test_store: TestStore) {
+            test_store.put_parquet("strbin/part-0.parquet", &make_string_binary_batch());
+            let manifest_url = test_store
+                .put_manifest("strbin/manifest", &["memory://test/strbin/part-0.parquet"]);
+
+            let reader = test_store.create_reader(&manifest_url, 1).unwrap();
+
+            assert_that!(reader.schema())
+                .extracting_ref("data type of the data field", |s| s.field(1).data_type())
+                .is_equal_to(DataType::Binary);
+        }
+
+        fn to_int96_parquet_bytes(timestamps_ms: &[Option<i64>]) -> Bytes {
+            use parquet::data_type::{Int96, Int96Type};
+            use parquet::file::properties::WriterProperties;
+            use parquet::file::writer::SerializedFileWriter;
+            use parquet::schema::parser::parse_message_type;
+
+            const JULIAN_EPOCH: i64 = 2_440_588;
+            const MS_PER_DAY: i64 = 86_400_000;
+            const NANOS_PER_MS: i64 = 1_000_000;
+
+            let schema =
+                Arc::new(parse_message_type("message schema { OPTIONAL INT96 ts; }").unwrap());
+            let props = Arc::new(WriterProperties::builder().build());
+            let mut buf = Vec::new();
+            let mut fw = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+            let mut rg = fw.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            {
+                let w = col.typed::<Int96Type>();
+                let values: Vec<Int96> = timestamps_ms
+                    .iter()
+                    .filter_map(|opt| {
+                        opt.map(|ms| {
+                            let days = ms.div_euclid(MS_PER_DAY);
+                            let ms_in_day = ms.rem_euclid(MS_PER_DAY);
+                            let julian_day = (JULIAN_EPOCH + days) as u32;
+                            let nanos_in_day = ms_in_day * NANOS_PER_MS;
+                            let lo = (nanos_in_day & 0xFFFF_FFFF) as u32;
+                            let hi = ((nanos_in_day >> 32) & 0xFFFF_FFFF) as u32;
+                            let mut v = Int96::new();
+                            v.set_data(lo, hi, julian_day);
+                            v
+                        })
+                    })
+                    .collect();
+                let def_levels: Vec<i16> = timestamps_ms
+                    .iter()
+                    .map(|opt| if opt.is_some() { 1 } else { 0 })
+                    .collect();
+                w.write_batch(&values, Some(&def_levels), None).unwrap();
+            }
+            col.close().unwrap();
+            rg.close().unwrap();
+            fw.close().unwrap();
+            Bytes::from(buf)
+        }
+
+        #[rstest]
+        fn test_int96_extreme_timestamps(test_store: TestStore) {
+            let year_1_ms: i64 = -62_135_596_800_000;
+            let year_9999_ms: i64 = 253_402_300_799_000;
+            test_store.put_bytes(
+                "int96/part-0.parquet",
+                to_int96_parquet_bytes(&[Some(year_1_ms), Some(year_9999_ms), None]),
+            );
+            let manifest_url =
+                test_store.put_manifest("int96/manifest", &["memory://test/int96/part-0.parquet"]);
+
+            let reader = test_store.create_reader(&manifest_url, 1).unwrap();
+
+            assert_that!(reader.schema())
+                .extracting_ref("data type of the first field", |s| s.field(0).data_type())
+                .is_equal_to(DataType::Timestamp(
+                    arrow_schema::TimeUnit::Millisecond,
+                    None,
+                ));
+            let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+            assert_that!(batches.len()).is_equal_to(1);
+            let col = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::TimestampMillisecondArray>()
                 .unwrap();
-        });
-        let manifest_url = put_manifest(
-            &store,
-            &rt,
-            "int96/manifest",
-            &["memory://test/int96/part-0.parquet"],
-        );
+            assert_that!(col.len()).is_equal_to(3);
+            assert_that!(col.value(0)).is_equal_to(year_1_ms);
+            assert_that!(col.value(1)).is_equal_to(year_9999_ms);
+            assert_that!(col.null_count()).is_equal_to(1);
+        }
 
-        let reader = AthenaParquetReader::try_new(
-            store,
-            rt.handle().clone(),
-            &manifest_url,
-            1,
-            8192,
-            None,
-            CancellationToken::new(),
-        )
-        .unwrap();
+        #[rstest]
+        fn test_cancel_terminates_reader(test_store: TestStore) {
+            for i in 0..10i32 {
+                test_store.put_parquet(&format!("cancel10/part-{i}.parquet"), &make_batch(&[i]));
+            }
+            let file_urls: Vec<String> = (0..10)
+                .map(|i| format!("memory://test/cancel10/part-{i}.parquet"))
+                .collect();
+            let file_url_refs: Vec<&str> = file_urls.iter().map(String::as_str).collect();
+            let manifest_url = test_store.put_manifest("cancel10/manifest", &file_url_refs);
+            let token = CancellationToken::new();
 
-        assert_that!(reader.schema())
-            .extracting_ref("data type of the first field", |s| s.field(0).data_type())
-            .is_equal_to(DataType::Timestamp(
-                arrow_schema::TimeUnit::Millisecond,
-                None,
-            ));
+            let reader = test_store
+                .create_reader_with_token(&manifest_url, 1, token.clone())
+                .unwrap();
+            token.cancel();
 
-        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-        assert_that!(batches.len()).is_equal_to(1);
-        let col = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow_array::TimestampMillisecondArray>()
-            .unwrap();
-        assert_that!(col.len()).is_equal_to(3);
-        assert_that!(col.value(0)).is_equal_to(year_1_ms);
-        assert_that!(col.value(1)).is_equal_to(year_9999_ms);
-        assert_that!(col.null_count()).is_equal_to(1);
-    }
-
-    #[test]
-    fn test_cancel_terminates_reader() {
-        use tokio_util::sync::CancellationToken;
-
-        let (store, rt) = make_test_store();
-
-        // Write 10 small Parquet files so the channel buffer (4) fills before
-        // cancellation fires, guaranteeing the cancel branch is exercised.
-        for i in 0..10i32 {
-            let batch = make_batch(&[i]);
-            rt.block_on(async {
-                store
-                    .put(
-                        &Path::from(format!("cancel10/part-{i}.parquet")),
-                        to_parquet_bytes(&batch).into(),
-                    )
-                    .await
-                    .unwrap();
+            let results: Vec<_> = reader.collect();
+            assert_that!(results).any_satisfies(|r| match r {
+                Err(arrow_schema::ArrowError::ExternalError(inner)) => inner
+                    .downcast_ref::<adbc_core::error::Error>()
+                    .is_some_and(|e| e.status == adbc_core::error::Status::Cancelled),
+                _ => false,
             });
         }
-        let file_urls: Vec<String> = (0..10)
-            .map(|i| format!("memory://test/cancel10/part-{i}.parquet"))
-            .collect();
-        let file_url_refs: Vec<&str> = file_urls.iter().map(String::as_str).collect();
-        let manifest_url = put_manifest(&store, &rt, "cancel10/manifest", &file_url_refs);
-
-        let token = CancellationToken::new();
-        let reader = AthenaParquetReader::try_new(
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            rt.handle().clone(),
-            &manifest_url,
-            1,
-            8192,
-            None,
-            token.clone(),
-        )
-        .unwrap();
-
-        // Cancel before consuming any batches.
-        token.cancel();
-
-        // Collect everything the reader produces — it must terminate.
-        let results: Vec<_> = reader.collect();
-
-        // There must be at least one cancellation error in the output.
-        assert_that!(results).any_satisfies(|r| match r {
-            Err(e) => format!("{e:?}").to_lowercase().contains("cancel"),
-            Ok(_) => false,
-        });
     }
 }

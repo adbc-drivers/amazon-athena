@@ -531,129 +531,165 @@ impl Optionable for AthenaDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use adbc_core::options::{IngestMode, OptionDatabase, OptionStatement, OptionValue};
-    use adbc_core::{Connection, Optionable, Statement};
+    use adbc_core::{
+        Connection, Statement,
+        error::Status,
+        options::{IngestMode, OptionStatement},
+    };
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use asserting::prelude::*;
     use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
+    use rstest::*;
 
-    mod parse_uri {
+    mod set_option {
         use super::*;
 
-        #[test]
-        fn test_with_workgroup() {
-            let result = parse_uri("athena://myworkgroup").unwrap();
-            assert_that!(result).is_equal_to("myworkgroup");
-        }
+        mod uri {
+            use super::*;
 
-        #[test]
-        fn test_empty_host_defaults_to_primary() {
-            let result = parse_uri("athena://").unwrap();
-            assert_that!(result).is_equal_to("primary");
-        }
+            fn workgroup_option_value_after_setting_uri(uri: &str) -> Result<String> {
+                let mut database = AthenaDatabase::default();
+                database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()))?;
+                database.get_option_string(OptionDatabase::Other("athena.work_group".to_string()))
+            }
 
-        #[test]
-        fn test_wrong_scheme_errors() {
-            assert_that!(parse_uri("jdbc:athena://myworkgroup")).is_err();
-            assert_that!(parse_uri("https://myworkgroup")).is_err();
+            #[test]
+            fn test_sets_the_workgroup_from_the_host() {
+                let workgroup = workgroup_option_value_after_setting_uri("athena://myworkgroup");
+
+                assert_that!(workgroup)
+                    .ok()
+                    .is_equal_to("myworkgroup".to_string());
+            }
+
+            #[test]
+            fn test_empty_host_sets_the_primary_workgroup() {
+                let workgroup = workgroup_option_value_after_setting_uri("athena://");
+
+                assert_that!(workgroup)
+                    .ok()
+                    .is_equal_to("primary".to_string());
+            }
+
+            #[rstest]
+            #[case("jdbc:athena://myworkgroup")]
+            #[case("https://myworkgroup")]
+            fn test_rejects_a_non_athena_scheme(#[case] uri: &str) {
+                let mut database = AthenaDatabase::default();
+
+                let result =
+                    database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()));
+
+                assert_that!(result)
+                    .err()
+                    .extracting_ref("status", |e| &e.status)
+                    .is_equal_to(Status::InvalidArguments);
+            }
         }
     }
 
     mod validate_auth_options {
         use super::*;
 
-        #[test]
-        fn test_default_chain() {
-            assert_that!(validate_auth_options(AuthType::Iam, None, None, None, None)).is_ok();
+        mod when_auth_type_is_iam {
+            use super::*;
+
+            #[test]
+            fn test_accepts_no_credential_options() {
+                let result = validate_auth_options(AuthType::Iam, None, None, None, None);
+
+                assert_that!(result).is_ok();
+            }
+
+            #[rstest]
+            #[case(Some("AKIA"), None, None)]
+            #[case(None, Some("secret"), None)]
+            #[case(None, None, Some("token"))]
+            fn test_does_not_accept_access_keys(
+                #[case] access_key_id: Option<&str>,
+                #[case] secret_access_key: Option<&str>,
+                #[case] session_token: Option<&str>,
+            ) {
+                let result = validate_auth_options(
+                    AuthType::Iam,
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                    None,
+                );
+
+                assert_that!(result).is_err();
+            }
+
+            #[test]
+            fn test_does_not_accept_a_profile() {
+                let result = validate_auth_options(AuthType::Iam, None, None, None, Some("dev"));
+
+                assert_that!(result).is_err();
+            }
         }
 
-        #[test]
-        fn test_access_key() {
-            assert_that!(validate_auth_options(
-                AuthType::AccessKey,
-                Some("AKIA"),
-                Some("secret"),
-                Some("token"),
-                None,
-            ))
-            .is_ok();
+        mod when_auth_type_is_access_key {
+            use super::*;
+
+            #[test]
+            fn test_accepts_access_keys() {
+                let result = validate_auth_options(
+                    AuthType::AccessKey,
+                    Some("AKIA"),
+                    Some("secret"),
+                    Some("token"),
+                    None,
+                );
+
+                assert_that!(result).is_ok();
+            }
+
+            #[test]
+            fn test_does_not_accept_a_profile() {
+                let result = validate_auth_options(
+                    AuthType::AccessKey,
+                    Some("AKIA"),
+                    Some("secret"),
+                    None,
+                    Some("dev"),
+                );
+
+                assert_that!(result).is_err();
+            }
         }
 
-        #[test]
-        fn test_profile() {
-            assert_that!(validate_auth_options(
-                AuthType::Profile,
-                None,
-                None,
-                None,
-                Some("dev")
-            ))
-            .is_ok();
-        }
+        mod when_auth_type_is_profile {
+            use super::*;
 
-        #[test]
-        fn test_default_chain_does_not_accept_access_keys() {
-            assert_that!(validate_auth_options(
-                AuthType::Iam,
-                Some("AKIA"),
-                None,
-                None,
-                None
-            ))
-            .is_err();
-            assert_that!(validate_auth_options(
-                AuthType::Iam,
-                None,
-                Some("secret"),
-                None,
-                None
-            ))
-            .is_err();
-        }
+            #[test]
+            fn test_accepts_a_profile() {
+                let result =
+                    validate_auth_options(AuthType::Profile, None, None, None, Some("dev"));
 
-        #[test]
-        fn test_default_chain_does_not_accept_a_profile() {
-            assert_that!(validate_auth_options(
-                AuthType::Iam,
-                None,
-                None,
-                None,
-                Some("dev")
-            ))
-            .is_err();
-        }
+                assert_that!(result).is_ok();
+            }
 
-        #[test]
-        fn test_access_key_does_not_accept_a_profile() {
-            assert_that!(validate_auth_options(
-                AuthType::AccessKey,
-                Some("AKIA"),
-                Some("secret"),
-                None,
-                Some("dev"),
-            ))
-            .is_err();
-        }
+            #[rstest]
+            #[case(Some("AKIA"), None, None)]
+            #[case(None, Some("secret"), None)]
+            #[case(None, None, Some("token"))]
+            fn test_does_not_accept_access_keys(
+                #[case] access_key_id: Option<&str>,
+                #[case] secret_access_key: Option<&str>,
+                #[case] session_token: Option<&str>,
+            ) {
+                let result = validate_auth_options(
+                    AuthType::Profile,
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                    Some("dev"),
+                );
 
-        #[test]
-        fn test_profile_does_not_accept_access_keys() {
-            assert_that!(validate_auth_options(
-                AuthType::Profile,
-                Some("AKIA"),
-                None,
-                None,
-                Some("dev")
-            ))
-            .is_err();
-            assert_that!(validate_auth_options(
-                AuthType::Profile,
-                None,
-                Some("secret"),
-                None,
-                Some("dev")
-            ))
-            .is_err();
+                assert_that!(result).is_err();
+            }
         }
     }
 

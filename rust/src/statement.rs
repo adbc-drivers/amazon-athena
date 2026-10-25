@@ -905,6 +905,7 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field};
+    use asserting::prelude::*;
     use aws_sdk_athena::operation::get_query_execution::GetQueryExecutionOutput;
     use aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput;
     use aws_sdk_athena::operation::start_query_execution::{
@@ -978,55 +979,6 @@ mod tests {
         })
     }
 
-    #[rstest]
-    #[case("INSERT INTO t SELECT 1")]
-    #[case("CREATE TABLE t (x int)")]
-    #[case("UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')")]
-    #[case("PREPARE p FROM SELECT 1")]
-    fn test_execute_schema_returns_empty_schema_for_update_count_statements(
-        #[case] query: &str,
-        refuses_start_query_execution: Rule,
-    ) -> Result<()> {
-        let mut statement = offline_statement(&[&refuses_start_query_execution]);
-        statement.set_sql_query(query)?;
-        assert_eq!(statement.execute_schema()?, Schema::empty());
-        Ok(())
-    }
-
-    #[rstest]
-    #[case("INSERT INTO t SELECT 1")]
-    #[case("CREATE TABLE t (x int)")]
-    #[case("UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')")]
-    #[case("PREPARE p FROM SELECT 1")]
-    fn test_execute_schema_does_not_start_a_query_for_update_count_statements(
-        #[case] query: &str,
-        refuses_start_query_execution: Rule,
-    ) -> Result<()> {
-        let mut statement = offline_statement(&[&refuses_start_query_execution]);
-        statement.set_sql_query(query)?;
-        statement.execute_schema()?;
-        assert_eq!(refuses_start_query_execution.num_calls(), 0);
-        Ok(())
-    }
-
-    #[rstest]
-    #[case("SHOW TABLES")]
-    #[case("DESCRIBE t")]
-    #[case("EXPLAIN SELECT 1")]
-    #[case("EXECUTE p")]
-    #[case("EXPLAIN ANALYZE SELECT 1")]
-    fn test_execute_schema_refuses_unsupported_statements_before_running_anything(
-        #[case] query: &str,
-        refuses_start_query_execution: Rule,
-    ) -> Result<()> {
-        let mut statement = offline_statement(&[&refuses_start_query_execution]);
-        statement.set_sql_query(query)?;
-        let error = statement.execute_schema().err().map(|e| e.status);
-        assert_eq!(error, Some(Status::NotImplemented));
-        assert_eq!(refuses_start_query_execution.num_calls(), 0);
-        Ok(())
-    }
-
     #[fixture]
     fn succeeded_two_column_query() -> [Rule; 3] {
         let start = mock!(Client::start_query_execution)
@@ -1070,37 +1022,134 @@ mod tests {
         [start, poll, results]
     }
 
-    #[rstest]
-    fn test_execute_schema_maps_result_set_metadata_to_arrow_schema(
-        succeeded_two_column_query: [Rule; 3],
-    ) -> Result<()> {
-        let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
-        statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
+    mod execute_schema {
+        use super::*;
 
-        assert_eq!(
-            statement.execute_schema()?,
-            Schema::new(vec![
-                athena_field("n", DataType::Int32, "INTEGER"),
-                athena_field("s", DataType::Utf8, "VARCHAR"),
-            ])
-        );
-        Ok(())
-    }
+        mod when_the_statement_returns_an_update_count {
+            use super::*;
 
-    #[rstest]
-    fn test_execute_schema_records_get_query_results_as_the_execution_mode(
-        succeeded_two_column_query: [Rule; 3],
-    ) -> Result<()> {
-        let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
-        statement.state.execution_mode = ExecutionMode::UnloadParquet;
-        statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
+            #[rstest]
+            #[case("INSERT INTO t SELECT 1")]
+            #[case("CREATE TABLE t (x int)")]
+            #[case("UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')")]
+            #[case("PREPARE p FROM SELECT 1")]
+            fn test_returns_an_empty_schema(
+                #[case] query: &str,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query(query)?;
 
-        statement.execute_schema()?;
+                let schema = statement.execute_schema();
 
-        assert_eq!(
-            statement.last_execution_mode,
-            Some(ExecutionMode::GetQueryResults)
-        );
-        Ok(())
+                assert_that!(schema).ok().is_equal_to(Schema::empty());
+                Ok(())
+            }
+
+            #[rstest]
+            #[case("INSERT INTO t SELECT 1")]
+            #[case("CREATE TABLE t (x int)")]
+            #[case("UNLOAD (SELECT 1) TO 's3://b/p/' WITH (format = 'PARQUET')")]
+            #[case("PREPARE p FROM SELECT 1")]
+            fn test_does_not_start_a_query(
+                #[case] query: &str,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query(query)?;
+
+                statement.execute_schema()?;
+
+                assert_that!(refuses_start_query_execution.num_calls()).is_equal_to(0);
+                Ok(())
+            }
+        }
+
+        mod when_the_statement_is_not_supported {
+            use super::*;
+
+            #[rstest]
+            #[case("SHOW TABLES")]
+            #[case("DESCRIBE t")]
+            #[case("EXPLAIN SELECT 1")]
+            #[case("EXECUTE p")]
+            #[case("EXPLAIN ANALYZE SELECT 1")]
+            fn test_returns_not_implemented(
+                #[case] query: &str,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query(query)?;
+
+                let schema = statement.execute_schema();
+
+                assert_that!(schema)
+                    .err()
+                    .extracting_ref("status", |e| &e.status)
+                    .is_equal_to(Status::NotImplemented);
+                Ok(())
+            }
+
+            #[rstest]
+            #[case("SHOW TABLES")]
+            #[case("DESCRIBE t")]
+            #[case("EXPLAIN SELECT 1")]
+            #[case("EXECUTE p")]
+            #[case("EXPLAIN ANALYZE SELECT 1")]
+            fn test_does_not_start_a_query(
+                #[case] query: &str,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query(query)?;
+
+                let _ = statement.execute_schema();
+
+                assert_that!(refuses_start_query_execution.num_calls()).is_equal_to(0);
+                Ok(())
+            }
+        }
+
+        mod when_the_statement_is_a_query {
+            use super::*;
+
+            #[rstest]
+            fn test_maps_result_set_metadata_to_arrow_schema(
+                succeeded_two_column_query: [Rule; 3],
+            ) -> Result<()> {
+                let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
+                statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
+
+                let schema = statement.execute_schema();
+
+                assert_that!(schema).ok().is_equal_to(Schema::new(vec![
+                    athena_field("n", DataType::Int32, "INTEGER"),
+                    athena_field("s", DataType::Utf8, "VARCHAR"),
+                ]));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_records_getqueryresults_as_the_last_execution_mode_in_unload_mode(
+                succeeded_two_column_query: [Rule; 3],
+            ) -> Result<()> {
+                let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
+                statement.set_option(
+                    OptionStatement::Other("athena.statement.execution_mode".to_string()),
+                    OptionValue::String("unload_parquet".to_string()),
+                )?;
+                statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
+
+                statement.execute_schema()?;
+
+                let last_execution_mode = statement.get_option_string(OptionStatement::Other(
+                    "athena.statement.last_execution_mode".to_string(),
+                ));
+                assert_that!(last_execution_mode)
+                    .ok()
+                    .is_equal_to("getqueryresults".to_string());
+                Ok(())
+            }
+        }
     }
 }
