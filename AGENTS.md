@@ -48,7 +48,8 @@ use `~/.cargo` for Rust, or the `.pixi` directory inside the repo for Python.
 
 ---
 
-`unwrap` and `expect` are strictly forbidden. Prefer `map_err`.
+`unwrap` and `expect` are strictly forbidden, except in tests.
+Prefer `map_err`.
 
 ---
 
@@ -156,7 +157,18 @@ pixi run make
 ```
 
 You can use `cargo build` to check if it compiles and if there are warnings,
-but you must `pixi run make` before running tests.
+but you must `pixi run make` before running the validation tests.
+
+## Testing: Unit tests
+
+From the `rust` subdirectory:
+
+```
+cargo test
+```
+
+The Rust unit tests can use [rstest](https://docs.rs/rstest/latest/rstest/) for
+fixtures and parameterized tests.
 
 ## Testing: Validation Suite
 
