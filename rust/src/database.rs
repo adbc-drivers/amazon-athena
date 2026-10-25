@@ -539,34 +539,6 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
 
-    /// A request sent through the client returned by [`recording_http_client`].
-    #[derive(Debug)]
-    struct RecordedRequest {
-        uri: String,
-        /// Whether this was an Athena API call (identified by its X-Amz-Target
-        /// header), as opposed to e.g. an S3 call.
-        is_athena: bool,
-    }
-
-    /// An HTTP client that records every request and answers each one with an
-    /// empty 200 response.
-    fn recording_http_client() -> (SharedHttpClient, Arc<Mutex<Vec<RecordedRequest>>>) {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        let http_client = infallible_client_fn(move |req| {
-            let is_athena = req
-                .headers()
-                .get("x-amz-target")
-                .is_some_and(|t| t.as_bytes().starts_with(b"AmazonAthena."));
-            recorded.lock().unwrap().push(RecordedRequest {
-                uri: req.uri().to_string(),
-                is_athena,
-            });
-            http::Response::builder().status(200).body("").unwrap()
-        });
-        (http_client, requests)
-    }
-
     #[test]
     fn test_parse_uri_with_workgroup() {
         let result = parse_uri("athena://myworkgroup").unwrap();
@@ -750,7 +722,18 @@ mod tests {
             .unwrap();
         }
 
-        let (http_client, requests) = recording_http_client();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let http_client = infallible_client_fn(move |req| {
+            if !req
+                .headers()
+                .get("x-amz-target")
+                .is_some_and(|t| t.as_bytes().starts_with(b"AmazonAthena."))
+            {
+                recorded.lock().unwrap().push(req.uri().to_string());
+            }
+            http::Response::builder().status(200).body("").unwrap()
+        });
 
         // ensure an S3 API call by initiating a bulk ingest
         let mut conn = db.create_connection(vec![], Some(http_client)).unwrap();
@@ -771,11 +754,7 @@ mod tests {
         let _ = stmt.execute_update();
 
         let requests = requests.lock().unwrap();
-        let s3_uris: Vec<&String> = requests
-            .iter()
-            .filter(|r| !r.is_athena)
-            .map(|r| &r.uri)
-            .collect();
+        let s3_uris: Vec<&String> = requests.iter().collect();
         assert!(
             !s3_uris.is_empty(),
             "expected bulk ingest to send an S3 request, got {requests:?}"
