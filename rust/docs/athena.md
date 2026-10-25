@@ -160,9 +160,9 @@ dbapi.connect(
 ``athena.aws.athena_endpoint``
 : Type: string. Default: not set (uses AWS SDK default).
 
-  The endpoint to use when making API requests, overriding the default endpoint
-  constructed by the AWS SDK. Even though the endpoint often contains the
-  region, the region must be set separately.
+  The endpoint to use when making Athena API requests, overriding the default
+  endpoint constructed by the AWS SDK. Even though the endpoint often contains
+  the region, the region must be set separately.
 
 ### Options Affecting AWS Authentication
 
