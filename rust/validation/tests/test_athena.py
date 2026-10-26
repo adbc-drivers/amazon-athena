@@ -439,6 +439,41 @@ def test_unload_reader_parallelism_invalid(
 
 
 # ---------------------------------------------------------------------------
+# athena.aws.athena_endpoint
+# ---------------------------------------------------------------------------
+
+
+def test_athena_endpoint_database(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """athena.aws.athena_endpoint set on the database should be retrievable."""
+    endpoint = "https://athena.us-east-2.api.aws"
+    params = {
+        **db_kwargs,
+        "athena.aws.athena_endpoint": endpoint,
+    }
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        got = db.get_option("athena.aws.athena_endpoint")
+        assert got == endpoint
+
+
+def test_athena_endpoint_validation(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """Setting athena.aws.athena_endpoint to a non-URL should fail."""
+    params = {k: v for k, v in db_kwargs.items() if k != "athena.aws.athena_endpoint"}
+    params["athena.aws.athena_endpoint"] = "ftp:// athena.us-east-2.api.aws"
+    with (
+        pytest.raises(
+            adbc_driver_manager.OperationalError, match="endpoint is not a valid URI"
+        ),
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
+        adbc_driver_manager.AdbcConnection(db),
+    ):
+        pass
+
+
+# ---------------------------------------------------------------------------
 # execute_partitions / read_partition
 # ---------------------------------------------------------------------------
 

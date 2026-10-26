@@ -85,6 +85,8 @@ debug = true
 linker_messages = "allow"
 
 [dev-dependencies]
+aws-smithy-http-client = { version = "1", features = ["test-util"] }
+http = "1"
 aws-sdk-athena = { version = "1.104.0", default-features = false, features = [
     "test-util",
 ] }
