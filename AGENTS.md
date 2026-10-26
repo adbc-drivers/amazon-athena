@@ -21,10 +21,22 @@ useful starting point.
 
 ## General Guidelines
 
-Use the correct copyright header:
+Use this copyright header:
 
 ```
-Copyright (c) 2026 Columnar Technologies Inc.  All rights reserved.
+Copyright (c) 2026 ADBC Drivers Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 ```
 
 Adjust the year and comment syntax for the file.
@@ -36,7 +48,8 @@ use `~/.cargo` for Rust, or the `.pixi` directory inside the repo for Python.
 
 ---
 
-`unwrap` and `expect` are strictly forbidden. Prefer `map_err`.
+`unwrap` and `expect` are strictly forbidden, except in tests.
+Prefer `map_err`.
 
 ---
 
@@ -114,7 +127,8 @@ should be used sparingly.
 
 ---
 
-Athena has two SQL parsers with **different identifier quoting rules**:
+Athena engine version 3 has two SQL parsers with **different identifier quoting
+rules**:
 
 - **DDL (Hive SQL)** — `CREATE TABLE`, `DROP TABLE`, etc.: use **backticks** (`` ` ``).
   Using double-quotes in DDL causes a `MALFORMED_QUERY` error.
@@ -128,6 +142,10 @@ In the Rust driver (`execute_bulk_ingest`):
 In the validation framework (`athena.py`), `quote_one_identifier` returns
 double-quotes (for DML), while `drop_table` is overridden to use backticks
 (for DDL). Do not "fix" this apparent inconsistency — it is intentional.
+
+Athena DuckDB has the same SQL parser for all queries. This uses DuckDB syntax
+and only **double-quotes** to quote identifiers. Using backticks in Athena
+DuckDB causes queries to fail.
 
 ---
 
@@ -144,7 +162,18 @@ pixi run make
 ```
 
 You can use `cargo build` to check if it compiles and if there are warnings,
-but you must `pixi run make` before running tests.
+but you must `pixi run make` before running the validation tests.
+
+## Testing: Unit tests
+
+From the `rust` subdirectory:
+
+```
+cargo test
+```
+
+The Rust unit tests can use [rstest](https://docs.rs/rstest/latest/rstest/) for
+fixtures and parameterized tests.
 
 ## Testing: Validation Suite
 
