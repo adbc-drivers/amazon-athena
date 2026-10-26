@@ -697,7 +697,7 @@ mod tests {
                 OptionDatabase::Other("athena.aws.athena_endpoint".to_string()),
                 OptionValue::String("".to_string()),
             )
-            .expect_err("empty endpoind should error");
+            .expect_err("empty endpoint should error");
         assert_eq!(err.status, adbc_core::error::Status::InvalidArguments);
         assert!(err.message.contains("Athena endpoint cannot be empty"));
     }
