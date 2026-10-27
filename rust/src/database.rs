@@ -76,6 +76,7 @@ impl Default for AthenaDatabase {
 
 #[derive(Debug, PartialEq)]
 struct EngineMetadata {
+    engine_version: String,
     dialect: Dialect,
 }
 
@@ -301,7 +302,14 @@ impl AthenaDatabase {
             let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
             let s3_client = aws_sdk_s3::Client::new(&config);
 
-            let _engine_metadata = self.load_engine_metadata(&athena_client, &work_group).await;
+            let engine_metadata = self
+                .load_engine_metadata(&athena_client, &work_group)
+                .await?;
+            tracing::debug!(
+                work_group = work_group.as_str(),
+                engine_version = engine_metadata.engine_version.as_str(),
+                "connected"
+            );
 
             Ok::<_, Error>((
                 athena_client,
@@ -384,7 +392,10 @@ impl AthenaDatabase {
                             .to_adbc());
                     }
                 };
-                Ok(EngineMetadata { dialect })
+                Ok(EngineMetadata {
+                    engine_version: effective_engine_version,
+                    dialect,
+                })
             })
     }
 }
@@ -587,8 +598,21 @@ mod tests {
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
+    use aws_smithy_types::body::SdkBody;
     use googletest::prelude::*;
     use rstest::*;
+
+    /// Creates a response looking like a valid work group response with a name
+    /// and an effective engine version.
+    fn valid_work_group_response(req: &http::Request<SdkBody>) -> http::Response<&'static str> {
+        let body = match req.headers().get("x-amz-target") {
+            Some(target) if target == "AmazonAthena.GetWorkGroup" => {
+                r#"{"WorkGroup": {"Name": "my_work_group", "Configuration": {"EngineVersion": {"EffectiveEngineVersion": "Athena engine version 3"}}}}"#
+            }
+            _ => "",
+        };
+        http::Response::builder().status(200).body(body).unwrap()
+    }
 
     #[fixture]
     fn configured_db() -> AthenaDatabase {
@@ -770,24 +794,6 @@ mod tests {
     mod set_athena_endpoint_option {
         use super::*;
 
-        #[fixture]
-        fn configured_db() -> AthenaDatabase {
-            let mut db = AthenaDatabase::default();
-            for (key, value) in [
-                ("athena.aws.region", "us-east-1"),
-                ("athena.auth_type", "access_key"),
-                ("athena.aws.access_key_id", "AKIDEXAMPLE"),
-                ("athena.aws.secret_access_key", "secret"),
-            ] {
-                db.set_option(
-                    OptionDatabase::Other(key.to_string()),
-                    OptionValue::String(value.to_string()),
-                )
-                .unwrap();
-            }
-            db
-        }
-
         #[test]
         fn test_has_no_initial_endpoint() {
             let db = AthenaDatabase::default();
@@ -894,14 +900,21 @@ mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let recorded = Arc::clone(&requests);
             let http_client = infallible_client_fn(move |req| {
-                if !req
+                let target = req
                     .headers()
                     .get("x-amz-target")
-                    .is_some_and(|t| t.as_bytes().starts_with(b"AmazonAthena."))
-                {
+                    .and_then(|v| v.to_str().ok());
+                let is_athena_request = target.map_or(false, |v| v.starts_with("AmazonAthena"));
+                let is_work_group_request =
+                    target.map_or(false, |v| v == "AmazonAthena.GetWorkGroup");
+                if !is_athena_request {
                     recorded.lock().unwrap().push(req.uri().to_string());
                 }
-                http::Response::builder().status(200).body("").unwrap()
+                if is_work_group_request {
+                    valid_work_group_response(&req)
+                } else {
+                    http::Response::builder().status(200).body("").unwrap()
+                }
             });
 
             // ensure an S3 API call by initiating a bulk ingest
@@ -938,6 +951,7 @@ mod tests {
 
     mod connecting {
         use super::*;
+        use tracing_test::traced_test;
 
         #[rstest]
         fn test_loads_the_work_group(mut configured_db: AthenaDatabase) {
@@ -971,11 +985,33 @@ mod tests {
             let _ = configured_db.create_connection(vec![], builder);
 
             let request = rx.expect_request();
-            let user_agent = request.headers().get("User-Agent");
-            assert_that!(
-                user_agent,
-                some(contains_regex(r"lib/AthenaADBC/\d+\.\d+\.\d+"))
-            );
+            let user_agent = request
+                .headers()
+                .get("User-Agent")
+                .expect("User-Agent header to be set");
+            assert_that!(user_agent, contains_regex(r"lib/AthenaADBC/\d+\.\d+\.\d+"));
+        }
+
+        #[rstest]
+        #[traced_test]
+        fn test_logs_the_work_group_and_engine_version_when_connected(
+            mut configured_db: AthenaDatabase,
+        ) {
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.work_group".to_string()),
+                    OptionValue::String("my_work_group".to_string()),
+                )
+                .unwrap();
+            let http_client = infallible_client_fn(|req| valid_work_group_response(&req));
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+
+            configured_db.create_connection(vec![], builder).unwrap();
+
+            assert!(logs_contain("connected"));
+            assert!(logs_contain(r#"work_group="my_work_group""#));
+            assert!(logs_contain(r#"engine_version="Athena engine version 3""#));
         }
 
         mod when_load_engine_metadata {
