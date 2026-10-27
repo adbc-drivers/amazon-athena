@@ -172,8 +172,47 @@ From the `rust` subdirectory:
 cargo test
 ```
 
-The Rust unit tests can use [rstest](https://docs.rs/rstest/latest/rstest/) for
-fixtures and parameterized tests.
+Unit tests should cover the public interface of a module, not private functions.
+The exception is when a public function’s dependencies (e.g. API clients)
+cannot be injected through the public interface. In that case, extract the
+logic into a private function that accepts those dependencies as parameters,
+and have the public function do only minimal setup before calling it. Tests
+may then call the private function directly, passing in mocks or fakes.
+
+Within a test case, use the arrange, act, assert pattern: set up the test
+environment, then perform the action, and finally assert the expected outcome.
+Tests should test only one thing, but this does not necessarily mean that
+there is only one assertion – multiple assertions can be needed to test
+different aspects of the expected outcome.
+
+Use descriptive names for test cases. Use the prefix `test_` and describe the
+expected behavior. For example `test_default_chain_does_not_accept_access_keys`,
+not `test_validate_auth_option_1`. Avoid using "and" in test names – if "and"
+is required, the test probably tests more than one thing.
+
+When the tests of a module cover multiple functions, group the tests in modules
+named from the function (optionally with a `_test` suffix to avoid shadowing
+the function name). Also use modules to further group tests that share a
+specific context. For example, instead of many tests with a suffix like
+`_when_the_value_is_empty`, group them together in a module called
+`when_the_value_is_empty`.
+
+Extract shared setup into helper functions. This keeps individual test bodies
+focused on the action and assertion. Use [rstest](https://docs.rs/rstest/latest/rstest/)'s
+`#[fixture]` when the setup is non-trivial and used by many tests, and a plain
+function otherwise.
+
+Prefer [googletest](https://docs.rs/googletest/latest/googletest/)'s `assert_that!`
+over Rust's built in assertion macros.
+
+When mocking the AWS SDK use [aws_smithy_mocks](https://docs.rs/aws-smithy-mocks/latest/aws_smithy_mocks/)
+(`mock!`, `mock_client!`, `Rule`, `RuleMode`) to create offline clients for
+unit tests that exercise statement execution without network access.
+
+When asserting that a result is `Err`, always assert the error type, status,
+code, or message – never use just `assert_that!(res, err(anything()))`.
+Functions often return different errors in different conditions, and it's
+important that tests fail for the right reasons.
 
 ## Testing: Validation Suite
 

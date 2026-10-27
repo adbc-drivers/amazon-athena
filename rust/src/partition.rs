@@ -137,55 +137,68 @@ pub(crate) fn read_parquet_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::Error;
+    use googletest::prelude::*;
+    use rstest::rstest;
 
-    #[test]
-    fn test_round_trip_parquet() {
-        let desc = PartitionDescriptor {
-            location: "s3://bucket/prefix/file.parquet".to_string(),
-            file_type: FileType::Parquet,
+    fn descriptor(file_type: FileType) -> PartitionDescriptor {
+        PartitionDescriptor {
+            location: "s3://bucket/prefix/file".to_string(),
+            file_type,
             query_id: "abc123".to_string(),
-        };
-        let bytes = desc.to_bytes();
-        let decoded = PartitionDescriptor::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.location, desc.location);
-        assert_eq!(decoded.file_type, desc.file_type);
-        assert_eq!(decoded.query_id, desc.query_id);
+        }
     }
 
-    #[test]
-    fn test_round_trip_csv() {
-        let desc = PartitionDescriptor {
-            location: "s3://bucket/query.csv".to_string(),
-            file_type: FileType::Csv,
-            query_id: "def456".to_string(),
-        };
-        let bytes = desc.to_bytes();
-        let decoded = PartitionDescriptor::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.file_type, FileType::Csv);
-        assert_eq!(decoded.query_id, "def456");
+    mod to_bytes {
+        use super::*;
+
+        #[rstest]
+        #[case(FileType::Parquet, "\"parquet\"")]
+        #[case(FileType::Csv, "\"csv\"")]
+        fn test_serializes_file_type_as_snake_case(
+            #[case] file_type: FileType,
+            #[case] expected: &str,
+        ) {
+            let desc = descriptor(file_type);
+
+            let bytes = desc.to_bytes();
+
+            assert_that!(String::from_utf8(bytes), ok(contains_substring(expected)));
+        }
     }
 
-    #[test]
-    fn test_from_bytes_invalid() {
-        let result = PartitionDescriptor::from_bytes(b"not json");
-        assert!(result.is_err());
-    }
+    mod from_bytes {
+        use adbc_core::error::Status;
 
-    #[test]
-    fn test_file_type_serialized_as_snake_case() {
-        let desc = PartitionDescriptor {
-            location: "s3://b/f".to_string(),
-            file_type: FileType::Parquet,
-            query_id: "q".to_string(),
-        };
-        let json = String::from_utf8(desc.to_bytes()).unwrap();
-        assert!(json.contains("\"parquet\""), "got: {json}");
-        let desc2 = PartitionDescriptor {
-            location: "s3://b/f".to_string(),
-            file_type: FileType::Csv,
-            query_id: "q".to_string(),
-        };
-        let json2 = String::from_utf8(desc2.to_bytes()).unwrap();
-        assert!(json2.contains("\"csv\""), "got: {json2}");
+        use super::*;
+
+        #[rstest]
+        #[case(FileType::Parquet)]
+        #[case(FileType::Csv)]
+        fn test_decodes_the_output_of_to_bytes(#[case] file_type: FileType) {
+            let desc = descriptor(file_type.clone());
+            let bytes = desc.to_bytes();
+
+            let decoded = PartitionDescriptor::from_bytes(&bytes);
+
+            assert_that!(
+                decoded,
+                ok(matches_pattern!(PartitionDescriptor {
+                    location: eq("s3://bucket/prefix/file"),
+                    file_type: eq(&file_type),
+                    query_id: eq("abc123"),
+                }))
+            );
+        }
+
+        #[test]
+        fn test_rejects_invalid_json() {
+            let result = PartitionDescriptor::from_bytes(b"not json");
+
+            assert_that!(
+                result,
+                err(field!(&Error.status, eq(Status::InvalidArguments)))
+            );
+        }
     }
 }

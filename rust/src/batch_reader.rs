@@ -671,69 +671,102 @@ impl RecordBatchReader for SingleBatchReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_sdk_athena::types::ColumnInfo;
+    use aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput;
+    use aws_sdk_athena::types::{ColumnInfo, ResultSet, ResultSetMetadata};
+    use aws_smithy_mocks::{mock, mock_client};
+    use googletest::prelude::*;
+    use rstest::rstest;
 
-    fn column(name: &str, type_name: &str, precision: i32, scale: i32) -> Result<ColumnInfo> {
-        ColumnInfo::builder()
-            .name(name)
-            .r#type(type_name)
-            .precision(precision)
-            .scale(scale)
-            .build()
-            .map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("build column info")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })
-    }
+    mod fetch_result_set_schema {
+        use super::*;
 
-    #[test]
-    fn test_column_info_to_schema_maps_types_and_metadata() -> Result<()> {
-        let columns = vec![
-            column("b", "boolean", 0, 0)?,
-            column("i", "integer", 10, 0)?,
-            column("f", "float", 17, 0)?,
-            column("r", "real", 0, 0)?,
-            column("d", "decimal", 12, 3)?,
-            column("ts", "timestamp with time zone", 3, 0)?,
-            column("s", "varchar", 2147483647, 0)?,
-            column("arr", "array", 0, 0)?,
-        ];
-        let schema = column_info_to_schema(&columns);
-        let types: Vec<&DataType> = schema.fields().iter().map(|f| f.data_type()).collect();
-        assert_eq!(
-            types,
-            vec![
-                &DataType::Boolean,
-                &DataType::Int32,
-                &DataType::Float32,
-                &DataType::Float32,
-                &DataType::Decimal128(12, 3),
-                &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-                &DataType::Utf8,
-                &DataType::Utf8,
-            ]
-        );
-        let athena_types: Vec<&str> = schema
-            .fields()
-            .iter()
-            .filter_map(|f| f.metadata().get("ATHENA:type").map(String::as_str))
-            .collect();
-        assert_eq!(
-            athena_types,
-            vec![
-                "BOOLEAN",
-                "INTEGER",
-                "FLOAT",
-                "FLOAT",
-                "DECIMAL(12,3)",
-                "TIMESTAMP WITH TIME ZONE",
-                "VARCHAR",
-                "ARRAY"
-            ]
-        );
-        assert!(schema.fields().iter().all(|f| f.is_nullable()));
-        Ok(())
+        fn column(type_name: &str, precision: i32, scale: i32) -> ColumnInfo {
+            ColumnInfo::builder()
+                .name("c")
+                .r#type(type_name)
+                .precision(precision)
+                .scale(scale)
+                .build()
+                .unwrap()
+        }
+
+        fn fetch_schema(columns: Vec<ColumnInfo>) -> SchemaRef {
+            let metadata = ResultSetMetadata::builder()
+                .set_column_info(Some(columns))
+                .build();
+            let result_set = ResultSet::builder().result_set_metadata(metadata).build();
+            let results = mock!(Client::get_query_results)
+                .match_requests(|request| request.query_execution_id() == Some("query-1"))
+                .then_output(move || {
+                    GetQueryResultsOutput::builder()
+                        .result_set(result_set.clone())
+                        .build()
+                });
+            let client = mock_client!(aws_sdk_athena, [&results]);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(fetch_result_set_schema(&client, "query-1"))
+                .unwrap()
+        }
+
+        #[rstest]
+        #[case("boolean", 0, 0, DataType::Boolean)]
+        #[case("integer", 10, 0, DataType::Int32)]
+        #[case("float", 17, 0, DataType::Float32)]
+        #[case("real", 0, 0, DataType::Float32)]
+        #[case("decimal", 12, 3, DataType::Decimal128(12, 3))]
+        #[case(
+            "timestamp with time zone",
+            3,
+            0,
+            DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+        )]
+        #[case("varchar", 2147483647, 0, DataType::Utf8)]
+        #[case("array", 0, 0, DataType::Utf8)]
+        fn test_maps_athena_types_to_arrow_types(
+            #[case] type_name: &str,
+            #[case] precision: i32,
+            #[case] scale: i32,
+            #[case] expected: DataType,
+        ) {
+            let schema = fetch_schema(vec![column(type_name, precision, scale)]);
+
+            assert_that!(schema.field(0).data_type(), eq(&expected));
+        }
+
+        #[rstest]
+        #[case("boolean", 0, 0, "BOOLEAN")]
+        #[case("integer", 10, 0, "INTEGER")]
+        #[case("float", 17, 0, "FLOAT")]
+        #[case("real", 0, 0, "FLOAT")]
+        #[case("decimal", 12, 3, "DECIMAL(12,3)")]
+        #[case("timestamp with time zone", 3, 0, "TIMESTAMP WITH TIME ZONE")]
+        #[case("varchar", 2147483647, 0, "VARCHAR")]
+        #[case("array", 0, 0, "ARRAY")]
+        fn test_records_the_canonical_athena_type_in_field_metadata(
+            #[case] type_name: &str,
+            #[case] precision: i32,
+            #[case] scale: i32,
+            #[case] expected: &str,
+        ) {
+            let schema = fetch_schema(vec![column(type_name, precision, scale)]);
+
+            assert_that!(
+                schema.field(0).metadata().get("ATHENA:type"),
+                some(eq(expected))
+            );
+        }
+
+        #[test]
+        fn test_marks_every_field_nullable() {
+            let schema = fetch_schema(vec![column("boolean", 0, 0), column("varchar", 0, 0)]);
+
+            assert_that!(
+                schema.fields(),
+                each(predicate(|f: &arrow_schema::FieldRef| f.is_nullable()))
+            );
+        }
     }
 }
