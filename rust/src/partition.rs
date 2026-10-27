@@ -34,7 +34,7 @@ pub(crate) enum FileType {
     Csv,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PartitionDescriptor {
     pub location: String,
     pub file_type: FileType,
@@ -137,7 +137,8 @@ pub(crate) fn read_parquet_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asserting::prelude::*;
+    use adbc_core::error::Error;
+    use googletest::prelude::*;
     use rstest::rstest;
 
     fn descriptor(file_type: FileType) -> PartitionDescriptor {
@@ -162,9 +163,7 @@ mod tests {
 
             let bytes = desc.to_bytes();
 
-            assert_that!(String::from_utf8(bytes))
-                .ok()
-                .contains(expected);
+            assert_that!(String::from_utf8(bytes), ok(contains_substring(expected)));
         }
     }
 
@@ -177,19 +176,29 @@ mod tests {
         #[case(FileType::Parquet)]
         #[case(FileType::Csv)]
         fn test_decodes_the_output_of_to_bytes(#[case] file_type: FileType) {
-            let desc = descriptor(file_type);
+            let desc = descriptor(file_type.clone());
             let bytes = desc.to_bytes();
 
             let decoded = PartitionDescriptor::from_bytes(&bytes);
 
-            assert_that!(decoded).ok().is_equal_to(desc);
+            assert_that!(
+                decoded,
+                ok(matches_pattern!(PartitionDescriptor {
+                    location: eq("s3://bucket/prefix/file"),
+                    file_type: eq(&file_type),
+                    query_id: eq("abc123"),
+                }))
+            );
         }
 
         #[test]
         fn test_rejects_invalid_json() {
             let result = PartitionDescriptor::from_bytes(b"not json");
 
-            assert_that!(result).is_err();
+            assert_that!(
+                result,
+                err(field!(&Error.status, eq(Status::InvalidArguments)))
+            );
         }
     }
 }

@@ -531,6 +531,7 @@ impl Optionable for AthenaDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::{Error, Result};
     use adbc_core::{
         Connection, Statement,
         error::Status,
@@ -538,11 +539,11 @@ mod tests {
     };
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use asserting::prelude::*;
     use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
+    use googletest::prelude::*;
     use rstest::*;
 
-    mod set_option {
+    mod set_work_group_option {
         use super::*;
 
         mod uri {
@@ -558,18 +559,14 @@ mod tests {
             fn test_sets_the_workgroup_from_the_host() {
                 let workgroup = workgroup_option_value_after_setting_uri("athena://myworkgroup");
 
-                assert_that!(workgroup)
-                    .ok()
-                    .is_equal_to("myworkgroup".to_string());
+                assert_that!(workgroup, ok(eq("myworkgroup")));
             }
 
             #[test]
             fn test_empty_host_sets_the_primary_workgroup() {
                 let workgroup = workgroup_option_value_after_setting_uri("athena://");
 
-                assert_that!(workgroup)
-                    .ok()
-                    .is_equal_to("primary".to_string());
+                assert_that!(workgroup, ok(eq("primary")));
             }
 
             #[rstest]
@@ -581,10 +578,10 @@ mod tests {
                 let result =
                     database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()));
 
-                assert_that!(result)
-                    .err()
-                    .extracting_ref("status", |e| &e.status)
-                    .is_equal_to(Status::InvalidArguments);
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
             }
         }
     }
@@ -599,7 +596,7 @@ mod tests {
             fn test_accepts_no_credential_options() {
                 let result = validate_auth_options(AuthType::Iam, None, None, None, None);
 
-                assert_that!(result).is_ok();
+                assert_that!(result, ok(anything()));
             }
 
             #[rstest]
@@ -619,14 +616,20 @@ mod tests {
                     None,
                 );
 
-                assert_that!(result).is_err();
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
             }
 
             #[test]
             fn test_does_not_accept_a_profile() {
                 let result = validate_auth_options(AuthType::Iam, None, None, None, Some("dev"));
 
-                assert_that!(result).is_err();
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
             }
         }
 
@@ -643,7 +646,7 @@ mod tests {
                     None,
                 );
 
-                assert_that!(result).is_ok();
+                assert_that!(result, ok(anything()));
             }
 
             #[test]
@@ -656,7 +659,10 @@ mod tests {
                     Some("dev"),
                 );
 
-                assert_that!(result).is_err();
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
             }
         }
 
@@ -668,7 +674,7 @@ mod tests {
                 let result =
                     validate_auth_options(AuthType::Profile, None, None, None, Some("dev"));
 
-                assert_that!(result).is_ok();
+                assert_that!(result, ok(anything()));
             }
 
             #[rstest]
@@ -688,183 +694,179 @@ mod tests {
                     Some("dev"),
                 );
 
-                assert_that!(result).is_err();
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
             }
         }
     }
 
-    #[test]
-    fn test_has_no_initial_endpoint() {
-        let db = AthenaDatabase::default();
-        let err = db
-            .get_option_string(OptionDatabase::Other(
+    mod set_athena_endpoint_option {
+        use super::*;
+
+        #[fixture]
+        fn configured_db() -> AthenaDatabase {
+            let mut db = AthenaDatabase::default();
+            for (key, value) in [
+                ("athena.aws.region", "us-east-1"),
+                ("athena.auth_type", "access_key"),
+                ("athena.aws.access_key_id", "AKIDEXAMPLE"),
+                ("athena.aws.secret_access_key", "secret"),
+            ] {
+                db.set_option(
+                    OptionDatabase::Other(key.to_string()),
+                    OptionValue::String(value.to_string()),
+                )
+                .unwrap();
+            }
+            db
+        }
+
+        #[test]
+        fn test_has_no_initial_endpoint() {
+            let db = AthenaDatabase::default();
+            let res = db.get_option_string(OptionDatabase::Other(
                 "athena.aws.athena_endpoint".to_string(),
-            ))
-            .expect_err("athena.aws.athena_endpoint should be unset by default");
-        assert_eq!(err.status, adbc_core::error::Status::NotFound);
-        assert!(
-            err.message.contains("unknown option")
-                && err.message.contains("athena.aws.athena_endpoint"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn test_can_get_configured_endpoint() {
-        let opt = OptionDatabase::Other("athena.aws.athena_endpoint".to_string());
-        let mut db = AthenaDatabase::default();
-        db.set_option(
-            opt.clone(),
-            OptionValue::String("http://localhost:1234".to_string()),
-        )
-        .expect("the athena.aws.athena_endpoint option to be set");
-        let actual_value = db
-            .get_option_string(opt)
-            .expect("the athena.aws.athena_endpoint option to be returned");
-        assert_eq!("http://localhost:1234".to_string(), actual_value);
-    }
-
-    #[test]
-    fn test_connection_uses_default_athena_endpoint() {
-        let mut db = AthenaDatabase::default();
-        for (key, value) in [
-            ("athena.aws.region", "us-east-1"),
-            ("athena.auth_type", "access_key"),
-            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
-            ("athena.aws.secret_access_key", "secret"),
-        ] {
-            db.set_option(
-                OptionDatabase::Other(key.to_string()),
-                OptionValue::String(value.to_string()),
-            )
-            .unwrap();
+            ));
+            assert_that!(
+                res,
+                err(all![
+                    field!(&Error.status, eq(adbc_core::error::Status::NotFound)),
+                    field!(
+                        Error.message,
+                        all![
+                            contains_substring("unknown option"),
+                            contains_substring("athena.aws.athena_endpoint")
+                        ]
+                    ),
+                ])
+            );
         }
 
-        let (http_client, rx) = capture_request(None);
-        let builder =
-            aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(http_client);
-        let _ = db.create_connection(vec![], builder);
-
-        let request = rx.expect_request();
-        assert!(
-            request.uri().contains("athena.us-east-1"),
-            "expected request to default Athena endpoint, got {}",
-            request.uri()
-        );
-    }
-
-    #[test]
-    fn test_connection_uses_overridden_athena_endpoint() {
-        let endpoint = "http://localhost:1234";
-        let mut db = AthenaDatabase::default();
-        for (key, value) in [
-            ("athena.aws.athena_endpoint", endpoint),
-            ("athena.aws.region", "us-east-1"),
-            ("athena.auth_type", "access_key"),
-            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
-            ("athena.aws.secret_access_key", "secret"),
-        ] {
+        #[test]
+        fn test_can_get_configured_endpoint() {
+            let mut db = AthenaDatabase::default();
+            let opt = OptionDatabase::Other("athena.aws.athena_endpoint".to_string());
             db.set_option(
-                OptionDatabase::Other(key.to_string()),
-                OptionValue::String(value.to_string()),
+                opt.clone(),
+                OptionValue::String("http://localhost:1234".to_string()),
             )
-            .unwrap();
+            .expect("the athena.aws.athena_endpoint option to be set");
+
+            assert_that!(db.get_option_string(opt), ok(eq("http://localhost:1234")));
         }
 
-        // create_connection validates the workgroup with GetWorkGroup, which is
-        // the first request sent by the Athena client.
-        let (http_client, rx) = capture_request(None);
-        let builder =
-            aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(http_client);
-        let _ = db.create_connection(vec![], builder);
+        #[rstest]
+        fn test_connection_uses_default_athena_endpoint(configured_db: AthenaDatabase) {
+            let (http_client, rx) = capture_request(None);
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+            let _ = configured_db.create_connection(vec![], builder);
 
-        let request = rx.expect_request();
-        assert!(
-            request.uri().starts_with(endpoint),
-            "expected request to {endpoint}, got {}",
-            request.uri()
-        );
-    }
+            let request = rx.expect_request();
+            assert_that!(request.uri(), contains_substring("athena.us-east-1"));
+        }
 
-    #[test]
-    fn test_connection_rejects_empty_athena_endpoint() {
-        let mut db = AthenaDatabase::default();
-        let err = db
-            .set_option(
+        #[rstest]
+        fn test_connection_uses_overridden_athena_endpoint(mut configured_db: AthenaDatabase) {
+            let endpoint = "http://localhost:1234";
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.aws.athena_endpoint".to_string()),
+                    OptionValue::String(endpoint.to_string()),
+                )
+                .expect("the athena.aws.athena_endpoint option to be set");
+
+            // create_connection validates the workgroup with GetWorkGroup, which is
+            // the first request sent by the Athena client.
+            let (http_client, rx) = capture_request(None);
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+            let _ = configured_db.create_connection(vec![], builder);
+
+            let request = rx.expect_request();
+            assert_that!(request.uri(), starts_with(endpoint));
+        }
+
+        #[test]
+        fn test_connection_rejects_empty_athena_endpoint() {
+            let mut db = AthenaDatabase::default();
+            let res = db.set_option(
                 OptionDatabase::Other("athena.aws.athena_endpoint".to_string()),
                 OptionValue::String("".to_string()),
-            )
-            .expect_err("empty endpoint should error");
-        assert_eq!(err.status, adbc_core::error::Status::InvalidArguments);
-        assert!(err.message.contains("Athena endpoint cannot be empty"));
-    }
-
-    #[test]
-    fn test_athena_endpoint_is_not_used_for_s3() {
-        let endpoint = "http://localhost:1234";
-        let mut db = AthenaDatabase::default();
-        for (key, value) in [
-            ("athena.aws.athena_endpoint", endpoint),
-            ("athena.aws.region", "us-east-1"),
-            ("athena.auth_type", "access_key"),
-            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
-            ("athena.aws.secret_access_key", "secret"),
-            (
-                "athena.ingest.staging_location",
-                "s3://staging-bucket/staging/",
-            ),
-        ] {
-            db.set_option(
-                OptionDatabase::Other(key.to_string()),
-                OptionValue::String(value.to_string()),
-            )
-            .unwrap();
+            );
+            assert_that!(
+                res,
+                err(all![
+                    field!(
+                        &Error.status,
+                        eq(adbc_core::error::Status::InvalidArguments)
+                    ),
+                    field!(
+                        Error.message,
+                        contains_substring("Athena endpoint cannot be empty")
+                    )
+                ])
+            );
         }
 
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        let http_client = infallible_client_fn(move |req| {
-            if !req
-                .headers()
-                .get("x-amz-target")
-                .is_some_and(|t| t.as_bytes().starts_with(b"AmazonAthena."))
-            {
-                recorded.lock().unwrap().push(req.uri().to_string());
-            }
-            http::Response::builder().status(200).body("").unwrap()
-        });
+        #[rstest]
+        fn test_athena_endpoint_is_not_used_for_s3(mut configured_db: AthenaDatabase) {
+            let endpoint = "http://localhost:1234";
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.aws.athena_endpoint".to_string()),
+                    OptionValue::String(endpoint.to_string()),
+                )
+                .expect("the athena.aws.athena_endpoint option to be set");
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.ingest.staging_location".to_string()),
+                    OptionValue::String("s3://staging-bucket/staging/".to_string()),
+                )
+                .expect("the athena.ingest.staging_location option to be set");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&requests);
+            let http_client = infallible_client_fn(move |req| {
+                if !req
+                    .headers()
+                    .get("x-amz-target")
+                    .is_some_and(|t| t.as_bytes().starts_with(b"AmazonAthena."))
+                {
+                    recorded.lock().unwrap().push(req.uri().to_string());
+                }
+                http::Response::builder().status(200).body("").unwrap()
+            });
 
-        // ensure an S3 API call by initiating a bulk ingest
-        let builder =
-            aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(http_client);
-        let mut conn = db.create_connection(vec![], builder).unwrap();
-        let mut stmt = conn.new_statement().unwrap();
-        stmt.set_option(
-            OptionStatement::TargetTable,
-            OptionValue::String("target_table".to_string()),
-        )
-        .unwrap();
-        stmt.set_option(OptionStatement::IngestMode, IngestMode::Create.into())
+            // ensure an S3 API call by initiating a bulk ingest
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+            let mut conn = configured_db.create_connection(vec![], builder).unwrap();
+            let mut stmt = conn.new_statement().unwrap();
+            stmt.set_option(
+                OptionStatement::TargetTable,
+                OptionValue::String("target_table".to_string()),
+            )
             .unwrap();
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let batch =
-            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
-        stmt.bind(batch).unwrap();
-        // the statement will fail because of the faked HTTP responses
-        // but that is ok, we are only interested in the S3 calls
-        let _ = stmt.execute_update();
+            stmt.set_option(OptionStatement::IngestMode, IngestMode::Create.into())
+                .unwrap();
+            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))])
+                    .unwrap();
+            stmt.bind(batch).unwrap();
+            // the statement will fail because of the faked HTTP responses
+            // but that is ok, we are only interested in the S3 calls
+            let _ = stmt.execute_update();
 
-        let requests = requests.lock().unwrap();
-        let s3_uris: Vec<&String> = requests.iter().collect();
-        assert!(
-            !s3_uris.is_empty(),
-            "expected bulk ingest to send an S3 request, got {requests:?}"
-        );
-        for uri in s3_uris {
-            assert!(
-                !uri.contains("localhost:1234"),
-                "S3 request should not use the Athena endpoint {endpoint}, got {uri}"
+            let requests = requests.lock().unwrap();
+            assert_that!(
+                *requests,
+                all![
+                    not(is_empty()),
+                    each(not(contains_substring("localhost:1234")))
+                ]
             );
         }
     }

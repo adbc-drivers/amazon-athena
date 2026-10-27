@@ -904,8 +904,8 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::{Error, Result};
     use arrow_schema::{DataType, Field};
-    use asserting::prelude::*;
     use aws_sdk_athena::operation::get_query_execution::GetQueryExecutionOutput;
     use aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput;
     use aws_sdk_athena::operation::start_query_execution::{
@@ -918,6 +918,7 @@ mod tests {
     };
     use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
     use aws_smithy_types::error::ErrorMetadata;
+    use googletest::prelude::*;
     use rstest::*;
     use std::collections::HashMap;
 
@@ -1042,7 +1043,7 @@ mod tests {
 
                 let schema = statement.execute_schema();
 
-                assert_that!(schema).ok().is_equal_to(Schema::empty());
+                assert_that!(schema, ok(eq(&Schema::empty())));
                 Ok(())
             }
 
@@ -1060,7 +1061,7 @@ mod tests {
 
                 statement.execute_schema()?;
 
-                assert_that!(refuses_start_query_execution.num_calls()).is_equal_to(0);
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
                 Ok(())
             }
         }
@@ -1083,10 +1084,10 @@ mod tests {
 
                 let schema = statement.execute_schema();
 
-                assert_that!(schema)
-                    .err()
-                    .extracting_ref("status", |e| &e.status)
-                    .is_equal_to(Status::NotImplemented);
+                assert_that!(
+                    schema,
+                    err(field!(&Error.status, eq(Status::NotImplemented)))
+                );
                 Ok(())
             }
 
@@ -1105,7 +1106,7 @@ mod tests {
 
                 let _ = statement.execute_schema();
 
-                assert_that!(refuses_start_query_execution.num_calls()).is_equal_to(0);
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
                 Ok(())
             }
         }
@@ -1122,10 +1123,13 @@ mod tests {
 
                 let schema = statement.execute_schema();
 
-                assert_that!(schema).ok().is_equal_to(Schema::new(vec![
-                    athena_field("n", DataType::Int32, "INTEGER"),
-                    athena_field("s", DataType::Utf8, "VARCHAR"),
-                ]));
+                assert_that!(
+                    schema,
+                    ok(eq(&Schema::new(vec![
+                        athena_field("n", DataType::Int32, "INTEGER"),
+                        athena_field("s", DataType::Utf8, "VARCHAR"),
+                    ])))
+                );
                 Ok(())
             }
 
@@ -1145,9 +1149,7 @@ mod tests {
                 let last_execution_mode = statement.get_option_string(OptionStatement::Other(
                     "athena.statement.last_execution_mode".to_string(),
                 ));
-                assert_that!(last_execution_mode)
-                    .ok()
-                    .is_equal_to("getqueryresults".to_string());
+                assert_that!(last_execution_mode, ok(eq("getqueryresults")));
                 Ok(())
             }
         }

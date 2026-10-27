@@ -671,10 +671,10 @@ impl RecordBatchReader for SingleBatchReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asserting::prelude::*;
     use aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput;
     use aws_sdk_athena::types::{ColumnInfo, ResultSet, ResultSetMetadata};
     use aws_smithy_mocks::{mock, mock_client};
+    use googletest::prelude::*;
     use rstest::rstest;
 
     mod fetch_result_set_schema {
@@ -733,9 +733,7 @@ mod tests {
         ) {
             let schema = fetch_schema(vec![column(type_name, precision, scale)]);
 
-            assert_that!(schema)
-                .extracting_ref("data type of the first field", |s| s.field(0).data_type())
-                .is_equal_to(expected);
+            assert_that!(schema.field(0).data_type(), eq(&expected));
         }
 
         #[rstest]
@@ -755,19 +753,20 @@ mod tests {
         ) {
             let schema = fetch_schema(vec![column(type_name, precision, scale)]);
 
-            assert_that!(schema)
-                .extracting("ATHENA:type metadata of the first field", |s| {
-                    s.field(0).metadata().get("ATHENA:type").cloned()
-                })
-                .some()
-                .is_equal_to(expected.to_string());
+            assert_that!(
+                schema.field(0).metadata().get("ATHENA:type"),
+                some(eq(expected))
+            );
         }
 
         #[test]
         fn test_marks_every_field_nullable() {
             let schema = fetch_schema(vec![column("boolean", 0, 0), column("varchar", 0, 0)]);
 
-            assert_that!(schema.fields()).all_satisfy(|f| f.is_nullable());
+            assert_that!(
+                schema.fields(),
+                each(predicate(|f: &arrow_schema::FieldRef| f.is_nullable()))
+            );
         }
     }
 }

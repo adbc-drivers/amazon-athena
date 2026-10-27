@@ -109,8 +109,9 @@ pub(crate) fn schema_only_statement(query: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::Error;
     use adbc_core::error::Status;
-    use asserting::prelude::*;
+    use googletest::prelude::*;
     use rstest::rstest;
     use std::ffi::c_char;
 
@@ -135,7 +136,7 @@ mod tests {
         fn test_returns_true_for_select_queries(#[case] query: &str) {
             let actual = is_select_query(query);
 
-            assert_that!(actual).is_true();
+            assert_true!(actual);
         }
 
         #[rstest]
@@ -147,33 +148,41 @@ mod tests {
         fn test_returns_false_for_other_statements(#[case] query: &str) {
             let actual = is_select_query(query);
 
-            assert_that!(actual).is_false();
+            assert_false!(actual);
         }
     }
 
     mod unload_statement {
         use super::*;
 
+        /// Matches a statement that wraps `query` in an `UNLOAD` statement targeting `location`.
+        fn wraps_in_unload_query(query: &str, location: &str) -> impl for<'a> Matcher<&'a String> {
+            all![
+                starts_with("UNLOAD (\n"),
+                ends_with(format!(
+                    "\n) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
+                    location
+                )),
+                contains_substring(query.trim()),
+            ]
+        }
+
         #[test]
         fn test_ends_trailing_line_comment_before_closing_paren() {
-            let actual = unload_statement("SELECT 1 AS n -- trailing comment", "s3://b/p/");
+            let query = "SELECT 1 AS n -- trailing comment";
+            let location = "s3://b/p/";
+            let actual = unload_statement(query, location);
 
-            assert_that!(actual).is_equal_to(
-                "UNLOAD (\nSELECT 1 AS n -- trailing comment\n) TO 's3://b/p/' \
-                 WITH (format = 'PARQUET', compression = 'SNAPPY')"
-                    .to_string(),
-            );
+            assert_that!(actual, wraps_in_unload_query(query, location));
         }
 
         #[test]
         fn test_strips_trailing_semicolons_and_whitespace() {
-            let actual = unload_statement("-- header\nSELECT 1 AS n;\n", "s3://b/p/");
+            let query = "-- header\nSELECT 1 AS n";
+            let location = "s3://b/p/";
+            let actual = unload_statement(&format!("{};\n", query), location);
 
-            assert_that!(actual).is_equal_to(
-                "UNLOAD (\n-- header\nSELECT 1 AS n\n) TO 's3://b/p/' \
-                 WITH (format = 'PARQUET', compression = 'SNAPPY')"
-                    .to_string(),
-            );
+            assert_that!(actual, wraps_in_unload_query(query, location));
         }
     }
 
@@ -183,13 +192,13 @@ mod tests {
         mod when_the_statement_is_a_query_body {
             use super::*;
 
-            fn assert_wraps(actual: Result<Option<String>>, query: &str) {
-                assert_that!(actual)
-                    .ok()
-                    .some()
-                    .starts_with("SELECT * FROM (\n")
-                    .ends_with("\n) AS _adbc_schema_only LIMIT 0")
-                    .contains(query.trim());
+            /// Matches a statement that wraps `query` in a `LIMIT 0` query.
+            fn wraps_in_limit_0_query(query: &str) -> impl for<'a> Matcher<&'a String> {
+                all![
+                    starts_with("SELECT * FROM (\n"),
+                    ends_with("\n) AS _adbc_schema_only LIMIT 0"),
+                    contains_substring(query.trim()),
+                ]
             }
 
             #[rstest]
@@ -203,7 +212,7 @@ mod tests {
             fn test_wraps_the_query_in_a_limit_0_query(#[case] query: &str) {
                 let actual = schema_only_statement(query);
 
-                assert_wraps(actual, query);
+                assert_that!(actual, ok(some(wraps_in_limit_0_query(query))));
             }
 
             #[rstest]
@@ -213,11 +222,11 @@ mod tests {
             #[case("SELECT(1)")]
             #[case("-- note\nSELECT 1")]
             fn test_wraps_every_query_routed_to_unload(#[case] query: &str) {
-                assert_that!(is_select_query(query)).is_true();
+                assert_true!(is_select_query(query));
 
                 let actual = schema_only_statement(query);
 
-                assert_wraps(actual, query);
+                assert_that!(actual, ok(some(wraps_in_limit_0_query(query))));
             }
 
             #[rstest]
@@ -227,8 +236,11 @@ mod tests {
             fn test_strips_surrounding_semicolons_and_whitespace(#[case] query: &str) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual).ok().some().is_equal_to(
-                    "SELECT * FROM (\nSELECT 1\n) AS _adbc_schema_only LIMIT 0".to_string(),
+                assert_that!(
+                    actual,
+                    ok(some(eq(
+                        "SELECT * FROM (\nSELECT 1\n) AS _adbc_schema_only LIMIT 0"
+                    )))
                 );
             }
 
@@ -236,9 +248,11 @@ mod tests {
             fn test_neutralizes_line_comment_injection() {
                 let actual = schema_only_statement("SELECT 1) -- bypass LIMIT");
 
-                assert_that!(actual).ok().some().is_equal_to(
-                    "SELECT * FROM (\nSELECT 1) -- bypass LIMIT\n) AS _adbc_schema_only LIMIT 0"
-                        .to_string(),
+                assert_that!(
+                    actual,
+                    ok(some(eq(
+                        "SELECT * FROM (\nSELECT 1) -- bypass LIMIT\n) AS _adbc_schema_only LIMIT 0"
+                    )))
                 );
             }
 
@@ -247,10 +261,12 @@ mod tests {
                 let actual =
                     schema_only_statement("-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)");
 
-                assert_that!(actual).ok().some().is_equal_to(
-                    "SELECT * FROM (\n-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)\n) AS \
-                     _adbc_schema_only LIMIT 0"
-                        .to_string(),
+                assert_that!(
+                    actual,
+                    ok(some(eq(
+                        "SELECT * FROM (\n-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)\n) AS \
+                         _adbc_schema_only LIMIT 0"
+                    )))
                 );
             }
 
@@ -273,10 +289,7 @@ mod tests {
             ) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual)
-                    .ok()
-                    .some()
-                    .is_equal_to(expected.to_string());
+                assert_that!(actual, ok(some(eq(expected))));
             }
         }
 
@@ -300,7 +313,7 @@ mod tests {
             fn test_returns_no_query(#[case] query: &str) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual).is_equal_to(Ok(None));
+                assert_that!(actual, ok(none()));
             }
         }
 
@@ -324,13 +337,13 @@ mod tests {
             ) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual)
-                    .err()
-                    .extracting_ref("status", |e| &e.status)
-                    .is_equal_to(Status::NotImplemented)
-                    .and()
-                    .extracting_ref("sqlstate", |e| &e.sqlstate)
-                    .is_equal_to(sqlstate("0A000"));
+                assert_that!(
+                    actual,
+                    err(all![
+                        field!(&Error.status, eq(Status::NotImplemented)),
+                        field!(&Error.sqlstate, eq(sqlstate("0A000"))),
+                    ])
+                );
             }
 
             #[rstest]
@@ -344,13 +357,16 @@ mod tests {
             ) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual)
-                    .err()
-                    .extracting_ref("message", |e| &e.message)
-                    .ends_with(format!(
-                        "{statement_type} is not supported for schema preflight: it cannot be \
+                assert_that!(
+                    actual,
+                    err(field!(
+                        Error.message,
+                        ends_with(format!(
+                            "{statement_type} is not supported for schema preflight: it cannot be \
                          wrapped in a LIMIT 0 query"
-                    ));
+                        ))
+                    ))
+                );
             }
 
             #[rstest]
@@ -364,13 +380,16 @@ mod tests {
             ) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual)
-                    .err()
-                    .extracting_ref("message", |e| &e.message)
-                    .ends_with(format!(
-                        "{statement_type} is not supported for schema preflight: it would run \
+                assert_that!(
+                    actual,
+                    err(field!(
+                        Error.message,
+                        ends_with(format!(
+                            "{statement_type} is not supported for schema preflight: it would run \
                          the underlying statement; use execute() instead"
-                    ));
+                        ))
+                    ))
+                );
             }
 
             #[rstest]
@@ -383,13 +402,16 @@ mod tests {
             ) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual)
-                    .err()
-                    .extracting_ref("message", |e| &e.message)
-                    .ends_with(format!(
-                        "statement type {keyword:?} is not supported for schema preflight: it \
+                assert_that!(
+                    actual,
+                    err(field!(
+                        Error.message,
+                        ends_with(format!(
+                            "statement type {keyword:?} is not supported for schema preflight: it \
                          is not a recognized Athena statement"
-                    ));
+                        ))
+                    ))
+                );
             }
         }
 
@@ -404,13 +426,16 @@ mod tests {
             fn test_returns_invalid_arguments(#[case] query: &str) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual)
-                    .err()
-                    .extracting_ref("status", |e| &e.status)
-                    .is_equal_to(Status::InvalidArguments)
-                    .and()
-                    .extracting_ref("message", |e| &e.message)
-                    .ends_with("SQL statement is empty or contains only comments");
+                assert_that!(
+                    actual,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidArguments)),
+                        field!(
+                            Error.message,
+                            ends_with("SQL statement is empty or contains only comments")
+                        ),
+                    ])
+                );
             }
         }
 
@@ -424,13 +449,16 @@ mod tests {
             fn test_returns_invalid_arguments(#[case] query: &str) {
                 let actual = schema_only_statement(query);
 
-                assert_that!(actual)
-                    .err()
-                    .extracting_ref("status", |e| &e.status)
-                    .is_equal_to(Status::InvalidArguments)
-                    .and()
-                    .extracting_ref("message", |e| &e.message)
-                    .contains("SQL statement does not start with a keyword");
+                assert_that!(
+                    actual,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidArguments)),
+                        field!(
+                            Error.message,
+                            contains_substring("SQL statement does not start with a keyword")
+                        ),
+                    ])
+                );
             }
         }
     }

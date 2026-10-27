@@ -444,10 +444,11 @@ impl RecordBatchReader for AthenaParquetReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::Error;
     use arrow_array::{Array, Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use asserting::prelude::*;
     use bytes::Bytes;
+    use googletest::prelude::*;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use parquet::arrow::ArrowWriter;
@@ -456,7 +457,6 @@ mod tests {
 
     mod filter_cleanup_path_tests {
         use super::*;
-
         #[rstest]
         #[case(
             "s3://test/results/unload_123/part.parquet",
@@ -501,7 +501,7 @@ mod tests {
 
             let actual = filter_cleanup_path(url, &scope);
 
-            assert_that!(actual.as_ref().map(Path::as_ref)).is_equal_to(expected);
+            assert_that!(actual.as_ref().map(Path::as_ref), eq(expected));
         }
 
         #[test]
@@ -513,7 +513,7 @@ mod tests {
 
             let actual = filter_cleanup_path("s3://test/part.parquet", &scope);
 
-            assert_that!(actual).is_none();
+            assert_that!(actual, none());
         }
     }
 
@@ -553,6 +553,7 @@ mod tests {
 
         fn make_string_binary_batch() -> RecordBatch {
             use arrow_array::{BinaryArray, StringArray};
+
             let schema = Arc::new(Schema::new(vec![
                 Field::new("name", DataType::Utf8, false),
                 Field::new("data", DataType::Binary, false),
@@ -589,7 +590,11 @@ mod tests {
                 self.put_bytes(path, to_parquet_bytes(batch));
             }
 
-            fn put_manifest(&self, manifest_path: &str, file_urls: &[&str]) -> String {
+            fn put_manifest(
+                &self,
+                manifest_path: &str,
+                file_urls: &[impl std::borrow::Borrow<str>],
+            ) -> String {
                 let content: String = file_urls.join("\n") + "\n";
                 self.put_bytes(manifest_path, Bytes::from(content));
                 format!("memory://test/{manifest_path}")
@@ -638,19 +643,14 @@ mod tests {
             let reader = test_store.create_reader(&manifest_url, 2).unwrap();
 
             let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-            assert_that!(batches)
-                .has_length(1)
-                .and()
-                .nth_element(0)
-                .extracting_ref("first column values", |b| {
-                    b.column(0)
-                        .as_any()
-                        .downcast_ref::<Int32Array>()
-                        .unwrap()
-                        .values()
-                        .as_ref()
-                })
-                .contains_exactly([1, 2, 3]);
+            assert_that!(batches, len(eq(1)));
+            let values = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values();
+            assert_that!(values.as_ref(), eq(&[1, 2, 3]));
         }
 
         #[rstest]
@@ -669,7 +669,7 @@ mod tests {
 
             let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
             let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-            assert_that!(total_rows).is_equal_to(5);
+            assert_that!(total_rows, eq(5));
         }
 
         #[rstest]
@@ -686,17 +686,16 @@ mod tests {
 
             let reader = test_store.create_reader(&manifest_url, 2).unwrap();
 
-            assert_that!(reader.schema())
-                .extracting_ref("the data type of the first field", |s| {
-                    s.field(0).data_type()
-                })
-                .is_equal_to(DataType::Timestamp(
+            assert_that!(
+                reader.schema().field(0).data_type(),
+                eq(&DataType::Timestamp(
                     arrow_schema::TimeUnit::Millisecond,
-                    None,
-                ));
+                    None
+                ))
+            );
             let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
             let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-            assert_that!(total_rows).is_equal_to(4);
+            assert_that!(total_rows, eq(4));
         }
 
         #[rstest]
@@ -705,9 +704,13 @@ mod tests {
 
             let result = test_store.create_reader("memory://test/empty/manifest", 2);
 
-            assert_that!(result.err().map(|e| e.message))
-                .single_element()
-                .contains("manifest is empty");
+            assert_that!(
+                result.err(),
+                some(field!(
+                    &Error.message,
+                    ref contains_substring("manifest is empty")
+                ))
+            );
         }
 
         #[rstest]
@@ -718,9 +721,7 @@ mod tests {
 
             let reader = test_store.create_reader(&manifest_url, 1).unwrap();
 
-            assert_that!(reader.schema())
-                .extracting_ref("data type of the name field", |s| s.field(0).data_type())
-                .is_equal_to(DataType::Utf8);
+            assert_that!(reader.schema().field(0).data_type(), eq(&DataType::Utf8));
         }
 
         #[rstest]
@@ -731,9 +732,7 @@ mod tests {
 
             let reader = test_store.create_reader(&manifest_url, 1).unwrap();
 
-            assert_that!(reader.schema())
-                .extracting_ref("data type of the data field", |s| s.field(1).data_type())
-                .is_equal_to(DataType::Binary);
+            assert_that!(reader.schema().field(1).data_type(), eq(&DataType::Binary));
         }
 
         fn to_int96_parquet_bytes(timestamps_ms: &[Option<i64>]) -> Bytes {
@@ -783,6 +782,7 @@ mod tests {
             Bytes::from(buf)
         }
 
+        #[gtest]
         #[rstest]
         fn test_int96_extreme_timestamps(test_store: TestStore) {
             let year_1_ms: i64 = -62_135_596_800_000;
@@ -796,23 +796,24 @@ mod tests {
 
             let reader = test_store.create_reader(&manifest_url, 1).unwrap();
 
-            assert_that!(reader.schema())
-                .extracting_ref("data type of the first field", |s| s.field(0).data_type())
-                .is_equal_to(DataType::Timestamp(
+            expect_that!(
+                reader.schema().field(0).data_type(),
+                eq(&DataType::Timestamp(
                     arrow_schema::TimeUnit::Millisecond,
-                    None,
-                ));
+                    None
+                ))
+            );
             let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
-            assert_that!(batches.len()).is_equal_to(1);
+            expect_that!(batches, len(eq(1)));
             let col = batches[0]
                 .column(0)
                 .as_any()
                 .downcast_ref::<arrow_array::TimestampMillisecondArray>()
                 .unwrap();
-            assert_that!(col.len()).is_equal_to(3);
-            assert_that!(col.value(0)).is_equal_to(year_1_ms);
-            assert_that!(col.value(1)).is_equal_to(year_9999_ms);
-            assert_that!(col.null_count()).is_equal_to(1);
+            expect_that!(col.len(), eq(3));
+            expect_that!(col.value(0), eq(year_1_ms));
+            expect_that!(col.value(1), eq(year_9999_ms));
+            expect_that!(col.null_count(), eq(1));
         }
 
         #[rstest]
@@ -823,8 +824,7 @@ mod tests {
             let file_urls: Vec<String> = (0..10)
                 .map(|i| format!("memory://test/cancel10/part-{i}.parquet"))
                 .collect();
-            let file_url_refs: Vec<&str> = file_urls.iter().map(String::as_str).collect();
-            let manifest_url = test_store.put_manifest("cancel10/manifest", &file_url_refs);
+            let manifest_url = test_store.put_manifest("cancel10/manifest", &file_urls);
             let token = CancellationToken::new();
 
             let reader = test_store
@@ -833,12 +833,17 @@ mod tests {
             token.cancel();
 
             let results: Vec<_> = reader.collect();
-            assert_that!(results).any_satisfies(|r| match r {
-                Err(arrow_schema::ArrowError::ExternalError(inner)) => inner
-                    .downcast_ref::<adbc_core::error::Error>()
-                    .is_some_and(|e| e.status == adbc_core::error::Status::Cancelled),
-                _ => false,
-            });
+            assert_that!(
+                results,
+                contains(predicate(
+                    |r: &std::result::Result<RecordBatch, arrow_schema::ArrowError>| match r {
+                        Err(arrow_schema::ArrowError::ExternalError(inner)) => inner
+                            .downcast_ref::<adbc_core::error::Error>()
+                            .is_some_and(|e| e.status == adbc_core::error::Status::Cancelled),
+                        _ => false,
+                    }
+                ))
+            );
         }
     }
 }

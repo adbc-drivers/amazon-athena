@@ -202,7 +202,7 @@ focused on the action and assertion. Use [rstest](https://docs.rs/rstest/latest/
 `#[fixture]` when the setup is non-trivial and used by many tests, and a plain
 function otherwise.
 
-Prefer [asserting](https://docs.rs/asserting/latest/asserting/index.html)'s `assert_that!`
+Prefer [googletest](https://docs.rs/googletest/latest/googletest/)'s `assert_that!`
 over Rust's built in assertion macros.
 
 When mocking the AWS SDK use [aws_smithy_mocks](https://docs.rs/aws-smithy-mocks/latest/aws_smithy_mocks/)
