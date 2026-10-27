@@ -35,7 +35,7 @@ impl Driver for AthenaDriver {
         let mut db = AthenaDatabase::default();
         use adbc_core::Optionable;
         // Apply the URI option first so that subsequent options can override
-        // individual fields it sets (e.g. athena.workgroup after a URI).
+        // individual fields it sets (e.g. athena.work group after a URI).
         let (uri_opts, other_opts): (Vec<_>, Vec<_>) = opts
             .into_iter()
             .partition(|(k, _)| matches!(k, OptionDatabase::Uri));

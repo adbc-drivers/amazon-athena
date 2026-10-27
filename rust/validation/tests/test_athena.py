@@ -268,25 +268,25 @@ def test_execution_mode_default(
 # ---------------------------------------------------------------------------
 
 
-def test_workgroup_default(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
+def test_work_group_default(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     """The default athena.work_group should be 'primary'."""
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db:
         assert db.get_option("athena.work_group") == "primary"
 
 
-def test_workgroup_set_on_database(
+def test_work_group_set_on_database(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """athena.work_group set on the database should be readable from db and connection."""
-    workgroup = "gha-integration-athena"
-    params = {**db_kwargs, "athena.work_group": workgroup}
+    work_group = "gha-integration-athena"
+    params = {**db_kwargs, "athena.work_group": work_group}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        assert db.get_option("athena.work_group") == workgroup
+        assert db.get_option("athena.work_group") == work_group
         with adbc_driver_manager.AdbcConnection(db) as conn:
-            assert conn.get_option("athena.work_group") == workgroup
+            assert conn.get_option("athena.work_group") == work_group
 
 
-def test_workgroup_not_settable(
+def test_work_group_not_settable(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """athena.work_group must not be settable on a connection or statement."""
@@ -303,34 +303,34 @@ def test_workgroup_not_settable(
             stmt.set_options(**{"athena.work_group": "primary"})
 
 
-def test_workgroup_set_via_uri(
+def test_work_group_set_via_uri(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Setting the URI to athena://workgroup should set athena.work_group."""
-    workgroup = "gha-integration-athena"
-    params = {**db_kwargs, "uri": f"athena://{workgroup}"}
+    """Setting the URI to athena://work_group should set athena.work_group."""
+    work_group = "gha-integration-athena"
+    params = {**db_kwargs, "uri": f"athena://{work_group}"}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        assert db.get_option("athena.work_group") == workgroup
+        assert db.get_option("athena.work_group") == work_group
 
 
-def test_workgroup_option_overrides_uri(
+def test_work_group_option_overrides_uri(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """An explicit athena.work_group option should take precedence over the URI."""
-    workgroup = "gha-integration-athena"
+    work_group = "gha-integration-athena"
     params = {
         **db_kwargs,
-        "uri": "athena://some-other-workgroup",
-        "athena.work_group": workgroup,
+        "uri": "athena://some-other-work-group",
+        "athena.work_group": work_group,
     }
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        assert db.get_option("athena.work_group") == workgroup
+        assert db.get_option("athena.work_group") == work_group
 
 
-def test_unknown_workgroup(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
+def test_unknown_work_group(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     with (
         pytest.raises(
-            adbc_driver_manager.ProgrammingError, match="could not validate workgroup"
+            adbc_driver_manager.ProgrammingError, match="could not validate work group"
         ),
         adbc_driver_manager.AdbcDatabase(
             driver=driver_path,

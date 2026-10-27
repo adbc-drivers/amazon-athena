@@ -40,7 +40,7 @@ pub struct AthenaDatabase {
     aws_secret_access_key: Option<String>,
     aws_session_token: Option<String>,
     auth_type: AuthType,
-    workgroup: String,
+    work_group: String,
     catalog: String,
     schema: String,
     athena_endpoint: Option<String>,
@@ -62,7 +62,7 @@ impl Default for AthenaDatabase {
             aws_secret_access_key: None,
             aws_session_token: None,
             auth_type: AuthType::default(),
-            workgroup: "primary".to_string(),
+            work_group: "primary".to_string(),
             catalog: "AwsDataCatalog".to_string(),
             schema: "default".to_string(),
             athena_endpoint: None,
@@ -73,9 +73,9 @@ impl Default for AthenaDatabase {
     }
 }
 
-/// Parse an ADBC URI of the form `athena://[workgroup]`.
+/// Parse an ADBC URI of the form `athena://[work-group]`.
 ///
-/// Returns the workgroup name, defaulting to `"primary"` when the host is
+/// Returns the work group name, defaulting to `"primary"` when the host is
 /// absent or empty.  Returns an error if the scheme is not `athena`.
 fn parse_uri(uri: &str) -> Result<String> {
     let parsed = Uri::new(uri).map_err(|e| {
@@ -196,7 +196,7 @@ impl AthenaDatabase {
         let ingest_location = self.ingest_location.clone();
         let ingest_staging_location = self.ingest_staging_location.clone();
         let execution_mode = self.execution_mode.clone();
-        let workgroup = self.workgroup.clone();
+        let work_group = self.work_group.clone();
         let catalog = self.catalog.clone();
         let schema = self.schema.clone();
         let athena_endpoint = self.athena_endpoint.clone();
@@ -291,7 +291,7 @@ impl AthenaDatabase {
 
             athena_client
                 .get_work_group()
-                .work_group(&workgroup)
+                .work_group(&work_group)
                 .send()
                 .await
                 .map_err(|e| {
@@ -299,8 +299,8 @@ impl AthenaDatabase {
                     match e.as_service_error() {
                         Some(GetWorkGroupError::InvalidRequestException(_)) => {
                             ErrorHelper::invalid_argument()
-                                .context("validate workgroup")
-                                .message(format!("workgroup {:?} not found", workgroup))
+                                .context("validate work group")
+                                .message(format!("work group {:?} not found", work_group))
                                 .to_adbc()
                         }
                         _ => ErrorHelper::from_aws(e)
@@ -325,7 +325,7 @@ impl AthenaDatabase {
             ingest_location,
             ingest_staging_location,
             execution_mode,
-            workgroup,
+            work_group,
             catalog,
             schema,
             read_batch_rows: 16384,
@@ -362,7 +362,7 @@ impl Optionable for AthenaDatabase {
         match (&key, &value) {
             (OptionDatabase::Uri, _) => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.workgroup = parse_uri(v)?;
+                self.work_group = parse_uri(v)?;
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.output_location" => {
@@ -432,7 +432,7 @@ impl Optionable for AthenaDatabase {
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.work_group" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.workgroup = v.to_string();
+                self.work_group = v.to_string();
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.catalog" => {
@@ -485,7 +485,7 @@ impl Optionable for AthenaDatabase {
                     ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
                     ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
                 }),
-                "athena.work_group" => Ok(self.workgroup.clone()),
+                "athena.work_group" => Ok(self.work_group.clone()),
                 "athena.catalog" => Ok(self.catalog.clone()),
                 "athena.schema" => Ok(self.schema.clone()),
                 "athena.aws.region" => self
