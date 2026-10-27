@@ -23,6 +23,7 @@ use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use aws_config::ConfigLoader;
 use aws_credential_types::provider::SharedCredentialsProvider;
+use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
 use aws_sdk_s3::config::IdentityCache;
 use driverbase::error::ErrorHelper as _;
 use iref::Uri;
@@ -71,6 +72,17 @@ impl Default for AthenaDatabase {
             rt: Mutex::new(None),
         }
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct EngineMetadata {
+    dialect: Dialect,
+}
+
+#[derive(Debug, PartialEq)]
+enum Dialect {
+    V3,
+    DuckDB,
 }
 
 /// Parse an ADBC URI of the form `athena://[work-group]`.
@@ -289,25 +301,7 @@ impl AthenaDatabase {
             let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
             let s3_client = aws_sdk_s3::Client::new(&config);
 
-            athena_client
-                .get_work_group()
-                .work_group(&work_group)
-                .send()
-                .await
-                .map_err(|e| {
-                    use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
-                    match e.as_service_error() {
-                        Some(GetWorkGroupError::InvalidRequestException(_)) => {
-                            ErrorHelper::invalid_argument()
-                                .context("validate work group")
-                                .message(format!("work group {:?} not found", work_group))
-                                .to_adbc()
-                        }
-                        _ => ErrorHelper::from_aws(e)
-                            .context("validate credentials")
-                            .to_adbc(),
-                    }
-                })?;
+            let _engine_metadata = self.load_engine_metadata(&athena_client, &work_group).await;
 
             Ok::<_, Error>((
                 athena_client,
@@ -336,6 +330,62 @@ impl AthenaDatabase {
             reuse_results_max_age_minutes,
         };
         Ok(AthenaConnection::new(state))
+    }
+
+    /// Loads the specified work group and returns engine metadata.
+    async fn load_engine_metadata(
+        &self,
+        athena_client: &aws_sdk_athena::Client,
+        work_group: &str,
+    ) -> Result<EngineMetadata> {
+        athena_client
+            .get_work_group()
+            .work_group(work_group)
+            .send()
+            .await
+            .map_err(|e| match e.as_service_error() {
+                Some(GetWorkGroupError::InvalidRequestException(_)) => {
+                    ErrorHelper::invalid_argument()
+                        .context("validate work group")
+                        .message(format!("work group {:?} not found", work_group))
+                        .to_adbc()
+                }
+                _ => ErrorHelper::from_aws(e)
+                    .context("validate credentials")
+                    .to_adbc(),
+            })
+            .and_then(|response| {
+                response
+                    .work_group
+                    .and_then(|wg| wg.configuration)
+                    .and_then(|c| c.engine_version)
+                    .and_then(|ev| ev.effective_engine_version)
+                    .ok_or_else(|| {
+                        ErrorHelper::invalid_state()
+                            .context("determine work group engine version")
+                            .message(format!(
+                                "engine version could not be determined from the work group {:?}",
+                                work_group
+                            ))
+                            .to_adbc()
+                    })
+            })
+            .and_then(|effective_engine_version| {
+                let dialect = match effective_engine_version.as_str() {
+                    "Athena engine version 3" => Dialect::V3,
+                    "Athena DuckDB" => Dialect::DuckDB,
+                    _ => {
+                        return Err(ErrorHelper::invalid_argument()
+                            .context("determine work group engine version")
+                            .message(format!(
+                                "unsupported engine version {:?} in work group {:?}",
+                                effective_engine_version, work_group
+                            ))
+                            .to_adbc());
+                    }
+                };
+                Ok(EngineMetadata { dialect })
+            })
     }
 }
 
@@ -720,6 +770,24 @@ mod tests {
     mod set_athena_endpoint_option {
         use super::*;
 
+        #[fixture]
+        fn configured_db() -> AthenaDatabase {
+            let mut db = AthenaDatabase::default();
+            for (key, value) in [
+                ("athena.aws.region", "us-east-1"),
+                ("athena.auth_type", "access_key"),
+                ("athena.aws.access_key_id", "AKIDEXAMPLE"),
+                ("athena.aws.secret_access_key", "secret"),
+            ] {
+                db.set_option(
+                    OptionDatabase::Other(key.to_string()),
+                    OptionValue::String(value.to_string()),
+                )
+                .unwrap();
+            }
+            db
+        }
+
         #[test]
         fn test_has_no_initial_endpoint() {
             let db = AthenaDatabase::default();
@@ -872,6 +940,30 @@ mod tests {
         use super::*;
 
         #[rstest]
+        fn test_loads_the_work_group(mut configured_db: AthenaDatabase) {
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.work_group".to_string()),
+                    OptionValue::String("my_work_group".to_string()),
+                )
+                .unwrap();
+            let (http_client, rx) = capture_request(None);
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+
+            let _ = configured_db.create_connection(vec![], builder);
+
+            let request = rx.expect_request();
+            assert_that!(
+                request.headers().get("x-amz-target"),
+                some(eq("AmazonAthena.GetWorkGroup"))
+            );
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().bytes().unwrap()).unwrap();
+            assert_that!(body["WorkGroup"], eq("my_work_group"));
+        }
+
+        #[rstest]
         fn test_user_agent(configured_db: AthenaDatabase) {
             let (http_client, rx) = capture_request(None);
             let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
@@ -879,11 +971,183 @@ mod tests {
             let _ = configured_db.create_connection(vec![], builder);
 
             let request = rx.expect_request();
-            let user_agent = request
-                .headers()
-                .get("User-Agent")
-                .expect("User-Agent header to be set");
-            assert_that!(user_agent, contains_regex(r"lib/AthenaADBC/\d+\.\d+\.\d+"));
+            let user_agent = request.headers().get("User-Agent");
+            assert_that!(
+                user_agent,
+                some(contains_regex(r"lib/AthenaADBC/\d+\.\d+\.\d+"))
+            );
+        }
+
+        mod when_load_engine_metadata {
+            use super::*;
+            use aws_sdk_athena::Client;
+            use aws_sdk_athena::operation::get_work_group::GetWorkGroupOutput;
+            use aws_sdk_athena::types::error::InvalidRequestException;
+            use aws_sdk_athena::types::{WorkGroup, WorkGroupConfiguration};
+            use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
+            use aws_smithy_types::error::ErrorMetadata;
+
+            /// Loads the engine metadata of "my_work_group" from a client that
+            /// answers GetWorkGroup according to `rule`.
+            fn load_engine_metadata_with(rule: &Rule) -> Result<EngineMetadata> {
+                let client = mock_client!(aws_sdk_athena, RuleMode::Sequential, &[rule], |c| {
+                    c.retry_config(aws_sdk_athena::config::retry::RetryConfig::disabled())
+                });
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                rt.block_on(
+                    AthenaDatabase::default().load_engine_metadata(&client, "my_work_group"),
+                )
+            }
+
+            fn work_group(configuration: Option<WorkGroupConfiguration>) -> WorkGroup {
+                WorkGroup::builder()
+                    .name("my_work_group")
+                    .set_configuration(configuration)
+                    .build()
+                    .unwrap()
+            }
+
+            #[test]
+            fn test_rejects_an_unknown_work_group() {
+                let rule = mock!(Client::get_work_group).then_error(|| {
+                    GetWorkGroupError::InvalidRequestException(
+                        InvalidRequestException::builder()
+                            .message("WorkGroup my_work_group is not found.")
+                            .build(),
+                    )
+                });
+
+                let res = load_engine_metadata_with(&rule);
+
+                assert_that!(
+                    res,
+                    err(all![
+                        field!(
+                            &Error.status,
+                            eq(adbc_core::error::Status::InvalidArguments)
+                        ),
+                        field!(
+                            Error.message,
+                            contains_substring("work group \"my_work_group\" not found")
+                        )
+                    ])
+                );
+            }
+
+            #[rstest]
+            #[case(
+                "UnrecognizedClientException",
+                adbc_core::error::Status::Unauthenticated
+            )]
+            #[case("AccessDeniedException", adbc_core::error::Status::Unauthorized)]
+            #[case("InternalServerException", adbc_core::error::Status::Internal)]
+            #[case("TooManyRequestsException", adbc_core::error::Status::IO)]
+            fn test_reports_other_service_errors_with_a_matching_status(
+                #[case] code: &'static str,
+                #[case] expected_status: adbc_core::error::Status,
+            ) {
+                let rule = mock!(Client::get_work_group).then_error(move || {
+                    GetWorkGroupError::generic(
+                        ErrorMetadata::builder()
+                            .code(code)
+                            .message("request failed")
+                            .build(),
+                    )
+                });
+
+                let res = load_engine_metadata_with(&rule);
+
+                assert_that!(
+                    res,
+                    err(all![
+                        field!(&Error.status, eq(expected_status)),
+                        field!(
+                            Error.message,
+                            all![
+                                contains_substring("validate credentials"),
+                                contains_substring(code)
+                            ]
+                        )
+                    ])
+                );
+            }
+
+            #[test]
+            fn test_rejects_an_unknown_effective_engine_version() {
+                let output = GetWorkGroupOutput::builder()
+                    .work_group(work_group(Some(
+                        WorkGroupConfiguration::builder()
+                            .engine_version(
+                                aws_sdk_athena::types::EngineVersion::builder()
+                                    .effective_engine_version("Athena engine version 2")
+                                    .build(),
+                            )
+                            .build(),
+                    )))
+                    .build();
+                let rule = mock!(Client::get_work_group).then_output(move || output.clone());
+
+                let res = load_engine_metadata_with(&rule);
+
+                assert_that!(
+                    res,
+                    err(all![
+                        field!(
+                            &Error.status,
+                            eq(adbc_core::error::Status::InvalidArguments)
+                        ),
+                        field!(
+                            Error.message,
+                            contains_substring(
+                                "unsupported engine version \"Athena engine version 2\" in work group \"my_work_group\""
+                            )
+                        )
+                    ])
+                );
+            }
+
+            #[rstest]
+            #[case::without_a_work_group(GetWorkGroupOutput::builder().build())]
+            #[case::without_a_configuration(
+                GetWorkGroupOutput::builder().work_group(work_group(None)).build()
+            )]
+            #[case::without_an_engine_version(
+                GetWorkGroupOutput::builder()
+                    .work_group(work_group(Some(WorkGroupConfiguration::builder().build())))
+                    .build()
+            )]
+            #[case::without_an_effective_engine_version(
+                GetWorkGroupOutput::builder()
+                    .work_group(work_group(Some(WorkGroupConfiguration::builder()
+                        .engine_version(aws_sdk_athena::types::EngineVersion::builder()
+                            .selected_engine_version("AUTO")
+                            .build(),
+                    ).build(),
+                ))).build()
+            )]
+            fn test_rejects_a_work_group_without_an_effective_engine_version(
+                #[case] output: GetWorkGroupOutput,
+            ) {
+                let rule = mock!(Client::get_work_group).then_output(move || output.clone());
+
+                let res = load_engine_metadata_with(&rule);
+
+                assert_that!(
+                    res,
+                    err(all![
+                        field!(&Error.status, eq(adbc_core::error::Status::InvalidState)),
+                        field!(
+                            Error.message,
+                            contains_substring(
+                                "engine version could not be determined from the work group \"my_work_group\""
+                            )
+                        )
+                    ])
+                );
+            }
         }
     }
 }
