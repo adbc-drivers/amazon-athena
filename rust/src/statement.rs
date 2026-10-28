@@ -77,7 +77,7 @@ struct QueryResult {
 async fn submit_and_wait(
     client: &Client,
     output_location: &Option<String>,
-    workgroup: &str,
+    work_group: &str,
     catalog: &str,
     schema: &str,
     query: &str,
@@ -103,7 +103,7 @@ async fn submit_and_wait(
     let mut start_query = client
         .start_query_execution()
         .query_string(query)
-        .work_group(workgroup)
+        .work_group(work_group)
         .query_execution_context(query_context)
         .result_configuration(result_config_builder.build());
 
@@ -274,7 +274,7 @@ impl AthenaStatement {
         self.state.rt.handle().block_on(submit_and_wait(
             &self.state.client,
             &self.state.output_location,
-            &self.state.workgroup,
+            &self.state.work_group,
             &self.state.catalog,
             &self.state.schema,
             query,
@@ -381,7 +381,7 @@ impl AthenaStatement {
         let client = self.state.client.clone();
         let s3_client = self.state.s3_client.clone();
         let output_location = self.state.output_location.clone();
-        let workgroup = self.state.workgroup.clone();
+        let work_group = self.state.work_group.clone();
         let cancel_token = self.cancel_token.clone();
         let current_query_id = Arc::clone(&self.current_query_id);
 
@@ -418,7 +418,7 @@ impl AthenaStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &drop_sql, &cancel_token, &current_query_id, false, None).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -500,7 +500,7 @@ impl AthenaStatement {
                 staging_bucket,
                 staging_key_prefix
             );
-            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &create_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &create_staging_sql, &cancel_token, &current_query_id, false, None).await?;
 
             match resolved_mode {
                 IngestMode::Create => {
@@ -526,7 +526,7 @@ impl AthenaStatement {
                         "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
                         table_name, final_bucket, final_prefix, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &ctas_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &ctas_sql, &cancel_token, &current_query_id, false, None).await?;
                 }
                 IngestMode::Append => {
                     // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
@@ -535,7 +535,7 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None)
+                    submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None)
                         .await
                         .map_err(|mut error| {
                             // An incompatible existing table is a conflict in both append modes.
@@ -553,7 +553,7 @@ impl AthenaStatement {
             // Clean up the staging table and uploaded parquet file.
             let drop_staging_sql =
                 format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &output_location, &workgroup, &catalog, &db_schema, &drop_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &drop_staging_sql, &cancel_token, &current_query_id, false, None).await?;
             let _ = s3_client
                 .delete_object()
                 .bucket(&staging_bucket)
@@ -968,7 +968,7 @@ mod tests {
             ingest_location: None,
             ingest_staging_location: None,
             execution_mode: ExecutionMode::GetQueryResults,
-            workgroup: "primary".to_string(),
+            work_group: "primary".to_string(),
             catalog: "AwsDataCatalog".to_string(),
             schema: "default".to_string(),
             read_batch_rows: 1000,

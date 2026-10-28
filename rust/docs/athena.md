@@ -65,31 +65,31 @@ Note: The example above is for Python using the [adbc-driver-manager](https://py
 Athena URI syntax:
 
 ```
-athena://[Workgroup]
+athena://[WorkGroup]
 ```
 
 Components:
 
 - `Scheme`: `athena://` (required)
-- `Workgroup`: Athena workgroup name (optional, defaults to `primary`)
+- `WorkGroup`: Athena work group name (optional, defaults to `primary`)
 
 Examples:
 
-- `athena://` (connects using the `primary` workgroup)
-- `athena://my-workgroup` (connects using `my-workgroup`)
+- `athena://` (connects using the `primary` work group)
+- `athena://my-work-group` (connects using `my-work-group`)
 
-The URI sets the workgroup. All other connection options (AWS credentials,
+The URI sets the work group. All other connection options (AWS credentials,
 S3 locations, execution mode, etc.) must be supplied as separate driver
 options. Options provided alongside the URI take precedence over values
-derived from it — for example, setting both `athena://my-workgroup` and
-`athena.workgroup` will use the value from `athena.workgroup`.
+derived from it — for example, setting both `athena://my-work-group` and
+`athena.work_group` will use the value from `athena.work_group`.
 
 ```python
 from adbc_driver_manager import dbapi
 
 dbapi.connect(
     driver="athena",
-    uri="athena://my-workgroup",
+    uri="athena://my-work-group",
     db_kwargs={"athena.output_location": "s3://my-example-bucket/"},
 )
 ```

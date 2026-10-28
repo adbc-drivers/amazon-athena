@@ -118,7 +118,7 @@ impl AthenaConnection {
                 .client
                 .list_databases()
                 .catalog_name(catalog)
-                .work_group(&self.state.workgroup)
+                .work_group(&self.state.work_group)
                 .max_results(1)
                 .send()
                 .await
@@ -153,7 +153,7 @@ impl AthenaConnection {
                 .get_database()
                 .catalog_name(&self.state.catalog)
                 .database_name(schema)
-                .work_group(&self.state.workgroup)
+                .work_group(&self.state.work_group)
                 .send()
                 .await
                 .map_err(|e| {
@@ -200,7 +200,7 @@ impl Connection for AthenaConnection {
                 self.state
                     .client
                     .get_work_group()
-                    .work_group(&self.state.workgroup)
+                    .work_group(&self.state.work_group)
                     .send()
                     .await
                     .ok()
@@ -289,7 +289,7 @@ impl Connection for AthenaConnection {
                 .catalog_name(catalog)
                 .database_name(db_schema)
                 .table_name(table_name)
-                .work_group(&self.state.workgroup)
+                .work_group(&self.state.work_group)
                 .send()
                 .await
                 .map_err(|e| {

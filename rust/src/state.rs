@@ -98,7 +98,7 @@ pub(crate) struct AthenaState {
     pub(crate) ingest_location: Option<String>,
     pub(crate) ingest_staging_location: Option<String>,
     pub(crate) execution_mode: ExecutionMode,
-    pub(crate) workgroup: String,
+    pub(crate) work_group: String,
     /// Glue data catalog used as the query execution context. Per-connection
     /// copy so `SetCurrentCatalog` on one connection does not affect others.
     pub(crate) catalog: String,
@@ -240,7 +240,7 @@ impl AthenaState {
                 ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
                 ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
             })),
-            "athena.work_group" => Some(Ok(self.workgroup.clone())),
+            "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),
             "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
