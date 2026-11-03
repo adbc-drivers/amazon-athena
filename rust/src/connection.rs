@@ -261,6 +261,7 @@ impl Connection for AthenaConnection {
         let inner = crate::get_objects::AthenaGetObjects::new(
             self.state.client.clone(),
             self.state.rt.handle().clone(),
+            self.state.connection_configuration.work_group.clone(),
         );
         Ok(driverbase::get_objects::get_objects(
             inner,
@@ -338,10 +339,11 @@ impl Connection for AthenaConnection {
     }
 
     fn get_table_types(&self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        // Athena reports Glue table types; `EXTERNAL_TABLE` and `VIRTUAL_VIEW`
-        // are the values surfaced through `GetTableMetadata` / `GetObjects`.
         let schema = adbc_core::schemas::GET_TABLE_TYPES_SCHEMA.clone();
-        let types = StringArray::from(vec!["EXTERNAL_TABLE", "VIRTUAL_VIEW"]);
+        let types = StringArray::from(vec![
+            crate::get_objects::TABLE_TYPE,
+            crate::get_objects::VIEW_TYPE,
+        ]);
         let batch = RecordBatch::try_new(schema, vec![Arc::new(types)]).map_err(|e| {
             ErrorHelper::internal(driverbase::location!())
                 .context("build table types result")

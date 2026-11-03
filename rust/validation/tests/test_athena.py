@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import secrets
 import typing
 
 import adbc_driver_manager
@@ -784,3 +785,81 @@ def test_unload_parquet_routes_comment_prefixed_select(
         mode = cur.adbc_statement.get_option("athena.statement.last_execution_mode")
     assert mode == "unload_parquet"
     assert table.column("n").to_pylist() == [1]
+
+
+# ---------------------------------------------------------------------------
+# get_objects table name filters
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def filter_tables(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+) -> typing.Generator[str, None, None]:
+    """Create tables named <prefix>_orders, <prefix>_orders_2025 and <prefix>_customers."""
+    prefix = f"adbcfilter{secrets.token_hex(4)}"
+    names = [f"{prefix}_orders", f"{prefix}_orders_2025", f"{prefix}_customers"]
+    data = pyarrow.table({"id": [1], "value": ["a"]})
+    with conn.cursor() as cur:
+        for name in names:
+            cur.adbc_ingest(name, data, mode="create")
+    yield prefix
+    with conn.cursor() as cur:
+        for name in names:
+            driver.try_drop_table(cur, table_name=name)
+
+
+def _tables_matching(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+    table_name_filter: str,
+    depth: str = "tables",
+) -> set[str]:
+    objects = (
+        conn.adbc_get_objects(
+            depth=depth,
+            catalog_filter=driver.features.current_catalog,
+            db_schema_filter=driver.features.current_schema,
+            table_name_filter=table_name_filter,
+        )
+        .read_all()
+        .to_pylist()
+    )
+    return {
+        table["table_name"]
+        for obj in objects
+        for schema in obj["catalog_db_schemas"]
+        for table in schema["db_schema_tables"]
+    }
+
+
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        ("{prefix}_orders%", {"orders", "orders_2025"}),
+        ("{prefix}_order_", {"orders"}),
+        ("%{prefix}_customers", {"customers"}),
+        ("{prefix}_orders", {"orders"}),
+        ("{prefix}\\_orders", {"orders"}),
+        ("{prefix}\\_missing", set()),
+    ],
+)
+def test_get_objects_table_name_filter(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+    filter_tables: str,
+    pattern: str,
+    expected: set[str],
+) -> None:
+    tables = _tables_matching(driver, conn, pattern.format(prefix=filter_tables))
+    assert tables == {f"{filter_tables}_{suffix}" for suffix in expected}
+
+
+def test_get_objects_columns_table_name_filter(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+    filter_tables: str,
+) -> None:
+    tables = _tables_matching(driver, conn, f"{filter_tables}_orders%", depth="columns")
+    assert tables == {f"{filter_tables}_orders", f"{filter_tables}_orders_2025"}
