@@ -43,12 +43,13 @@ impl AthenaGetObjects {
     }
 }
 
-/// Convert a SQL LIKE pattern into an unanchored regular expression.
+/// Convert a SQL LIKE pattern into an unanchored regular expression, with `%`
+/// translated to `any_sequence`.
 ///
 /// `%` matches any sequence of characters, `_` matches any single character.
 /// A backslash escapes the next character (e.g. `\%` matches a literal `%`).
 /// All other regex metacharacters are escaped.
-fn like_to_pattern(pattern: &str) -> String {
+fn like_to_pattern(pattern: &str, any_sequence: &str) -> String {
     let mut re = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -58,7 +59,7 @@ fn like_to_pattern(pattern: &str) -> String {
                     re.push_str(&regex::escape(&escaped.to_string()));
                 }
             }
-            '%' => re.push_str(".*"),
+            '%' => re.push_str(any_sequence),
             '_' => re.push('.'),
             other => re.push_str(&regex::escape(&other.to_string())),
         }
@@ -68,11 +69,26 @@ fn like_to_pattern(pattern: &str) -> String {
 
 /// Compile a SQL LIKE pattern into a [`Regex`] matching whole strings.
 fn like_to_regex(pattern: &str) -> Result<Regex, driverbase::error::Error<ErrorHelper>> {
-    Regex::new(&format!("^{}$", like_to_pattern(pattern))).map_err(|e| {
+    Regex::new(&format!("^{}$", like_to_pattern(pattern, ".*"))).map_err(|e| {
         ErrorHelper::invalid_argument()
             .context("convert LIKE pattern to regexp")
             .message(format!("{e}"))
     })
+}
+
+/// Convert a SQL LIKE pattern into a `ListTableMetadata` expression.
+///
+/// Athena passes the expression to the catalog: Glue seems to expand `*` to `.*` and
+/// treat the rest as a regular expression, while federated catalogs treat it
+/// as a plain regular expression. `%` is sent as `.{0,}`, which means the same
+/// to both. Patterns containing a literal `*` are not sent, since they cannot
+/// be expressed for both.
+fn like_to_expression(pattern: &str) -> Option<String> {
+    if pattern.contains('*') {
+        None
+    } else {
+        Some(like_to_pattern(pattern, ".{0,}"))
+    }
 }
 
 /// Whether a SQL LIKE pattern contains an unescaped `%` or `_`.
@@ -299,7 +315,7 @@ impl AthenaGetObjects {
                 .catalog_name(catalog)
                 .database_name(db_schema)
                 .work_group(&self.work_group)
-                .set_expression(table_filter.map(like_to_pattern))
+                .set_expression(table_filter.and_then(like_to_expression))
                 .into_paginator()
                 .items()
                 .send()
@@ -759,12 +775,26 @@ mod tests {
             #[test]
             fn test_lists_tables_with_the_filter_as_expression() {
                 let rule = mock!(Client::list_table_metadata)
-                    .match_requests(|request| request.expression() == Some("orders.*"))
+                    .match_requests(|request| request.expression() == Some("orders.{0,}"))
                     .then_output(|| tables_page(vec![], None));
                 let (_rt, get_objects) = offline_get_objects(&[&rule]);
 
                 get_objects
                     .get_tables("AwsDataCatalog", "default", Some("orders%"), None)
+                    .unwrap();
+
+                assert_that!(rule.num_calls(), eq(1));
+            }
+
+            #[test]
+            fn test_lists_tables_without_an_expression_when_the_filter_has_an_asterisk() {
+                let rule = mock!(Client::list_table_metadata)
+                    .match_requests(|request| request.expression().is_none())
+                    .then_output(|| tables_page(vec![], None));
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_tables("AwsDataCatalog", "default", Some("a*b%"), None)
                     .unwrap();
 
                 assert_that!(rule.num_calls(), eq(1));

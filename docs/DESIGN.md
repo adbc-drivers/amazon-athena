@@ -424,7 +424,11 @@ Athena supports a three-level hierarchy: **catalog → database → table**, whi
 Table listing follows the Athena JDBC driver: a table name filter without
 wildcards is resolved with a single `GetTableMetadata` call (a missing table
 yields no rows); otherwise `ListTableMetadata` is called with the filter as its
-`Expression` and the results are also filtered client-side. Both calls pass the
+`Expression` and the results are also filtered client-side. Athena passes
+`Expression` to the catalog: Glue seems to expand `*` to `.*` and treat the rest as a
+regular expression, while federated catalogs match it as a plain Java regular
+expression. `%` is therefore sent as `.{0,}`, which both read as "any
+sequence"; filters containing a literal `*` are not pushed down. Both calls pass the
 connection's workgroup. A database that returns `MetadataException` is skipped
 with a warning rather than failing the whole call.
 
