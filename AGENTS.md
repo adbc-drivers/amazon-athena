@@ -214,6 +214,15 @@ code, or message – never use just `assert_that!(res, err(anything()))`.
 Functions often return different errors in different conditions, and it's
 important that tests fail for the right reasons.
 
+Logging is part of the behaviour of the code, so test it like any other
+outcome. Use [tracing-test](https://docs.rs/tracing-test/latest/tracing_test/)
+(`#[traced_test]` with `logs_contain` or `logs_assert`) to assert that the
+expected message is logged at the expected level with the expected fields, and
+that nothing is logged where a log line would be wrong (e.g. a warning for an
+expected condition). Make sure error fixtures are built the way the SDK builds
+them (e.g. set both the exception's `message` and its `ErrorMetadata`), or the
+logged text will not match what users see.
+
 ## Testing: Validation Suite
 
 Read the guidance here:
