@@ -514,8 +514,30 @@ mod tests {
 
     fn metadata_exception() -> MetadataException {
         MetadataException::builder()
+            .message("database not accessible")
             .meta(error_meta("MetadataException", "database not accessible"))
             .build()
+    }
+
+    /// Check that exactly one WARN line was logged containing all `parts`.
+    fn one_warning_containing(lines: &[&str], parts: &[&str]) -> Result<(), String> {
+        let count = lines
+            .iter()
+            .filter(|line| line.contains(" WARN ") && parts.iter().all(|p| line.contains(p)))
+            .count();
+        match count {
+            1 => Ok(()),
+            n => Err(format!(
+                "expected one warning containing {parts:?}, found {n}"
+            )),
+        }
+    }
+
+    fn no_warnings(lines: &[&str]) -> Result<(), String> {
+        match lines.iter().find(|line| line.contains(" WARN ")) {
+            None => Ok(()),
+            Some(line) => Err(format!("expected no warnings, found {line:?}")),
+        }
     }
 
     fn invalid_request(message: &str) -> InvalidRequestException {
@@ -651,6 +673,7 @@ mod tests {
         use super::*;
         use aws_sdk_athena::operation::get_table_metadata::GetTableMetadataError;
         use aws_sdk_athena::operation::list_table_metadata::ListTableMetadataError;
+        use tracing_test::traced_test;
 
         #[test]
         fn test_lists_tables_of_the_given_catalog_and_schema() {
@@ -749,6 +772,30 @@ mod tests {
             let tables = get_objects.get_tables("AwsDataCatalog", "default", None, None);
 
             assert_that!(tables, ok(is_empty()));
+        }
+
+        #[test]
+        #[traced_test]
+        fn test_logs_a_warning_when_tables_cannot_be_listed() {
+            let rule = mock!(Client::list_table_metadata)
+                .then_error(|| ListTableMetadataError::MetadataException(metadata_exception()));
+            let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+            get_objects
+                .get_tables("my_catalog", "my_db", None, None)
+                .unwrap();
+
+            logs_assert(|lines| {
+                one_warning_containing(
+                    lines,
+                    &[
+                        "could not list tables, skipping database",
+                        "database not accessible",
+                        r#"catalog="my_catalog""#,
+                        r#"db_schema="my_db""#,
+                    ],
+                )
+            });
         }
 
         #[test]
@@ -893,6 +940,47 @@ mod tests {
                     get_objects.get_tables("AwsDataCatalog", "default", Some("orders"), None);
 
                 assert_that!(tables, ok(is_empty()));
+            }
+
+            #[test]
+            #[traced_test]
+            fn test_logs_a_warning_when_the_table_cannot_be_read() {
+                let rule = mock!(Client::get_table_metadata)
+                    .then_error(|| GetTableMetadataError::MetadataException(metadata_exception()));
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_tables("my_catalog", "my_db", Some("orders"), None)
+                    .unwrap();
+
+                logs_assert(|lines| {
+                    one_warning_containing(
+                        lines,
+                        &[
+                            "could not get table metadata, skipping database",
+                            "database not accessible",
+                            r#"catalog="my_catalog""#,
+                            r#"db_schema="my_db""#,
+                        ],
+                    )
+                });
+            }
+
+            #[test]
+            #[traced_test]
+            fn test_does_not_log_a_warning_when_the_table_does_not_exist() {
+                let rule = mock!(Client::get_table_metadata).then_error(|| {
+                    GetTableMetadataError::InvalidRequestException(invalid_request(
+                        "Entity Not Found",
+                    ))
+                });
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_tables("AwsDataCatalog", "default", Some("orders"), None)
+                    .unwrap();
+
+                logs_assert(no_warnings);
             }
 
             #[test]
