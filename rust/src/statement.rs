@@ -73,7 +73,6 @@ struct QueryResult {
 }
 
 /// Submit a query to Athena and poll until it completes.
-#[allow(clippy::too_many_arguments)]
 async fn submit_and_wait(
     client: &Client,
     connection_configuration: &ConnectionConfiguration,
@@ -986,21 +985,8 @@ mod tests {
             rt: Arc::new(rt),
             client,
             s3_client,
-            connection_configuration: ConnectionConfiguration {
-                output_location: None,
-                ingest_location: None,
-                ingest_staging_location: None,
-                execution_mode: ExecutionMode::GetQueryResults,
-                work_group: "primary".to_string(),
-                catalog: "AwsDataCatalog".to_string(),
-                schema: "default".to_string(),
-                read_batch_rows: 1000,
-                unload_reader_target_partitions: 1,
-                reuse_results: false,
-                reuse_results_max_age_minutes: None,
-                aws_region: None,
-                aws_credentials: None,
-            },
+            credentials_provider: None,
+            connection_configuration: ConnectionConfiguration::default(),
         })
     }
 

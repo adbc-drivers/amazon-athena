@@ -96,7 +96,25 @@ pub(crate) struct ConnectionConfiguration {
     pub(crate) reuse_results: bool,
     pub(crate) reuse_results_max_age_minutes: Option<i32>,
     pub(crate) aws_region: Option<String>,
-    pub(crate) aws_credentials: Option<SharedCredentialsProvider>,
+}
+
+impl Default for ConnectionConfiguration {
+    fn default() -> Self {
+        Self {
+            output_location: None,
+            ingest_location: None,
+            ingest_staging_location: None,
+            execution_mode: ExecutionMode::default(),
+            work_group: "primary".to_string(),
+            catalog: "AwsDataCatalog".to_string(),
+            schema: "default".to_string(),
+            read_batch_rows: 16384,
+            unload_reader_target_partitions: 16,
+            reuse_results: false,
+            reuse_results_max_age_minutes: None,
+            aws_region: None,
+        }
+    }
 }
 
 /// Common state shared between a connection and the statements it creates.
@@ -111,6 +129,7 @@ pub(crate) struct AthenaState {
     // TODO (Approach C): consolidate all S3 operations onto ObjectStore,
     // eliminating aws_sdk_s3::Client from AthenaState entirely.
     pub(crate) s3_client: aws_sdk_s3::Client,
+    pub(crate) credentials_provider: Option<SharedCredentialsProvider>,
     pub(crate) connection_configuration: ConnectionConfiguration,
 }
 
@@ -245,6 +264,7 @@ impl ConnectionConfiguration {
             "athena.statement.unload_reader.datafusion.target_partitions" => {
                 Some(Ok(self.unload_reader_target_partitions.to_string()))
             }
+            "athena.aws.region" => self.aws_region.clone().map(Ok),
             "athena.query.reuse_results" => Some(Ok(self.reuse_results.to_string())),
             "athena.query.reuse_results.max_age_minutes" => self
                 .reuse_results_max_age_minutes
@@ -267,7 +287,7 @@ impl AthenaState {
         if let Some(region) = &self.connection_configuration.aws_region {
             builder = builder.with_region(region);
         }
-        if let Some(creds) = &self.connection_configuration.aws_credentials {
+        if let Some(creds) = &self.credentials_provider {
             builder = builder.with_credentials(Arc::new(SdkCredentialProvider::new(creds.clone())));
         }
         let store = builder.build().map_err(|e| {
