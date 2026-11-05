@@ -18,7 +18,7 @@ use crate::error::ErrorHelper;
 use crate::parquet_reader::{AthenaParquetReader, UnloadCleanupScope};
 use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
 use crate::sql_text::{is_select_query, schema_only_statement, unload_statement};
-use crate::state::{AthenaState, ExecutionMode};
+use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::{Result, Status};
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
@@ -76,34 +76,30 @@ struct QueryResult {
 #[allow(clippy::too_many_arguments)]
 async fn submit_and_wait(
     client: &Client,
-    output_location: &Option<String>,
-    work_group: &str,
-    catalog: &str,
-    schema: &str,
+    connection_configuration: &ConnectionConfiguration,
     query: &str,
     cancel_token: &CancellationToken,
     current_query_id: &Arc<Mutex<Option<String>>>,
     reuse_results: bool,
-    reuse_results_max_age_minutes: Option<i32>,
 ) -> Result<QueryResult> {
     let span = tracing::debug_span!("athena.submit_and_wait", query_id = tracing::field::Empty);
     let _guard = span.enter();
 
     let mut result_config_builder = aws_sdk_athena::types::ResultConfiguration::builder();
-    if let Some(loc) = output_location {
+    if let Some(loc) = connection_configuration.output_location.as_ref() {
         result_config_builder = result_config_builder.output_location(loc);
     }
 
     let query_context = aws_sdk_athena::types::QueryExecutionContext::builder()
-        .catalog(catalog)
-        .database(schema)
+        .catalog(connection_configuration.catalog.clone())
+        .database(connection_configuration.schema.clone())
         .build();
 
     let submit_start = std::time::Instant::now();
     let mut start_query = client
         .start_query_execution()
         .query_string(query)
-        .work_group(work_group)
+        .work_group(connection_configuration.work_group.clone())
         .query_execution_context(query_context)
         .result_configuration(result_config_builder.build());
 
@@ -112,7 +108,7 @@ async fn submit_and_wait(
             .result_reuse_by_age_configuration(
                 aws_sdk_athena::types::ResultReuseByAgeConfiguration::builder()
                     .enabled(true)
-                    .set_max_age_in_minutes(reuse_results_max_age_minutes)
+                    .set_max_age_in_minutes(connection_configuration.reuse_results_max_age_minutes)
                     .build(),
             )
             .build();
@@ -273,15 +269,11 @@ impl AthenaStatement {
     fn run_query(&self, query: &str, reuse_results: bool) -> Result<QueryResult> {
         self.state.rt.handle().block_on(submit_and_wait(
             &self.state.client,
-            &self.state.output_location,
-            &self.state.work_group,
-            &self.state.catalog,
-            &self.state.schema,
+            &self.state.connection_configuration,
             query,
             &self.cancel_token,
             &self.current_query_id,
             reuse_results,
-            self.state.reuse_results_max_age_minutes,
         ))
     }
 
@@ -299,11 +291,16 @@ impl AthenaStatement {
     }
 
     fn execute_unload(&self, query: &str) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        let output_location = self.state.output_location.as_ref().ok_or_else(|| {
-            ErrorHelper::invalid_state()
+        let output_location =
+            self.state
+                .connection_configuration
+                .output_location
+                .as_ref()
+                .ok_or_else(|| {
+                    ErrorHelper::invalid_state()
                 .message("athena.output_location must be set to use unload_parquet execution mode")
                 .to_adbc()
-        })?;
+                })?;
 
         let output_s3_str = output_location.strip_prefix("s3://").ok_or_else(|| {
             ErrorHelper::invalid_argument()
@@ -318,7 +315,10 @@ impl AthenaStatement {
 
         let unload_sql = unload_statement(query, &unload_s3_uri);
 
-        let result = self.run_query(&unload_sql, self.state.reuse_results)?;
+        let result = self.run_query(
+            &unload_sql,
+            self.state.connection_configuration.reuse_results,
+        )?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -331,8 +331,10 @@ impl AthenaStatement {
             store,
             self.state.rt.handle().clone(),
             &manifest_url,
-            self.state.unload_reader_target_partitions,
-            self.state.read_batch_rows as usize,
+            self.state
+                .connection_configuration
+                .unload_reader_target_partitions,
+            self.state.connection_configuration.read_batch_rows as usize,
             Some(UnloadCleanupScope {
                 bucket: bucket.clone(),
                 prefix: unload_prefix.clone(),
@@ -371,17 +373,21 @@ impl AthenaStatement {
         // - For Create/Replace: parquet is uploaded to staging, then CTAS creates a
         //   managed table at ingest_location (managed tables support INSERT INTO).
         // - For Append: parquet is uploaded to staging, then INSERT INTO target.
-        let staging_location = self.state.ingest_staging_location.clone().ok_or_else(|| {
-            ErrorHelper::invalid_state()
-                .message("athena.ingest.staging_location not set")
-                .to_adbc()
-        })?;
-        let ingest_location = self.state.ingest_location.clone();
+        let staging_location = self
+            .state
+            .connection_configuration
+            .ingest_staging_location
+            .clone()
+            .ok_or_else(|| {
+                ErrorHelper::invalid_state()
+                    .message("athena.ingest.staging_location not set")
+                    .to_adbc()
+            })?;
+        let ingest_location = self.state.connection_configuration.ingest_location.clone();
 
         let client = self.state.client.clone();
         let s3_client = self.state.s3_client.clone();
-        let output_location = self.state.output_location.clone();
-        let work_group = self.state.work_group.clone();
+        let connection_configuration = self.state.connection_configuration.clone();
         let cancel_token = self.cancel_token.clone();
         let current_query_id = Arc::clone(&self.current_query_id);
 
@@ -418,7 +424,7 @@ impl AthenaStatement {
                 }
                 IngestMode::Replace => {
                     let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &drop_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &connection_configuration, &drop_sql, &cancel_token, &current_query_id, false).await?;
                     resolved_mode = &IngestMode::Create;
                 }
                 _ => {}
@@ -500,7 +506,7 @@ impl AthenaStatement {
                 staging_bucket,
                 staging_key_prefix
             );
-            submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &create_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &connection_configuration, &create_staging_sql, &cancel_token, &current_query_id, false).await?;
 
             match resolved_mode {
                 IngestMode::Create => {
@@ -526,7 +532,7 @@ impl AthenaStatement {
                         "CREATE TABLE \"{}\" WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://{}/{}') AS SELECT * FROM \"{}\"",
                         table_name, final_bucket, final_prefix, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &ctas_sql, &cancel_token, &current_query_id, false, None).await?;
+                    submit_and_wait(&client, &connection_configuration, &ctas_sql, &cancel_token, &current_query_id, false).await?;
                 }
                 IngestMode::Append => {
                     // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
@@ -535,7 +541,7 @@ impl AthenaStatement {
                         "INSERT INTO \"{}\" SELECT * FROM \"{}\"",
                         table_name, staging_table_name
                     );
-                    submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &insert_sql, &cancel_token, &current_query_id, false, None)
+                    submit_and_wait(&client, &connection_configuration, &insert_sql, &cancel_token, &current_query_id, false)
                         .await
                         .map_err(|mut error| {
                             // An incompatible existing table is a conflict in both append modes.
@@ -553,7 +559,7 @@ impl AthenaStatement {
             // Clean up the staging table and uploaded parquet file.
             let drop_staging_sql =
                 format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &output_location, &work_group, &catalog, &db_schema, &drop_staging_sql, &cancel_token, &current_query_id, false, None).await?;
+            submit_and_wait(&client, &connection_configuration, &drop_staging_sql, &cancel_token, &current_query_id, false).await?;
             let _ = s3_client
                 .delete_object()
                 .bucket(&staging_bucket)
@@ -566,11 +572,16 @@ impl AthenaStatement {
     }
 
     fn execute_partitions_unload(&self, query: &str) -> Result<PartitionedResult> {
-        let output_location = self.state.output_location.as_ref().ok_or_else(|| {
-            ErrorHelper::invalid_state()
+        let output_location =
+            self.state
+                .connection_configuration
+                .output_location
+                .as_ref()
+                .ok_or_else(|| {
+                    ErrorHelper::invalid_state()
                 .message("athena.output_location must be set to use unload_parquet execution mode")
                 .to_adbc()
-        })?;
+                })?;
 
         let output_s3_str = output_location.strip_prefix("s3://").ok_or_else(|| {
             ErrorHelper::invalid_argument()
@@ -585,7 +596,10 @@ impl AthenaStatement {
 
         let unload_sql = unload_statement(query, &unload_s3_uri);
 
-        let result = self.run_query(&unload_sql, self.state.reuse_results)?;
+        let result = self.run_query(
+            &unload_sql,
+            self.state.connection_configuration.reuse_results,
+        )?;
 
         let manifest_url = result.data_manifest_location.ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -667,7 +681,8 @@ impl AthenaStatement {
     }
 
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
-        let (result, schema) = self.run_query_and_fetch_schema(query, self.state.reuse_results)?;
+        let (result, schema) = self
+            .run_query_and_fetch_schema(query, self.state.connection_configuration.reuse_results)?;
 
         let csv_location = result.output_location.ok_or_else(|| {
             ErrorHelper::internal(driverbase::location!())
@@ -708,8 +723,9 @@ impl Statement for AthenaStatement {
         self.reset_cancel_state();
         let query = self.require_query()?;
 
-        let should_unload =
-            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query(&query);
+        let should_unload = self.state.connection_configuration.execution_mode
+            == ExecutionMode::UnloadParquet
+            && is_select_query(&query);
 
         self.last_execution_mode = Some(if should_unload {
             ExecutionMode::UnloadParquet
@@ -720,14 +736,15 @@ impl Statement for AthenaStatement {
         if should_unload {
             self.execute_unload(&query)
         } else {
-            let result = self.run_query(&query, self.state.reuse_results)?;
+            let result =
+                self.run_query(&query, self.state.connection_configuration.reuse_results)?;
             let query_id = result.query_id;
 
             Ok(Box::new(ExecuteResult::Api(AthenaBatchReader::try_new(
                 self.state.client.clone(),
                 query_id,
                 self.state.rt.handle().clone(),
-                self.state.read_batch_rows,
+                self.state.connection_configuration.read_batch_rows,
                 self.cancel_token.clone(),
             )?)))
         }
@@ -741,7 +758,7 @@ impl Statement for AthenaStatement {
 
         let query = self.require_query()?;
 
-        self.run_query(&query, self.state.reuse_results)?;
+        self.run_query(&query, self.state.connection_configuration.reuse_results)?;
         Ok(None)
     }
 
@@ -761,8 +778,9 @@ impl Statement for AthenaStatement {
         self.reset_cancel_state();
         let query = self.require_query()?;
 
-        let should_unload =
-            self.state.execution_mode == ExecutionMode::UnloadParquet && is_select_query(&query);
+        let should_unload = self.state.connection_configuration.execution_mode
+            == ExecutionMode::UnloadParquet
+            && is_select_query(&query);
 
         if should_unload {
             self.execute_partitions_unload(&query)
@@ -817,7 +835,10 @@ impl Optionable for AthenaStatement {
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
         if let OptionStatement::Other(k) = &key
-            && self.state.try_set_option(k.as_str(), &value)?
+            && self
+                .state
+                .connection_configuration
+                .try_set_option(k.as_str(), &value)?
         {
             return Ok(());
         }
@@ -846,6 +867,7 @@ impl Optionable for AthenaStatement {
             }
             OptionStatement::Other(k) => self
                 .state
+                .connection_configuration
                 .try_get_option(k.as_str())
                 .unwrap_or_else(|| Err(ErrorHelper::get_unknown_option(&key).to_adbc())),
             _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
@@ -964,19 +986,21 @@ mod tests {
             rt: Arc::new(rt),
             client,
             s3_client,
-            output_location: None,
-            ingest_location: None,
-            ingest_staging_location: None,
-            execution_mode: ExecutionMode::GetQueryResults,
-            work_group: "primary".to_string(),
-            catalog: "AwsDataCatalog".to_string(),
-            schema: "default".to_string(),
-            read_batch_rows: 1000,
-            unload_reader_target_partitions: 1,
-            reuse_results: false,
-            reuse_results_max_age_minutes: None,
-            aws_region: None,
-            aws_credentials: None,
+            connection_configuration: ConnectionConfiguration {
+                output_location: None,
+                ingest_location: None,
+                ingest_staging_location: None,
+                execution_mode: ExecutionMode::GetQueryResults,
+                work_group: "primary".to_string(),
+                catalog: "AwsDataCatalog".to_string(),
+                schema: "default".to_string(),
+                read_batch_rows: 1000,
+                unload_reader_target_partitions: 1,
+                reuse_results: false,
+                reuse_results_max_age_minutes: None,
+                aws_region: None,
+                aws_credentials: None,
+            },
         })
     }
 

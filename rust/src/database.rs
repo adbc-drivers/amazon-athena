@@ -15,8 +15,8 @@
 use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
 use crate::state::{
-    AthenaState, AuthType, ExecutionMode, parse_auth_type, parse_execution_mode,
-    validate_output_location, validate_s3_location,
+    AthenaState, AuthType, ConnectionConfiguration, ExecutionMode, parse_auth_type,
+    parse_execution_mode, validate_output_location, validate_s3_location,
 };
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
@@ -323,19 +323,21 @@ impl AthenaDatabase {
             rt,
             client: athena_client,
             s3_client,
-            output_location,
-            ingest_location,
-            ingest_staging_location,
-            execution_mode,
-            work_group,
-            catalog,
-            schema,
-            read_batch_rows: 16384,
-            unload_reader_target_partitions: 16,
-            aws_region,
-            aws_credentials: credentials_provider,
-            reuse_results,
-            reuse_results_max_age_minutes,
+            connection_configuration: ConnectionConfiguration {
+                output_location,
+                ingest_location,
+                ingest_staging_location,
+                execution_mode,
+                work_group,
+                catalog,
+                schema,
+                read_batch_rows: 16384,
+                unload_reader_target_partitions: 16,
+                aws_region,
+                aws_credentials: credentials_provider,
+                reuse_results,
+                reuse_results_max_age_minutes,
+            },
         };
         Ok(AthenaConnection::new(state))
     }

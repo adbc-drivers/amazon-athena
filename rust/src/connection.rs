@@ -118,7 +118,7 @@ impl AthenaConnection {
                 .client
                 .list_databases()
                 .catalog_name(catalog)
-                .work_group(&self.state.work_group)
+                .work_group(&self.state.connection_configuration.work_group)
                 .max_results(1)
                 .send()
                 .await
@@ -151,9 +151,9 @@ impl AthenaConnection {
             self.state
                 .client
                 .get_database()
-                .catalog_name(&self.state.catalog)
+                .catalog_name(&self.state.connection_configuration.catalog)
                 .database_name(schema)
-                .work_group(&self.state.work_group)
+                .work_group(&self.state.connection_configuration.work_group)
                 .send()
                 .await
                 .map_err(|e| {
@@ -200,7 +200,7 @@ impl Connection for AthenaConnection {
                 self.state
                     .client
                     .get_work_group()
-                    .work_group(&self.state.work_group)
+                    .work_group(&self.state.connection_configuration.work_group)
                     .send()
                     .await
                     .ok()
@@ -279,8 +279,8 @@ impl Connection for AthenaConnection {
         db_schema: Option<&str>,
         table_name: &str,
     ) -> Result<Schema> {
-        let catalog = catalog.unwrap_or(&self.state.catalog);
-        let db_schema = db_schema.unwrap_or(&self.state.schema);
+        let catalog = catalog.unwrap_or(&self.state.connection_configuration.catalog);
+        let db_schema = db_schema.unwrap_or(&self.state.connection_configuration.schema);
 
         let metadata = self.state.rt.block_on(async {
             self.state
@@ -289,7 +289,7 @@ impl Connection for AthenaConnection {
                 .catalog_name(catalog)
                 .database_name(db_schema)
                 .table_name(table_name)
-                .work_group(&self.state.work_group)
+                .work_group(&self.state.connection_configuration.work_group)
                 .send()
                 .await
                 .map_err(|e| {
@@ -397,7 +397,7 @@ impl Connection for AthenaConnection {
                     self.state.client.clone(),
                     desc.query_id,
                     self.state.rt.handle().clone(),
-                    self.state.read_batch_rows,
+                    self.state.connection_configuration.read_batch_rows,
                     CancellationToken::new(),
                 )?;
                 Ok(Box::new(reader))
@@ -422,7 +422,7 @@ impl Connection for AthenaConnection {
                     self.state.rt.handle(),
                     store,
                     &path,
-                    self.state.read_batch_rows as usize,
+                    self.state.connection_configuration.read_batch_rows as usize,
                 )
             }
         }
@@ -437,26 +437,38 @@ impl Optionable for AthenaConnection {
             OptionConnection::CurrentCatalog => {
                 let catalog = ErrorHelper::option_as_string(&key, &value)?.to_string();
                 self.validate_catalog(&catalog)?;
-                self.state.catalog = catalog;
+                self.state.connection_configuration.catalog = catalog;
                 Ok(())
             }
             OptionConnection::CurrentSchema => {
                 let schema = ErrorHelper::option_as_string(&key, &value)?.to_string();
                 self.validate_schema(&schema)?;
-                self.state.schema = schema;
+                self.state.connection_configuration.schema = schema;
                 Ok(())
             }
-            OptionConnection::Other(k) if self.state.try_set_option(k.as_str(), &value)? => Ok(()),
+            OptionConnection::Other(k)
+                if self
+                    .state
+                    .connection_configuration
+                    .try_set_option(k.as_str(), &value)? =>
+            {
+                Ok(())
+            }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
         }
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
         match &key {
-            OptionConnection::CurrentCatalog => Ok(self.state.catalog.clone()),
-            OptionConnection::CurrentSchema => Ok(self.state.schema.clone()),
+            OptionConnection::CurrentCatalog => {
+                Ok(self.state.connection_configuration.catalog.clone())
+            }
+            OptionConnection::CurrentSchema => {
+                Ok(self.state.connection_configuration.schema.clone())
+            }
             OptionConnection::Other(k) => self
                 .state
+                .connection_configuration
                 .try_get_option(k.as_str())
                 .unwrap_or_else(|| Err(ErrorHelper::get_unknown_option(&key).to_adbc())),
             _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
