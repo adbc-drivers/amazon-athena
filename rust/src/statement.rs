@@ -386,7 +386,6 @@ impl AthenaStatement {
 
         let client = self.state.client.clone();
         let s3_client = self.state.s3_client.clone();
-        let connection_configuration = self.state.connection_configuration.clone();
         let cancel_token = self.cancel_token.clone();
         let current_query_id = Arc::clone(&self.current_query_id);
 
@@ -400,6 +399,11 @@ impl AthenaStatement {
             .catalog
             .clone()
             .unwrap_or_else(|| "AwsDataCatalog".to_string());
+        let connection_configuration = ConnectionConfiguration {
+            catalog: catalog.clone(),
+            schema: db_schema.clone(),
+            ..self.state.connection_configuration.clone()
+        };
 
         self.state.rt.handle().block_on(async move {
             let mut resolved_mode = mode;
@@ -1161,6 +1165,121 @@ mod tests {
                 ));
                 assert_that!(last_execution_mode, ok(eq("getqueryresults")));
                 Ok(())
+            }
+        }
+    }
+
+    mod execute_update {
+        use super::*;
+        use adbc_core::options::IngestMode;
+        use arrow_array::{Int32Array, RecordBatch};
+        use aws_sdk_s3::operation::delete_object::DeleteObjectOutput;
+        use aws_sdk_s3::operation::put_object::PutObjectOutput;
+
+        mod when_ingesting_into_another_catalog_and_schema {
+            use super::*;
+
+            /// Every query must run in the ingest target's catalog and schema.
+            fn starts_queries_in_the_target_namespace() -> Rule {
+                mock!(Client::start_query_execution)
+                    .match_requests(|request| {
+                        request.query_execution_context().is_some_and(|context| {
+                            context.catalog() == Some("target_catalog")
+                                && context.database() == Some("target_schema")
+                        })
+                    })
+                    .sequence()
+                    .output(|| {
+                        StartQueryExecutionOutput::builder()
+                            .query_execution_id("query-1")
+                            .build()
+                    })
+                    .repeatedly()
+                    .build()
+            }
+
+            fn queries_succeed() -> Rule {
+                let status = QueryExecutionStatus::builder()
+                    .state(QueryExecutionState::Succeeded)
+                    .build();
+                let query_execution = QueryExecution::builder()
+                    .query_execution_id("query-1")
+                    .status(status)
+                    .build();
+                mock!(Client::get_query_execution)
+                    .sequence()
+                    .output(move || {
+                        GetQueryExecutionOutput::builder()
+                            .query_execution(query_execution.clone())
+                            .build()
+                    })
+                    .repeatedly()
+                    .build()
+            }
+
+            fn ingest_statement(start: &Rule, poll: &Rule, mode: IngestMode) -> AthenaStatement {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
+                let client = mock_client!(aws_sdk_athena, RuleMode::MatchAny, &[start, poll]);
+                let put = mock!(aws_sdk_s3::Client::put_object)
+                    .sequence()
+                    .output(|| PutObjectOutput::builder().build())
+                    .repeatedly()
+                    .build();
+                let delete = mock!(aws_sdk_s3::Client::delete_object)
+                    .sequence()
+                    .output(|| DeleteObjectOutput::builder().build())
+                    .repeatedly()
+                    .build();
+                let s3_client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, &[&put, &delete]);
+                let mut connection_configuration = ConnectionConfiguration::default();
+                connection_configuration.catalog = "connection_catalog".to_string();
+                connection_configuration.schema = "connection_schema".to_string();
+                connection_configuration.ingest_location = Some("s3://bucket/ingest/".to_string());
+                connection_configuration.ingest_staging_location =
+                    Some("s3://bucket/staging/".to_string());
+                let mut statement = AthenaStatement::new(AthenaState {
+                    rt: Arc::new(rt),
+                    client,
+                    s3_client,
+                    credentials_provider: None,
+                    connection_configuration,
+                });
+                for (key, value) in [
+                    (OptionStatement::TargetTable, "target_table".to_string()),
+                    (OptionStatement::TargetCatalog, "target_catalog".to_string()),
+                    (OptionStatement::TargetDbSchema, "target_schema".to_string()),
+                    (OptionStatement::IngestMode, mode.into()),
+                ] {
+                    statement
+                        .set_option(key, OptionValue::String(value))
+                        .unwrap();
+                }
+                let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+                let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))])
+                    .unwrap();
+                statement.bind(batch).unwrap();
+                statement
+            }
+
+            #[rstest]
+            #[case(IngestMode::Create, 3)]
+            #[case(IngestMode::Append, 3)]
+            #[case(IngestMode::Replace, 4)]
+            fn test_runs_every_query_in_the_target_namespace(
+                #[case] mode: IngestMode,
+                #[case] expected_queries: usize,
+            ) {
+                let start = starts_queries_in_the_target_namespace();
+                let poll = queries_succeed();
+                let mut statement = ingest_statement(&start, &poll, mode);
+
+                let result = statement.execute_update();
+
+                assert_that!(result, ok(anything()));
+                assert_that!(start.num_calls(), eq(expected_queries));
             }
         }
     }
