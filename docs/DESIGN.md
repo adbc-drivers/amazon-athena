@@ -428,7 +428,8 @@ yields no rows); otherwise `ListTableMetadata` is called with the filter as its
 `Expression` to the catalog: Glue seems to expand `*` to `.*` and treat the rest as a
 regular expression, while federated catalogs match it as a plain Java regular
 expression. `%` is therefore sent as `.{0,}`, which both read as "any
-sequence"; filters containing a literal `*` are not pushed down. Both calls pass the
+sequence"; filters containing a literal `*`, or whose expression would exceed
+Athena's 256-character limit, are not pushed down (the latter with a warning). Both calls pass the
 connection's workgroup. A database that returns `MetadataException` is skipped
 with a warning rather than failing the whole call.
 

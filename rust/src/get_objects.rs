@@ -26,6 +26,8 @@ use tokio::runtime::Handle;
 pub(crate) const TABLE_TYPE: &str = "TABLE";
 pub(crate) const VIEW_TYPE: &str = "VIEW";
 const GLUE_VIEW_TYPE: &str = "VIRTUAL_VIEW";
+/// Maximum length of the `ListTableMetadata` `Expression` parameter.
+const MAX_EXPRESSION_LENGTH: usize = 256;
 
 pub(crate) struct AthenaGetObjects {
     client: Client,
@@ -82,13 +84,23 @@ fn like_to_regex(pattern: &str) -> Result<Regex, driverbase::error::Error<ErrorH
 /// treat the rest as a regular expression, while federated catalogs treat it
 /// as a plain regular expression. `%` is sent as `.{0,}`, which means the same
 /// to both. Patterns containing a literal `*` are not sent, since they cannot
-/// be expressed for both.
+/// be expressed for both, and neither are expressions longer than Athena
+/// accepts.
 fn like_to_expression(pattern: &str) -> Option<String> {
     if pattern.contains('*') {
-        None
-    } else {
-        Some(like_to_pattern(pattern, ".{0,}"))
+        return None;
     }
+    let expression = like_to_pattern(pattern, ".{0,}");
+    let length = expression.chars().count();
+    if length > MAX_EXPRESSION_LENGTH {
+        tracing::warn!(
+            pattern,
+            length,
+            "table name filter is too long to send as an expression, filtering tables client-side only"
+        );
+        return None;
+    }
+    Some(expression)
 }
 
 /// Whether a SQL LIKE pattern contains an unescaped `%` or `_`.
@@ -845,6 +857,96 @@ mod tests {
                     .unwrap();
 
                 assert_that!(rule.num_calls(), eq(1));
+            }
+
+            #[rstest]
+            #[case("a".repeat(251) + "%")]
+            #[case("é".repeat(251) + "%")]
+            fn test_lists_tables_with_an_expression_of_the_maximum_length(#[case] filter: String) {
+                let rule = mock!(Client::list_table_metadata)
+                    .match_requests(|request| {
+                        request
+                            .expression()
+                            .is_some_and(|e| e.chars().count() == MAX_EXPRESSION_LENGTH)
+                    })
+                    .then_output(|| tables_page(vec![], None));
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_tables("AwsDataCatalog", "default", Some(&filter), None)
+                    .unwrap();
+
+                assert_that!(rule.num_calls(), eq(1));
+            }
+
+            mod when_the_expression_would_be_too_long {
+                use super::*;
+
+                /// 6 + 51 * 5 = 261 characters as an expression.
+                fn long_filter() -> String {
+                    "orders".to_string() + &"%".repeat(51)
+                }
+
+                #[test]
+                fn test_lists_tables_without_an_expression() {
+                    let rule = mock!(Client::list_table_metadata)
+                        .match_requests(|request| request.expression().is_none())
+                        .then_output(|| tables_page(vec![], None));
+                    let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                    get_objects
+                        .get_tables("AwsDataCatalog", "default", Some(&long_filter()), None)
+                        .unwrap();
+
+                    assert_that!(rule.num_calls(), eq(1));
+                }
+
+                #[test]
+                #[traced_test]
+                fn test_logs_a_warning() {
+                    let rule = list_tables(vec![]);
+                    let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                    get_objects
+                        .get_tables("AwsDataCatalog", "default", Some(&long_filter()), None)
+                        .unwrap();
+
+                    logs_assert(|lines| {
+                        one_warning_containing(
+                            lines,
+                            &[
+                                "table name filter is too long to send as an expression",
+                                &format!("pattern={:?}", long_filter()),
+                                "length=261",
+                            ],
+                        )
+                    });
+                }
+
+                #[test]
+                fn test_returns_tables_matching_the_filter() {
+                    let rule = list_tables(vec![
+                        table("orders", None, &[]),
+                        table("orders_2025", None, &[]),
+                        table("customers", None, &[]),
+                    ]);
+                    let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                    let tables = get_objects.get_tables(
+                        "AwsDataCatalog",
+                        "default",
+                        Some(&long_filter()),
+                        None,
+                    );
+
+                    assert_that!(
+                        tables,
+                        ok(elements_are![
+                            field!(TableInfo.table_name, eq("orders")),
+                            field!(TableInfo.table_name, eq("orders_2025"))
+                        ])
+                    );
+                }
             }
 
             #[test]
