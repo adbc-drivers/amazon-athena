@@ -82,6 +82,41 @@ pub(crate) enum AuthType {
     Profile,
 }
 
+#[derive(Clone)]
+pub(crate) struct ConnectionConfiguration {
+    pub(crate) output_location: Option<String>,
+    pub(crate) ingest_location: Option<String>,
+    pub(crate) ingest_staging_location: Option<String>,
+    pub(crate) execution_mode: ExecutionMode,
+    pub(crate) work_group: String,
+    pub(crate) catalog: String,
+    pub(crate) schema: String,
+    pub(crate) read_batch_rows: u32,
+    pub(crate) unload_reader_target_partitions: usize,
+    pub(crate) reuse_results: bool,
+    pub(crate) reuse_results_max_age_minutes: Option<i32>,
+    pub(crate) aws_region: Option<String>,
+}
+
+impl Default for ConnectionConfiguration {
+    fn default() -> Self {
+        Self {
+            output_location: None,
+            ingest_location: None,
+            ingest_staging_location: None,
+            execution_mode: ExecutionMode::default(),
+            work_group: "primary".to_string(),
+            catalog: "AwsDataCatalog".to_string(),
+            schema: "default".to_string(),
+            read_batch_rows: 16384,
+            unload_reader_target_partitions: 16,
+            reuse_results: false,
+            reuse_results_max_age_minutes: None,
+            aws_region: None,
+        }
+    }
+}
+
 /// Common state shared between a connection and the statements it creates.
 ///
 /// All fields are cheap to clone: the AWS SDK clients use internal `Arc`
@@ -94,26 +129,8 @@ pub(crate) struct AthenaState {
     // TODO (Approach C): consolidate all S3 operations onto ObjectStore,
     // eliminating aws_sdk_s3::Client from AthenaState entirely.
     pub(crate) s3_client: aws_sdk_s3::Client,
-    pub(crate) output_location: Option<String>,
-    pub(crate) ingest_location: Option<String>,
-    pub(crate) ingest_staging_location: Option<String>,
-    pub(crate) execution_mode: ExecutionMode,
-    pub(crate) work_group: String,
-    /// Glue data catalog used as the query execution context. Per-connection
-    /// copy so `SetCurrentCatalog` on one connection does not affect others.
-    pub(crate) catalog: String,
-    /// Glue database (schema) used as the query execution context.
-    pub(crate) schema: String,
-    /// Arrow record batch size for Parquet reads; also used as the API page
-    /// size for `GetQueryResults` (clamped to 1000, Athena's maximum).
-    pub(crate) read_batch_rows: u32,
-    /// DataFusion target_partitions for the UNLOAD/Parquet path.
-    pub(crate) unload_reader_target_partitions: usize,
-    pub(crate) reuse_results: bool,
-    pub(crate) reuse_results_max_age_minutes: Option<i32>,
-    // Credential fields used by build_object_store:
-    pub(crate) aws_region: Option<String>,
-    pub(crate) aws_credentials: Option<SharedCredentialsProvider>,
+    pub(crate) credentials_provider: Option<SharedCredentialsProvider>,
+    pub(crate) connection_configuration: ConnectionConfiguration,
 }
 
 /// Validate an S3 URI for a named option.
@@ -158,7 +175,7 @@ pub(crate) fn parse_auth_type(v: &str) -> Result<AuthType> {
     }
 }
 
-impl AthenaState {
+impl ConnectionConfiguration {
     /// Try to handle a driver-specific option. Returns `Ok(true)` if the option
     /// was recognised and applied, `Ok(false)` if the caller should keep looking,
     /// or an error if the key is recognised but the value is invalid.
@@ -247,6 +264,7 @@ impl AthenaState {
             "athena.statement.unload_reader.datafusion.target_partitions" => {
                 Some(Ok(self.unload_reader_target_partitions.to_string()))
             }
+            "athena.aws.region" => self.aws_region.clone().map(Ok),
             "athena.query.reuse_results" => Some(Ok(self.reuse_results.to_string())),
             "athena.query.reuse_results.max_age_minutes" => self
                 .reuse_results_max_age_minutes
@@ -254,7 +272,9 @@ impl AthenaState {
             _ => None,
         }
     }
+}
 
+impl AthenaState {
     /// Build an ObjectStore for the given S3 bucket, starting from environment
     /// variables and overriding credentials with the resolved AWS SDK provider.
     ///
@@ -264,10 +284,10 @@ impl AthenaState {
     /// profiles, SSO, IMDS, ECS task roles, and AssumeRole.
     pub(crate) fn build_object_store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
-        if let Some(region) = &self.aws_region {
+        if let Some(region) = &self.connection_configuration.aws_region {
             builder = builder.with_region(region);
         }
-        if let Some(creds) = &self.aws_credentials {
+        if let Some(creds) = &self.credentials_provider {
             builder = builder.with_credentials(Arc::new(SdkCredentialProvider::new(creds.clone())));
         }
         let store = builder.build().map_err(|e| {

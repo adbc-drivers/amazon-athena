@@ -14,10 +14,7 @@
 
 use crate::connection::AthenaConnection;
 use crate::error::ErrorHelper;
-use crate::state::{
-    AthenaState, AuthType, ExecutionMode, parse_auth_type, parse_execution_mode,
-    validate_output_location, validate_s3_location,
-};
+use crate::state::{AthenaState, AuthType, ConnectionConfiguration, parse_auth_type};
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
@@ -31,45 +28,27 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 
 pub struct AthenaDatabase {
-    output_location: Option<String>,
-    ingest_location: Option<String>,
-    ingest_staging_location: Option<String>,
-    execution_mode: ExecutionMode,
-    aws_region: Option<String>,
     aws_profile: Option<String>,
     aws_access_key_id: Option<String>,
     aws_secret_access_key: Option<String>,
     aws_session_token: Option<String>,
     auth_type: AuthType,
-    work_group: String,
-    catalog: String,
-    schema: String,
     athena_endpoint: Option<String>,
-    reuse_results: bool,
-    reuse_results_max_age_minutes: Option<i32>,
     rt: Mutex<Option<Arc<Runtime>>>,
+    connection_configuration: ConnectionConfiguration,
 }
 
 impl Default for AthenaDatabase {
     fn default() -> Self {
         Self {
-            output_location: None,
-            ingest_location: None,
-            ingest_staging_location: None,
-            execution_mode: ExecutionMode::default(),
-            aws_region: None,
+            rt: Mutex::new(None),
             aws_profile: None,
             aws_access_key_id: None,
             aws_secret_access_key: None,
             aws_session_token: None,
-            auth_type: AuthType::default(),
-            work_group: "primary".to_string(),
-            catalog: "AwsDataCatalog".to_string(),
-            schema: "default".to_string(),
             athena_endpoint: None,
-            reuse_results: false,
-            reuse_results_max_age_minutes: None,
-            rt: Mutex::new(None),
+            auth_type: AuthType::default(),
+            connection_configuration: ConnectionConfiguration::default(),
         }
     }
 }
@@ -199,22 +178,13 @@ impl AthenaDatabase {
                 .clone()
         };
 
-        let aws_region = self.aws_region.clone();
         let aws_profile = self.aws_profile.clone();
         let aws_access_key_id = self.aws_access_key_id.clone();
         let aws_secret_access_key = self.aws_secret_access_key.clone();
         let aws_session_token = self.aws_session_token.clone();
         let auth_type = self.auth_type;
-        let output_location = self.output_location.clone();
-        let ingest_location = self.ingest_location.clone();
-        let ingest_staging_location = self.ingest_staging_location.clone();
-        let execution_mode = self.execution_mode.clone();
-        let work_group = self.work_group.clone();
-        let catalog = self.catalog.clone();
-        let schema = self.schema.clone();
         let athena_endpoint = self.athena_endpoint.clone();
-        let reuse_results = self.reuse_results;
-        let reuse_results_max_age_minutes = self.reuse_results_max_age_minutes;
+        let connection_configuration = &self.connection_configuration;
 
         validate_auth_options(
             auth_type,
@@ -234,8 +204,8 @@ impl AthenaDatabase {
                         .to_adbc()
                 })?,
             );
-            if let Some(region) = aws_region {
-                builder = builder.region(aws_sdk_athena::config::Region::new(region));
+            if let Some(region) = connection_configuration.aws_region.as_ref() {
+                builder = builder.region(aws_sdk_athena::config::Region::new(region.to_string()));
             }
             // Resolve credentials according to the selected auth type, mirroring
             // the dbt-labs/athena Go driver. Region is applied above in every
@@ -303,10 +273,13 @@ impl AthenaDatabase {
             let s3_client = aws_sdk_s3::Client::new(&config);
 
             let engine_metadata = self
-                .load_engine_metadata(&athena_client, &work_group)
+                .load_engine_metadata(
+                    &athena_client,
+                    &connection_configuration.work_group.to_string(),
+                )
                 .await?;
             tracing::debug!(
-                work_group = work_group.as_str(),
+                work_group = connection_configuration.work_group.as_str(),
                 engine_version = engine_metadata.engine_version.as_str(),
                 "connected"
             );
@@ -323,19 +296,11 @@ impl AthenaDatabase {
             rt,
             client: athena_client,
             s3_client,
-            output_location,
-            ingest_location,
-            ingest_staging_location,
-            execution_mode,
-            work_group,
-            catalog,
-            schema,
-            read_batch_rows: 16384,
-            unload_reader_target_partitions: 16,
-            aws_region,
-            aws_credentials: credentials_provider,
-            reuse_results,
-            reuse_results_max_age_minutes,
+            credentials_provider,
+            connection_configuration: ConnectionConfiguration {
+                aws_region,
+                ..self.connection_configuration.clone()
+            },
         };
         Ok(AthenaConnection::new(state))
     }
@@ -423,35 +388,7 @@ impl Optionable for AthenaDatabase {
         match (&key, &value) {
             (OptionDatabase::Uri, _) => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.work_group = parse_uri(v)?;
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.output_location" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                validate_output_location(v)?;
-                self.output_location = Some(v.to_string());
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.ingest.location" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                validate_s3_location("athena.ingest.location", v)?;
-                self.ingest_location = Some(v.to_string());
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.ingest.staging_location" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                validate_s3_location("athena.ingest.staging_location", v)?;
-                self.ingest_staging_location = Some(v.to_string());
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.statement.execution_mode" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.execution_mode = parse_execution_mode(v)?;
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.region" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.aws_region = Some(v.to_string());
+                self.connection_configuration.work_group = parse_uri(v)?;
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.athena_endpoint" => {
@@ -491,36 +428,29 @@ impl Optionable for AthenaDatabase {
                 self.aws_session_token = Some(v.to_string());
                 Ok(())
             }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.region" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.connection_configuration.aws_region = Some(v.to_string());
+                Ok(())
+            }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.work_group" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.work_group = v.to_string();
+                self.connection_configuration.work_group = v.to_string();
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.catalog" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.catalog = v.to_string();
+                self.connection_configuration.catalog = v.to_string();
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.schema" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.schema = v.to_string();
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.query.reuse_results" => {
-                self.reuse_results = ErrorHelper::option_as_bool(&key, &value)?;
+                self.connection_configuration.schema = v.to_string();
                 Ok(())
             }
             (OptionDatabase::Other(k), _)
-                if k.as_str() == "athena.query.reuse_results.max_age_minutes" =>
+                if self.connection_configuration.try_set_option(k, &value)? =>
             {
-                let n = ErrorHelper::option_as_int(&key, &value)?;
-                if !(1..=10080).contains(&n) {
-                    return Err(ErrorHelper::invalid_argument()
-                        .context("set athena.query.reuse_results.max_age_minutes")
-                        .message("value must be between 1 and 10080 (inclusive)")
-                        .to_adbc());
-                }
-                self.reuse_results_max_age_minutes = Some(n as i32);
                 Ok(())
             }
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
@@ -530,29 +460,6 @@ impl Optionable for AthenaDatabase {
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
         match &key {
             OptionDatabase::Other(k) => match k.as_str() {
-                "athena.output_location" => self
-                    .output_location
-                    .clone()
-                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
-                "athena.ingest.location" => self
-                    .ingest_location
-                    .clone()
-                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
-                "athena.ingest.staging_location" => self
-                    .ingest_staging_location
-                    .clone()
-                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
-                "athena.statement.execution_mode" => Ok(match self.execution_mode {
-                    ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
-                    ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
-                }),
-                "athena.work_group" => Ok(self.work_group.clone()),
-                "athena.catalog" => Ok(self.catalog.clone()),
-                "athena.schema" => Ok(self.schema.clone()),
-                "athena.aws.region" => self
-                    .aws_region
-                    .clone()
-                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
                 "athena.aws.athena_endpoint" => self
                     .athena_endpoint
                     .clone()
@@ -562,12 +469,10 @@ impl Optionable for AthenaDatabase {
                     AuthType::AccessKey => "access_key".to_string(),
                     AuthType::Profile => "profile".to_string(),
                 }),
-                "athena.query.reuse_results" => Ok(self.reuse_results.to_string()),
-                "athena.query.reuse_results.max_age_minutes" => self
-                    .reuse_results_max_age_minutes
-                    .map(|v| v.to_string())
-                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
-                _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
+                _ => self
+                    .connection_configuration
+                    .try_get_option(k)
+                    .unwrap_or_else(|| Err(ErrorHelper::get_unknown_option(&key).to_adbc())),
             },
             _ => Err(ErrorHelper::get_unknown_option(&key).to_adbc()),
         }
@@ -630,6 +535,65 @@ mod tests {
             .unwrap();
         }
         db
+    }
+
+    mod set_option {
+        use super::*;
+
+        #[test]
+        fn test_rejects_an_unknown_option() {
+            let mut db = AthenaDatabase::default();
+
+            let result = db.set_option(
+                OptionDatabase::Other("athena.unknown".to_string()),
+                OptionValue::String("value".to_string()),
+            );
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::NotImplemented)),
+                    field!(Error.message, contains_substring("athena.unknown")),
+                ])
+            );
+        }
+
+        #[rstest]
+        #[case("athena.aws.region", "eu-west-1")]
+        #[case("athena.work_group", "my_work_group")]
+        #[case("athena.catalog", "my_catalog")]
+        #[case("athena.schema", "my_schema")]
+        #[case("athena.auth_type", "profile")]
+        #[case("athena.output_location", "s3://bucket/prefix/")]
+        fn test_can_get_a_set_option(#[case] key: &str, #[case] value: &str) {
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+
+            let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
+
+            assert_that!(result, ok(eq(value)));
+        }
+    }
+
+    mod get_option {
+        use super::*;
+
+        #[rstest]
+        #[case("athena.statement.read_batch_rows", "16384")]
+        #[case("athena.statement.unload_reader.datafusion.target_partitions", "16")]
+        #[case("athena.work_group", "primary")]
+        #[case("athena.auth_type", "iam")]
+        fn test_returns_the_default(#[case] key: &str, #[case] expected: &str) {
+            let db = AthenaDatabase::default();
+
+            let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
+
+            assert_that!(result, ok(eq(expected)));
+        }
     }
 
     mod set_work_group_option {
