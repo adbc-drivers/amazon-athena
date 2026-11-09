@@ -312,12 +312,24 @@ impl JsonResultAppender for DecimalAppender {
 
             let mut combined = String::from(int_part);
             combined.push_str(frac_part);
+            if !combined.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ErrorHelper::internal(driverbase::location!())
+                    .context("parse decimal value")
+                    .message(format!("invalid decimal literal {val_str:?}"))
+                    .to_adbc());
+            }
 
-            let current_scale = frac_part.len() as i8;
-            if current_scale < self.scale {
-                combined.push_str(&"0".repeat((self.scale - current_scale) as usize));
-            } else if current_scale > self.scale {
-                combined.truncate(combined.len() - (current_scale - self.scale) as usize);
+            let scale = usize::try_from(self.scale).map_err(|e| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("parse decimal value")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })?;
+            let current_scale = frac_part.len();
+            if current_scale < scale {
+                combined.push_str(&"0".repeat(scale - current_scale));
+            } else {
+                combined.truncate(combined.len() - (current_scale - scale));
             }
 
             let mut val = combined.parse::<i128>().map_err(|e| {
@@ -588,8 +600,8 @@ impl Iterator for AthenaBatchReader {
         for row in rows {
             row_count += 1;
             let data = row.data();
-            for (i, datum) in data.iter().enumerate() {
-                if let Err(e) = self.appenders[i].append(datum) {
+            for (appender, datum) in self.appenders.iter_mut().zip(data) {
+                if let Err(e) = appender.append(datum) {
                     return Some(Err(ArrowError::ExternalError(
                         format!("Failed to append datum: {:?}", e).into(),
                     )));
@@ -677,18 +689,18 @@ mod tests {
     use googletest::prelude::*;
     use rstest::rstest;
 
+    fn column(type_name: &str, precision: i32, scale: i32) -> ColumnInfo {
+        ColumnInfo::builder()
+            .name("c")
+            .r#type(type_name)
+            .precision(precision)
+            .scale(scale)
+            .build()
+            .unwrap()
+    }
+
     mod fetch_result_set_schema {
         use super::*;
-
-        fn column(type_name: &str, precision: i32, scale: i32) -> ColumnInfo {
-            ColumnInfo::builder()
-                .name("c")
-                .r#type(type_name)
-                .precision(precision)
-                .scale(scale)
-                .build()
-                .unwrap()
-        }
 
         fn fetch_schema(columns: Vec<ColumnInfo>) -> SchemaRef {
             let metadata = ResultSetMetadata::builder()
@@ -766,6 +778,118 @@ mod tests {
             assert_that!(
                 schema.fields(),
                 each(predicate(|f: &arrow_schema::FieldRef| f.is_nullable()))
+            );
+        }
+    }
+
+    mod decimal_appender {
+        use super::*;
+        use adbc_core::error::{Error, Status};
+        use arrow_array::Decimal128Array;
+        use aws_sdk_athena::types::Datum;
+
+        fn decode_decimal(literal: &str, scale: i8) -> adbc_core::error::Result<i128> {
+            let mut appender = DecimalAppender::new(38, scale);
+            appender.append(&Datum::builder().var_char_value(literal).build())?;
+            let array = appender.finish()?;
+            Ok(array
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(0))
+        }
+
+        #[test]
+        fn test_truncates_a_fraction_longer_than_the_scale() {
+            let decoded = decode_decimal(&format!("1.{}", "0".repeat(128)), 2);
+
+            assert_that!(decoded, ok(eq(&100)));
+        }
+
+        #[rstest]
+        #[case::non_digit_characters("1.\u{e9}\u{e9}", 1)]
+        #[case::negative_scale("120", -1)]
+        fn test_rejects_a_malformed_literal_or_scale(#[case] literal: &str, #[case] scale: i8) {
+            let decoded = decode_decimal(literal, scale);
+
+            assert_that!(decoded, err(field!(&Error.status, eq(Status::Internal))));
+        }
+    }
+
+    mod next {
+        use super::*;
+        use aws_sdk_athena::types::{Datum, Row};
+        use aws_smithy_mocks::RuleMode;
+        use tokio::runtime::Runtime;
+
+        fn row(values: &[&str]) -> Row {
+            let data = values
+                .iter()
+                .map(|v| Datum::builder().var_char_value(*v).build())
+                .collect();
+            Row::builder().set_data(Some(data)).build()
+        }
+
+        fn results_page(rows: Vec<Row>) -> GetQueryResultsOutput {
+            let metadata = ResultSetMetadata::builder()
+                .column_info(column("varchar", 0, 0))
+                .build();
+            let result_set = ResultSet::builder()
+                .result_set_metadata(metadata)
+                .set_rows(Some(rows))
+                .build();
+            GetQueryResultsOutput::builder()
+                .result_set(result_set)
+                .build()
+        }
+
+        fn offline_reader(data_rows: Vec<Row>) -> (Runtime, AthenaBatchReader) {
+            let metadata_page = mock!(Client::get_query_results)
+                .match_requests(|request| request.max_results() == Some(1))
+                .then_output(|| results_page(vec![]));
+            let data_page = mock!(Client::get_query_results).then_output(move || {
+                let mut rows = vec![row(&["c"])];
+                rows.extend(data_rows.clone());
+                results_page(rows)
+            });
+            let client = mock_client!(
+                aws_sdk_athena,
+                RuleMode::Sequential,
+                [&metadata_page, &data_page]
+            );
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let reader = AthenaBatchReader::try_new(
+                client,
+                "query-1".to_string(),
+                rt.handle().clone(),
+                1000,
+                CancellationToken::new(),
+            )
+            .unwrap();
+            (rt, reader)
+        }
+
+        #[test]
+        fn test_reads_a_row_that_matches_the_result_columns() {
+            let (_rt, mut reader) = offline_reader(vec![row(&["v"])]);
+
+            let batch = reader.next();
+
+            assert_that!(batch.map(|b| b.map(|b| b.num_rows())), some(ok(eq(&1))));
+        }
+
+        #[test]
+        fn test_ignores_cells_beyond_the_result_columns() {
+            let (_rt, mut reader) = offline_reader(vec![row(&["v", "extra"])]);
+
+            let batch = reader.next();
+
+            assert_that!(
+                batch.map(|b| b.map(|b| (b.num_columns(), b.num_rows()))),
+                some(ok(eq(&(1, 1))))
             );
         }
     }

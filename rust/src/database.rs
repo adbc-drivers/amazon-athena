@@ -164,18 +164,19 @@ impl AthenaDatabase {
                     .message(format!("{e}"))
                     .to_adbc()
             })?;
-            if guard.is_none() {
-                *guard = Some(Arc::new(Runtime::new().map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("create tokio runtime")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?));
+            match guard.as_ref() {
+                Some(rt) => Arc::clone(rt),
+                None => {
+                    let rt = Arc::new(Runtime::new().map_err(|e| {
+                        ErrorHelper::internal(driverbase::location!())
+                            .context("create tokio runtime")
+                            .message(format!("{e}"))
+                            .to_adbc()
+                    })?);
+                    *guard = Some(Arc::clone(&rt));
+                    rt
+                }
             }
-            guard
-                .as_ref()
-                .expect("runtime was just initialised")
-                .clone()
         };
 
         let aws_profile = self.aws_profile.clone();
@@ -976,6 +977,21 @@ mod tests {
             assert!(logs_contain("connected"));
             assert!(logs_contain(r#"work_group="my_work_group""#));
             assert!(logs_contain(r#"engine_version="Athena engine version 3""#));
+        }
+
+        #[rstest]
+        fn test_keeps_one_runtime_for_later_connections(configured_db: AthenaDatabase) {
+            let builder = || {
+                aws_config::defaults(aws_config::BehaviorVersion::latest())
+                    .http_client(infallible_client_fn(|req| valid_work_group_response(&req)))
+            };
+            configured_db.create_connection(vec![], builder()).unwrap();
+            let first = Arc::clone(configured_db.rt.lock().unwrap().as_ref().unwrap());
+
+            configured_db.create_connection(vec![], builder()).unwrap();
+
+            let second = Arc::clone(configured_db.rt.lock().unwrap().as_ref().unwrap());
+            assert_that!(Arc::as_ptr(&first), eq(Arc::as_ptr(&second)));
         }
 
         mod when_load_engine_metadata {
