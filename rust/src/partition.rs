@@ -42,8 +42,13 @@ pub(crate) struct PartitionDescriptor {
 }
 
 impl PartitionDescriptor {
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("PartitionDescriptor serialization is infallible")
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|e| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("serialize partition descriptor")
+                .message(format!("{e}"))
+                .to_adbc()
+        })
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
@@ -161,7 +166,7 @@ mod tests {
         ) {
             let desc = descriptor(file_type);
 
-            let bytes = desc.to_bytes();
+            let bytes = desc.to_bytes().unwrap();
 
             assert_that!(String::from_utf8(bytes), ok(contains_substring(expected)));
         }
@@ -177,7 +182,7 @@ mod tests {
         #[case(FileType::Csv)]
         fn test_decodes_the_output_of_to_bytes(#[case] file_type: FileType) {
             let desc = descriptor(file_type.clone());
-            let bytes = desc.to_bytes();
+            let bytes = desc.to_bytes().unwrap();
 
             let decoded = PartitionDescriptor::from_bytes(&bytes);
 

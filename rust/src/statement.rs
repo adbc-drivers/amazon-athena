@@ -664,7 +664,7 @@ impl AthenaStatement {
         let first_path = Path::from(first_url.path().trim_start_matches('/'));
         let schema = read_parquet_schema(self.state.rt.handle(), Arc::clone(&store), &first_path)?;
 
-        let partitions: Vec<Vec<u8>> = file_urls
+        let partitions = file_urls
             .iter()
             .map(|url| {
                 PartitionDescriptor {
@@ -674,7 +674,7 @@ impl AthenaStatement {
                 }
                 .to_bytes()
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(PartitionedResult {
             partitions,
@@ -700,7 +700,7 @@ impl AthenaStatement {
             file_type: FileType::Csv,
             query_id,
         }
-        .to_bytes();
+        .to_bytes()?;
 
         Ok(PartitionedResult {
             partitions: vec![partition],
