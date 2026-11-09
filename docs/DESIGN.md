@@ -421,6 +421,18 @@ Athena supports a three-level hierarchy: **catalog → database → table**, whi
 | List tables | `ListTableMetadata(CatalogName, DatabaseName)` |
 | Table column schema | `GetTableMetadata(CatalogName, DatabaseName, TableName)` |
 
+Table listing follows the Athena JDBC driver: a table name filter without
+wildcards is resolved with a single `GetTableMetadata` call (a missing table
+yields no rows); otherwise `ListTableMetadata` is called with the filter as its
+`Expression` and the results are also filtered client-side. Athena passes
+`Expression` to the catalog: Glue seems to expand `*` to `.*` and treat the rest as a
+regular expression, while federated catalogs match it as a plain Java regular
+expression. `%` is therefore sent as `.{0,}`, which both read as "any
+sequence"; filters containing a literal `*`, or whose expression would exceed
+Athena's 256-character limit, are not pushed down (the latter with a warning). Both calls pass the
+connection's workgroup. A database that returns `MetadataException` is skipped
+with a warning rather than failing the whole call.
+
 The default catalog is `AwsDataCatalog` (backed by AWS Glue). Additional catalogs appear when federated query connectors (e.g., for RDS, DynamoDB, etc.) are registered.
 
 Multiple catalogs can be specified at runtime via the `athena.catalog` connection option or by using three-part names (`catalog.database.table`) in SQL.
@@ -436,10 +448,10 @@ which is mapped to `NOT_FOUND`.
 
 ### Table Types (GetTableTypes)
 
-`get_table_types` returns the fixed set of Glue table types Athena surfaces:
-`EXTERNAL_TABLE` and `VIRTUAL_VIEW`. (There is no Athena API that enumerates the
-table types in use; these are the values reported by `GetTableMetadata` /
-`GetObjects`.)
+`get_table_types` returns `TABLE` and `VIEW`, matching the Athena JDBC driver.
+`GetObjects` reports Glue tables of type `VIRTUAL_VIEW` as `VIEW` and all other
+tables as `TABLE`. A table type filter may only contain these two values; any
+other value is rejected with `INVALID_ARGUMENT`.
 
 ### Result Set Schema Without Execution
 
@@ -561,7 +573,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 
 16. Implement `AdbcConnectionGetObjects` using `ListDataCatalogs`, `ListDatabases`, `ListTableMetadata`, `GetTableMetadata`
 17. Implement `AdbcConnectionGetTableSchema` via `GetTableMetadata`
-18. Implement `AdbcConnectionGetTableTypes` (returns `TABLE`, `VIEW`, `EXTERNAL_TABLE`)
+18. Implement `AdbcConnectionGetTableTypes` (returns `TABLE`, `VIEW`)
 
 ### Phase 6: Prepared Statements and Schema Inference
 
