@@ -16,6 +16,7 @@ use crate::error::ErrorHelper;
 use aws_sdk_athena::Client;
 use aws_sdk_athena::error::ProvideErrorMetadata;
 use aws_sdk_athena::operation::get_table_metadata::GetTableMetadataError;
+use aws_sdk_athena::operation::list_databases::ListDatabasesError;
 use aws_sdk_athena::operation::list_table_metadata::ListTableMetadataError;
 use aws_sdk_athena::types::TableMetadata;
 use driverbase::error::ErrorHelper as _;
@@ -232,7 +233,7 @@ impl AthenaGetObjects {
         filter: Option<&Regex>,
     ) -> Result<Vec<String>, driverbase::error::Error<ErrorHelper>> {
         self.rt_handle.block_on(async {
-            let items: Vec<_> = self
+            let items = self
                 .client
                 .list_databases()
                 .catalog_name(catalog)
@@ -241,7 +242,16 @@ impl AthenaGetObjects {
                 .send()
                 .collect::<Result<Vec<_>, _>>()
                 .await
-                .map_err(|e| ErrorHelper::from_aws(e).context("list databases"))?;
+                .or_else(|e| match e.as_service_error() {
+                    Some(ListDatabasesError::MetadataException(err)) => {
+                        tracing::warn!(
+                            catalog,
+                            "could not list databases, skipping catalog: {err}"
+                        );
+                        Ok(vec![])
+                    }
+                    _ => Err(ErrorHelper::from_aws(e).context("list databases")),
+                })?;
 
             Ok(items
                 .into_iter()
@@ -640,6 +650,7 @@ mod tests {
 
     mod get_db_schemas {
         use super::*;
+        use tracing_test::traced_test;
 
         #[test]
         fn test_lists_databases_of_the_given_catalog() {
@@ -677,6 +688,56 @@ mod tests {
             assert_that!(
                 databases,
                 ok(elements_are![eq("sales"), eq("sales_archive")])
+            );
+        }
+
+        #[test]
+        fn test_skips_catalogs_whose_databases_cannot_be_listed() {
+            let rule = mock!(Client::list_databases)
+                .then_error(|| ListDatabasesError::MetadataException(metadata_exception()));
+            let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+            let databases = get_objects.get_db_schemas("my_catalog", None);
+
+            assert_that!(databases, ok(is_empty()));
+        }
+
+        #[test]
+        #[traced_test]
+        fn test_logs_a_warning_when_databases_cannot_be_listed() {
+            let rule = mock!(Client::list_databases)
+                .then_error(|| ListDatabasesError::MetadataException(metadata_exception()));
+            let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+            get_objects.get_db_schemas("my_catalog", None).unwrap();
+
+            logs_assert(|lines| {
+                one_warning_containing(
+                    lines,
+                    &[
+                        "could not list databases, skipping catalog",
+                        "database not accessible",
+                        r#"catalog="my_catalog""#,
+                    ],
+                )
+            });
+        }
+
+        #[test]
+        fn test_returns_the_status_of_a_failed_request() {
+            let rule = mock!(Client::list_databases).then_error(|| {
+                ListDatabasesError::InvalidRequestException(invalid_request("bad request"))
+            });
+            let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+            let result = get_objects.get_db_schemas("my_catalog", None);
+
+            assert_that!(
+                result.map_err(|e| e.to_adbc()),
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, contains_substring("list databases")),
+                ])
             );
         }
     }
