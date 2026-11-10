@@ -55,7 +55,7 @@ mod tests {
     use googletest::prelude::*;
     use rstest::*;
 
-    mod from_version_string_test {
+    mod from_version_string {
         use super::*;
 
         #[rstest]
