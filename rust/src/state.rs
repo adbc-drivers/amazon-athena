@@ -130,6 +130,7 @@ pub(crate) struct AthenaState {
     // TODO (Approach C): consolidate all S3 operations onto ObjectStore,
     // eliminating aws_sdk_s3::Client from AthenaState entirely.
     pub(crate) s3_client: aws_sdk_s3::Client,
+    pub(crate) glue_client: aws_sdk_glue::Client,
     pub(crate) credentials_provider: Option<SharedCredentialsProvider>,
     pub(crate) connection_configuration: ConnectionConfiguration,
     pub(crate) engine: &'static EngineProfile,

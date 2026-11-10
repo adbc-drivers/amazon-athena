@@ -995,10 +995,12 @@ mod tests {
             .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
         let client = mock_client!(aws_sdk_athena, RuleMode::Sequential, athena_responses);
         let s3_client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[]);
+        let glue_client = mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]);
         AthenaStatement::new(AthenaState {
             rt: Arc::new(rt),
             client,
             s3_client,
+            glue_client,
             credentials_provider: None,
             connection_configuration: ConnectionConfiguration::default(),
             engine: engine_v3(),
@@ -1242,6 +1244,7 @@ mod tests {
                 .output(|| DeleteObjectOutput::builder().build())
                 .repeatedly()
                 .build();
+            let glue_client = mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]);
             let s3_client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, &[&put, &delete]);
             let mut connection_configuration = ConnectionConfiguration::default();
             connection_configuration.catalog = "connection_catalog".to_string();
@@ -1252,6 +1255,7 @@ mod tests {
             let mut statement = AthenaStatement::new(AthenaState {
                 rt: Arc::new(rt),
                 client,
+                glue_client,
                 s3_client,
                 credentials_provider: None,
                 connection_configuration,

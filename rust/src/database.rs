@@ -184,87 +184,94 @@ impl AthenaDatabase {
             aws_profile.as_deref(),
         )?;
 
-        let (athena_client, s3_client, credentials_provider, aws_region) = rt.block_on(async {
-            builder = builder.framework_metadata(
-                aws_config::FrameworkMetadata::new("AthenaADBC", Some(env!("CARGO_PKG_VERSION")))
+        let (athena_client, s3_client, glue_client, credentials_provider, aws_region) = rt
+            .block_on(async {
+                builder = builder.framework_metadata(
+                    aws_config::FrameworkMetadata::new(
+                        "AthenaADBC",
+                        Some(env!("CARGO_PKG_VERSION")),
+                    )
                     .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("set framework metadata")
-                        .message(e.to_string())
-                        .to_adbc()
-                })?,
-            );
-            if let Some(region) = connection_configuration.aws_region.as_ref() {
-                builder = builder.region(aws_sdk_athena::config::Region::new(region.to_string()));
-            }
-            // Resolve credentials according to the selected auth type, mirroring
-            // the dbt-labs/athena Go driver. Region is applied above in every
-            // mode; here we only add explicit credentials or a named profile.
-            match auth_type {
-                AuthType::Iam => {}
-                AuthType::AccessKey => {
-                    let key_id = aws_access_key_id.ok_or_else(|| {
-                        ErrorHelper::invalid_argument()
-                            .context("configure credentials")
-                            .message(
-                                "athena.aws.access_key_id is required when \
-                                 athena.auth_type is \"access_key\"",
-                            )
+                        ErrorHelper::internal(driverbase::location!())
+                            .context("set framework metadata")
+                            .message(e.to_string())
                             .to_adbc()
-                    })?;
-                    let secret = aws_secret_access_key.ok_or_else(|| {
-                        ErrorHelper::invalid_argument()
-                            .context("configure credentials")
-                            .message(
-                                "athena.aws.secret_access_key is required when \
-                                 athena.auth_type is \"access_key\"",
-                            )
-                            .to_adbc()
-                    })?;
-                    let creds = aws_sdk_athena::config::Credentials::new(
-                        key_id,
-                        secret,
-                        aws_session_token,
-                        None,
-                        "explicit",
-                    );
-                    builder = builder.credentials_provider(creds);
+                    })?,
+                );
+                if let Some(region) = connection_configuration.aws_region.as_ref() {
+                    builder =
+                        builder.region(aws_sdk_athena::config::Region::new(region.to_string()));
                 }
-                AuthType::Profile => {
-                    let profile = aws_profile.ok_or_else(|| {
-                        ErrorHelper::invalid_argument()
-                            .context("configure credentials")
-                            .message(
-                                "athena.aws.profile is required when \
+                // Resolve credentials according to the selected auth type, mirroring
+                // the dbt-labs/athena Go driver. Region is applied above in every
+                // mode; here we only add explicit credentials or a named profile.
+                match auth_type {
+                    AuthType::Iam => {}
+                    AuthType::AccessKey => {
+                        let key_id = aws_access_key_id.ok_or_else(|| {
+                            ErrorHelper::invalid_argument()
+                                .context("configure credentials")
+                                .message(
+                                    "athena.aws.access_key_id is required when \
+                                 athena.auth_type is \"access_key\"",
+                                )
+                                .to_adbc()
+                        })?;
+                        let secret = aws_secret_access_key.ok_or_else(|| {
+                            ErrorHelper::invalid_argument()
+                                .context("configure credentials")
+                                .message(
+                                    "athena.aws.secret_access_key is required when \
+                                 athena.auth_type is \"access_key\"",
+                                )
+                                .to_adbc()
+                        })?;
+                        let creds = aws_sdk_athena::config::Credentials::new(
+                            key_id,
+                            secret,
+                            aws_session_token,
+                            None,
+                            "explicit",
+                        );
+                        builder = builder.credentials_provider(creds);
+                    }
+                    AuthType::Profile => {
+                        let profile = aws_profile.ok_or_else(|| {
+                            ErrorHelper::invalid_argument()
+                                .context("configure credentials")
+                                .message(
+                                    "athena.aws.profile is required when \
                                  athena.auth_type is \"profile\"",
-                            )
-                            .to_adbc()
-                    })?;
-                    builder = builder.profile_name(profile);
+                                )
+                                .to_adbc()
+                        })?;
+                        builder = builder.profile_name(profile);
+                    }
                 }
-            }
-            // XXX: it seems getting credentials can be very slow, and leads
-            // to confusing errors:
-            // https://github.com/awslabs/aws-sdk-rust/issues/1118
-            builder = builder.identity_cache(
-                IdentityCache::lazy()
-                    .load_timeout(std::time::Duration::from_secs(30))
-                    .build(),
-            );
-            let config = builder.load().await;
-            let credentials_provider: Option<SharedCredentialsProvider> =
-                config.credentials_provider();
-            let resolved_region: Option<String> = config.region().map(|r| r.to_string());
-            let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
-            if let Some(endpoint_url) = athena_endpoint {
-                athena_config = athena_config.endpoint_url(endpoint_url);
-            }
-            let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
-            let s3_client = aws_sdk_s3::Client::new(&config);
+                // XXX: it seems getting credentials can be very slow, and leads
+                // to confusing errors:
+                // https://github.com/awslabs/aws-sdk-rust/issues/1118
+                builder = builder.identity_cache(
+                    IdentityCache::lazy()
+                        .load_timeout(std::time::Duration::from_secs(30))
+                        .build(),
+                );
+                let config = builder.load().await;
+                let credentials_provider: Option<SharedCredentialsProvider> =
+                    config.credentials_provider();
+                let resolved_region: Option<String> = config.region().map(|r| r.to_string());
+                let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
+                if let Some(endpoint_url) = athena_endpoint {
+                    athena_config = athena_config.endpoint_url(endpoint_url);
+                }
+                let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
+                let s3_client = aws_sdk_s3::Client::new(&config);
+                let glue_client = aws_sdk_glue::Client::new(&config);
 
             Ok::<_, Error>((
                 athena_client,
                 s3_client,
+		glue_client,
                 credentials_provider,
                 resolved_region,
             ))
@@ -282,6 +289,7 @@ impl AthenaDatabase {
             rt,
             client: athena_client,
             s3_client,
+            glue_client,
             credentials_provider,
             connection_configuration: ConnectionConfiguration {
                 aws_region,
