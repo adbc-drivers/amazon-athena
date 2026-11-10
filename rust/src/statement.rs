@@ -386,7 +386,7 @@ impl AthenaStatement {
 
         let client = self.state.client.clone();
         let s3_client = self.state.s3_client.clone();
-        let sql = self.state.engine.sql();
+        let sql = self.state.engine.sql_dialect();
         let cancel_token = self.cancel_token.clone();
         let current_query_id = Arc::clone(&self.current_query_id);
 
@@ -772,7 +772,7 @@ impl Statement for AthenaStatement {
     fn execute_schema(&mut self) -> Result<Schema> {
         self.reset_cancel_state();
         let query = self.require_query()?;
-        match schema_only_statement(self.state.engine.sql(), &query)? {
+        match schema_only_statement(self.state.engine.sql_dialect(), &query)? {
             Some(schema_only) => {
                 self.last_execution_mode = Some(ExecutionMode::GetQueryResults);
                 Ok(self.run_query_and_fetch_schema(&schema_only, false)?.1)

@@ -18,17 +18,17 @@ pub(crate) use dialect::SqlDialect;
 
 pub(crate) struct EngineProfile {
     version_string: &'static str,
-    sql: &'static dyn SqlDialect,
+    sql_dialect: &'static dyn SqlDialect,
 }
 
 static V3: EngineProfile = EngineProfile {
     version_string: "Athena engine version 3",
-    sql: &dialect::TrinoDialect,
+    sql_dialect: &dialect::TrinoDialect,
 };
 
 static DUCKDB: EngineProfile = EngineProfile {
     version_string: "Athena DuckDB",
-    sql: &dialect::DuckDbDialect,
+    sql_dialect: &dialect::DuckDbDialect,
 };
 
 impl EngineProfile {
@@ -44,8 +44,8 @@ impl EngineProfile {
         self.version_string
     }
 
-    pub(crate) fn sql(&self) -> &'static dyn SqlDialect {
-        self.sql
+    pub(crate) fn sql_dialect(&self) -> &'static dyn SqlDialect {
+        self.sql_dialect
     }
 }
 
