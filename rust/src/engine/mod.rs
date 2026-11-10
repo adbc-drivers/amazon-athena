@@ -12,16 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod dialect;
+
+pub(crate) use dialect::SqlDialect;
+
 pub(crate) struct EngineProfile {
     version_string: &'static str,
+    sql: &'static dyn SqlDialect,
 }
 
 static V3: EngineProfile = EngineProfile {
     version_string: "Athena engine version 3",
+    sql: &dialect::TrinoDialect,
 };
 
 static DUCKDB: EngineProfile = EngineProfile {
     version_string: "Athena DuckDB",
+    sql: &dialect::DuckDbDialect,
 };
 
 static ALL: &[&EngineProfile] = &[&V3, &DUCKDB];
@@ -35,6 +42,10 @@ impl EngineProfile {
 
     pub(crate) const fn version_string(&self) -> &'static str {
         self.version_string
+    }
+
+    pub(crate) fn sql(&self) -> &'static dyn SqlDialect {
+        self.sql
     }
 }
 

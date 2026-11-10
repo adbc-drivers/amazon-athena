@@ -29,9 +29,10 @@
 | `parquet_reader.rs` | `AthenaParquetReader` (UNLOAD / Parquet path) |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
+| `engine/dialect.rs` | `SqlDialect`, an engine's SQL quoting and schema-only query; `TrinoDialect`, `DuckDbDialect` |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
-| `sql_text.rs` | SQL text handling: `is_select_query` (UNLOAD routing), `unload_statement` (the UNLOAD wrapper) and `schema_only_statement` (the `LIMIT 0` wrapper behind `execute_schema`) |
+| `sql_text.rs` | SQL text handling: `is_select_query` (UNLOAD routing), `unload_statement`, `schema_only_statement` |
 
 All modules are private (`mod`, not `pub mod`). Only `AthenaDriver` is `pub`;
 everything else is `pub(crate)` at most.
