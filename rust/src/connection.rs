@@ -193,27 +193,6 @@ impl Connection for AthenaConnection {
         &self,
         codes: Option<HashSet<InfoCode>>,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        let vendor_version = self
-            .state
-            .rt
-            .block_on(async {
-                self.state
-                    .client
-                    .get_work_group()
-                    .work_group(&self.state.connection_configuration.work_group)
-                    .send()
-                    .await
-                    .ok()
-                    .and_then(|resp| {
-                        resp.work_group()
-                            .and_then(|wg| wg.configuration())
-                            .and_then(|cfg| cfg.engine_version())
-                            .and_then(|ev| ev.effective_engine_version())
-                            .map(|s| s.to_string())
-                    })
-            })
-            .unwrap_or_else(|| "unknown".to_string());
-
         let mut builder = driverbase::InfoBuilder::new();
 
         let requested = |code: InfoCode| codes.as_ref().is_none_or(|c| c.contains(&code));
@@ -224,7 +203,7 @@ impl Connection for AthenaConnection {
         if requested(InfoCode::VendorVersion) {
             builder.add_string(
                 adbc_core::constants::ADBC_INFO_VENDOR_VERSION,
-                &vendor_version,
+                self.state.engine.version_string(),
             );
         }
         if requested(InfoCode::DriverName) {

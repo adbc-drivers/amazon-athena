@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use adbc_core::options::OptionValue;
@@ -131,6 +132,7 @@ pub(crate) struct AthenaState {
     pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) credentials_provider: Option<SharedCredentialsProvider>,
     pub(crate) connection_configuration: ConnectionConfiguration,
+    pub(crate) engine: &'static EngineProfile,
 }
 
 /// Validate an S3 URI for a named option.

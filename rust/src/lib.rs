@@ -17,6 +17,7 @@ mod batch_reader;
 mod connection;
 mod database;
 mod driver;
+mod engine;
 mod error;
 mod get_objects;
 mod parquet_reader;

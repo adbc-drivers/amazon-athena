@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::engine::SqlDialect;
 use crate::error::ErrorHelper;
 use adbc_core::error::{Error, Result};
 use driverbase::error::ErrorHelper as _;
@@ -71,13 +72,11 @@ fn would_run_statement(statement_type: &str) -> Error {
     )
 }
 
-pub(crate) fn schema_only_statement(query: &str) -> Result<Option<String>> {
+pub(crate) fn schema_only_statement(sql: &dyn SqlDialect, query: &str) -> Result<Option<String>> {
     let body = trim_statement(query);
     let (keyword, after_keyword) = split_at_leading_keyword(body);
     match keyword.as_str() {
-        "SELECT" | "WITH" | "VALUES" | "TABLE" | "USING" => Ok(Some(format!(
-            "SELECT * FROM (\n{body}\n) AS _adbc_schema_only LIMIT 0"
-        ))),
+        "SELECT" | "WITH" | "VALUES" | "TABLE" | "USING" => Ok(Some(sql.schema_only_query(body))),
         "EXPLAIN" if split_at_leading_keyword(after_keyword).0 == "ANALYZE" => {
             Err(would_run_statement("EXPLAIN ANALYZE"))
         }
@@ -114,6 +113,14 @@ mod tests {
     use googletest::prelude::*;
     use rstest::rstest;
     use std::ffi::c_char;
+
+    struct StubDialect;
+
+    impl SqlDialect for StubDialect {
+        fn schema_only_query(&self, body: &str) -> String {
+            format!("<schema_only>{body}</schema_only>")
+        }
+    }
 
     fn sqlstate(code: &str) -> [c_char; 5] {
         let mut sqlstate = [0; 5];
@@ -180,7 +187,7 @@ mod tests {
         fn test_strips_trailing_semicolons_and_whitespace() {
             let query = "-- header\nSELECT 1 AS n";
             let location = "s3://b/p/";
-            let actual = unload_statement(&format!("{};\n", query), location);
+            let actual = unload_statement(&format!("{query};\n"), location);
 
             assert_that!(actual, wraps_in_unload_query(query, location));
         }
@@ -192,104 +199,55 @@ mod tests {
         mod when_the_statement_is_a_query_body {
             use super::*;
 
-            /// Matches a statement that wraps `query` in a `LIMIT 0` query.
-            fn wraps_in_limit_0_query(query: &str) -> impl for<'a> Matcher<&'a String> {
-                all![
-                    starts_with("SELECT * FROM (\n"),
-                    ends_with("\n) AS _adbc_schema_only LIMIT 0"),
-                    contains_substring(query.trim()),
-                ]
-            }
-
             #[rstest]
             #[case("SELECT a FROM t ORDER BY a LIMIT 5")]
             #[case("with c as (select 1 x) select x from c")]
             #[case("VALUES (1, 'a')")]
             #[case("TABLE t")]
             #[case("USING EXTERNAL FUNCTION f(x INT) RETURNS INT LAMBDA 'fn' SELECT f(1)")]
-            #[case("SELECT(1)")]
-            #[case("select*from t")]
-            fn test_wraps_the_query_in_a_limit_0_query(#[case] query: &str) {
-                let actual = schema_only_statement(query);
+            #[case("-- c\rSELECT 1")]
+            #[case("-- c\r\nSELECT 1")]
+            fn test_hands_the_statement_to_the_dialect(#[case] query: &str) {
+                let actual = schema_only_statement(&StubDialect, query);
 
-                assert_that!(actual, ok(some(wraps_in_limit_0_query(query))));
+                assert_that!(
+                    actual,
+                    ok(some(eq(&format!("<schema_only>{query}</schema_only>"))))
+                );
             }
 
             #[rstest]
-            #[case("SELECT 1")]
-            #[case("  select * from t")]
-            #[case("WITH c AS (SELECT 1 AS x) SELECT x FROM c")]
-            #[case("SELECT(1)")]
-            #[case("-- note\nSELECT 1")]
-            fn test_wraps_every_query_routed_to_unload(#[case] query: &str) {
-                assert_true!(is_select_query(query));
-
-                let actual = schema_only_statement(query);
-
-                assert_that!(actual, ok(some(wraps_in_limit_0_query(query))));
-            }
-
-            #[rstest]
-            #[case("SELECT 1;;  \n")]
-            #[case("SELECT 1 ; ;")]
-            #[case("  SELECT 1")]
+            #[case("SELECT 1;")]
+            #[case("  SELECT 1 ;; \n")]
             fn test_strips_surrounding_semicolons_and_whitespace(#[case] query: &str) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
+
+                assert_that!(actual, ok(some(eq("<schema_only>SELECT 1</schema_only>"))));
+            }
+
+            #[test]
+            fn test_skips_leading_comments_and_parens_when_classifying() {
+                let actual = schema_only_statement(
+                    &StubDialect,
+                    "-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)",
+                );
 
                 assert_that!(
                     actual,
                     ok(some(eq(
-                        "SELECT * FROM (\nSELECT 1\n) AS _adbc_schema_only LIMIT 0"
+                        "<schema_only>-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)</schema_only>"
                     )))
                 );
             }
 
             #[test]
-            fn test_neutralizes_line_comment_injection() {
-                let actual = schema_only_statement("SELECT 1) -- bypass LIMIT");
+            fn test_trims_a_trailing_carriage_return() {
+                let actual = schema_only_statement(&StubDialect, "SELECT 1 -- c\r");
 
                 assert_that!(
                     actual,
-                    ok(some(eq(
-                        "SELECT * FROM (\nSELECT 1) -- bypass LIMIT\n) AS _adbc_schema_only LIMIT 0"
-                    )))
+                    ok(some(eq("<schema_only>SELECT 1 -- c</schema_only>")))
                 );
-            }
-
-            #[test]
-            fn test_skips_leading_comments_and_parens() {
-                let actual =
-                    schema_only_statement("-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)");
-
-                assert_that!(
-                    actual,
-                    ok(some(eq(
-                        "SELECT * FROM (\n-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)\n) AS \
-                         _adbc_schema_only LIMIT 0"
-                    )))
-                );
-            }
-
-            #[rstest]
-            #[case(
-                "-- c\rSELECT 1",
-                "SELECT * FROM (\n-- c\rSELECT 1\n) AS _adbc_schema_only LIMIT 0"
-            )]
-            #[case(
-                "-- c\r\nSELECT 1",
-                "SELECT * FROM (\n-- c\r\nSELECT 1\n) AS _adbc_schema_only LIMIT 0"
-            )]
-            #[case(
-                "SELECT 1 -- c\r",
-                "SELECT * FROM (\nSELECT 1 -- c\n) AS _adbc_schema_only LIMIT 0"
-            )]
-            fn test_ends_line_comments_at_carriage_returns(
-                #[case] query: &str,
-                #[case] expected: &str,
-            ) {
-                let actual = schema_only_statement(query);
-
-                assert_that!(actual, ok(some(eq(expected))));
             }
         }
 
@@ -311,7 +269,7 @@ mod tests {
             #[case("UPDATE t SET x = 1")]
             #[case("VACUUM t")]
             fn test_returns_no_query(#[case] query: &str) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
 
                 assert_that!(actual, ok(none()));
             }
@@ -335,7 +293,7 @@ mod tests {
             fn test_returns_not_implemented_with_feature_not_supported_sqlstate(
                 #[case] query: &str,
             ) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
 
                 assert_that!(
                     actual,
@@ -355,7 +313,7 @@ mod tests {
                 #[case] query: &str,
                 #[case] statement_type: &str,
             ) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
 
                 assert_that!(
                     actual,
@@ -378,7 +336,7 @@ mod tests {
                 #[case] query: &str,
                 #[case] statement_type: &str,
             ) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
 
                 assert_that!(
                     actual,
@@ -400,7 +358,7 @@ mod tests {
                 #[case] query: &str,
                 #[case] keyword: &str,
             ) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
 
                 assert_that!(
                     actual,
@@ -424,7 +382,7 @@ mod tests {
             #[case("-- only a comment")]
             #[case("/* unterminated SELECT 1")]
             fn test_returns_invalid_arguments(#[case] query: &str) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
 
                 assert_that!(
                     actual,
@@ -447,7 +405,7 @@ mod tests {
             #[case("\"SELECT\" 1")]
             #[case("1 + 1")]
             fn test_returns_invalid_arguments(#[case] query: &str) {
-                let actual = schema_only_statement(query);
+                let actual = schema_only_statement(&StubDialect, query);
 
                 assert_that!(
                     actual,
