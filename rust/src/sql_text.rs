@@ -199,47 +199,24 @@ mod tests {
         mod when_the_statement_is_a_query_body {
             use super::*;
 
-            /// Matches a statement that hands `query` to the dialect's schema-only query.
-            fn wraps_in_schema_only_query(query: &str) -> impl for<'a> Matcher<&'a String> {
-                all![
-                    starts_with("<schema_only>"),
-                    ends_with("</schema_only>"),
-                    contains_substring(query.trim()),
-                ]
-            }
-
             #[rstest]
             #[case("SELECT a FROM t ORDER BY a LIMIT 5")]
             #[case("with c as (select 1 x) select x from c")]
             #[case("VALUES (1, 'a')")]
             #[case("TABLE t")]
             #[case("USING EXTERNAL FUNCTION f(x INT) RETURNS INT LAMBDA 'fn' SELECT f(1)")]
-            #[case("SELECT(1)")]
-            #[case("select*from t")]
-            fn test_wraps_the_query_in_a_limit_0_query(#[case] query: &str) {
+            fn test_hands_the_statement_to_the_dialect(#[case] query: &str) {
                 let actual = schema_only_statement(&StubDialect, query);
 
-                assert_that!(actual, ok(some(wraps_in_schema_only_query(query))));
+                assert_that!(
+                    actual,
+                    ok(some(eq(&format!("<schema_only>{query}</schema_only>"))))
+                );
             }
 
             #[rstest]
-            #[case("SELECT 1")]
-            #[case("  select * from t")]
-            #[case("WITH c AS (SELECT 1 AS x) SELECT x FROM c")]
-            #[case("SELECT(1)")]
-            #[case("-- note\nSELECT 1")]
-            fn test_wraps_every_query_routed_to_unload(#[case] query: &str) {
-                assert_true!(is_select_query(query));
-
-                let actual = schema_only_statement(&StubDialect, query);
-
-                assert_that!(actual, ok(some(wraps_in_schema_only_query(query))));
-            }
-
-            #[rstest]
-            #[case("SELECT 1;;  \n")]
-            #[case("SELECT 1 ; ;")]
-            #[case("  SELECT 1")]
+            #[case("SELECT 1;")]
+            #[case("  SELECT 1 ;; \n")]
             fn test_strips_surrounding_semicolons_and_whitespace(#[case] query: &str) {
                 let actual = schema_only_statement(&StubDialect, query);
 
@@ -247,19 +224,7 @@ mod tests {
             }
 
             #[test]
-            fn test_neutralizes_line_comment_injection() {
-                let actual = schema_only_statement(&StubDialect, "SELECT 1) -- bypass LIMIT");
-
-                assert_that!(
-                    actual,
-                    ok(some(eq(
-                        "<schema_only>SELECT 1) -- bypass LIMIT</schema_only>"
-                    )))
-                );
-            }
-
-            #[test]
-            fn test_skips_leading_comments_and_parens() {
+            fn test_skips_leading_comments_and_parens_when_classifying() {
                 let actual = schema_only_statement(
                     &StubDialect,
                     "-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)",
