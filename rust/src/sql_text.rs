@@ -205,6 +205,8 @@ mod tests {
             #[case("VALUES (1, 'a')")]
             #[case("TABLE t")]
             #[case("USING EXTERNAL FUNCTION f(x INT) RETURNS INT LAMBDA 'fn' SELECT f(1)")]
+            #[case("-- c\rSELECT 1")]
+            #[case("-- c\r\nSELECT 1")]
             fn test_hands_the_statement_to_the_dialect(#[case] query: &str) {
                 let actual = schema_only_statement(&StubDialect, query);
 
@@ -238,17 +240,14 @@ mod tests {
                 );
             }
 
-            #[rstest]
-            #[case("-- c\rSELECT 1", "<schema_only>-- c\rSELECT 1</schema_only>")]
-            #[case("-- c\r\nSELECT 1", "<schema_only>-- c\r\nSELECT 1</schema_only>")]
-            #[case("SELECT 1 -- c\r", "<schema_only>SELECT 1 -- c</schema_only>")]
-            fn test_ends_line_comments_at_carriage_returns(
-                #[case] query: &str,
-                #[case] expected: &str,
-            ) {
-                let actual = schema_only_statement(&StubDialect, query);
+            #[test]
+            fn test_trims_a_trailing_carriage_return() {
+                let actual = schema_only_statement(&StubDialect, "SELECT 1 -- c\r");
 
-                assert_that!(actual, ok(some(eq(expected))));
+                assert_that!(
+                    actual,
+                    ok(some(eq("<schema_only>SELECT 1 -- c</schema_only>")))
+                );
             }
         }
 
