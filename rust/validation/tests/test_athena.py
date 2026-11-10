@@ -475,6 +475,25 @@ def test_athena_endpoint_validation(
 
 
 # ---------------------------------------------------------------------------
+# athena.aws.glue_endpoint
+# ---------------------------------------------------------------------------
+
+
+def test_glue_endpoint_database(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """athena.aws.glue_endpoint set on the database should be retrievable."""
+    endpoint = "https://glue.us-east-2.api.aws"
+    params = {
+        **db_kwargs,
+        "athena.aws.glue_endpoint": endpoint,
+    }
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        got = db.get_option("athena.aws.glue_endpoint")
+        assert got == endpoint
+
+
+# ---------------------------------------------------------------------------
 # execute_partitions / read_partition
 # ---------------------------------------------------------------------------
 

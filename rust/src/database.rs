@@ -35,6 +35,7 @@ pub struct AthenaDatabase {
     aws_session_token: Option<String>,
     auth_type: AuthType,
     athena_endpoint: Option<String>,
+    glue_endpoint: Option<String>,
     rt: Mutex<Option<Arc<Runtime>>>,
     connection_configuration: ConnectionConfiguration,
 }
@@ -48,6 +49,7 @@ impl Default for AthenaDatabase {
             aws_secret_access_key: None,
             aws_session_token: None,
             athena_endpoint: None,
+            glue_endpoint: None,
             auth_type: AuthType::default(),
             connection_configuration: ConnectionConfiguration::default(),
         }
@@ -174,6 +176,7 @@ impl AthenaDatabase {
         let aws_session_token = self.aws_session_token.clone();
         let auth_type = self.auth_type;
         let athena_endpoint = self.athena_endpoint.clone();
+        let glue_endpoint = self.glue_endpoint.clone();
         let connection_configuration = &self.connection_configuration;
 
         validate_auth_options(
@@ -266,16 +269,20 @@ impl AthenaDatabase {
                 }
                 let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
                 let s3_client = aws_sdk_s3::Client::new(&config);
-                let glue_client = aws_sdk_glue::Client::new(&config);
+                let mut glue_config = aws_sdk_glue::config::Builder::from(&config);
+                if let Some(endpoint_url) = glue_endpoint {
+                    glue_config = glue_config.endpoint_url(endpoint_url);
+                }
+                let glue_client = aws_sdk_glue::Client::from_conf(glue_config.build());
 
-            Ok::<_, Error>((
-                athena_client,
-                s3_client,
-		glue_client,
-                credentials_provider,
-                resolved_region,
-            ))
-        })?;
+                Ok::<_, Error>((
+                    athena_client,
+                    s3_client,
+                    glue_client,
+                    credentials_provider,
+                    resolved_region,
+                ))
+            })?;
 
         let engine =
             rt.block_on(self.load_engine(&athena_client, &connection_configuration.work_group))?;
@@ -389,6 +396,18 @@ impl Optionable for AthenaDatabase {
                     Ok(())
                 }
             }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.glue_endpoint" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                if v.is_empty() {
+                    Err(ErrorHelper::invalid_argument()
+                        .context("set option")
+                        .message("Glue endpoint cannot be empty")
+                        .to_adbc())
+                } else {
+                    self.glue_endpoint = Some(v.to_string());
+                    Ok(())
+                }
+            }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.auth_type" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.auth_type = parse_auth_type(v)?;
@@ -448,6 +467,10 @@ impl Optionable for AthenaDatabase {
             OptionDatabase::Other(k) => match k.as_str() {
                 "athena.aws.athena_endpoint" => self
                     .athena_endpoint
+                    .clone()
+                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
+                "athena.aws.glue_endpoint" => self
+                    .glue_endpoint
                     .clone()
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
                 "athena.auth_type" => Ok(match self.auth_type {
@@ -745,6 +768,179 @@ mod tests {
                     err(field!(&Error.status, eq(Status::InvalidArguments)))
                 );
             }
+        }
+    }
+
+    mod set_glue_endpoint_option {
+        use super::*;
+        use adbc_core::options::ObjectDepth;
+        use arrow_array::RecordBatchReader;
+
+        const GLUE_ENDPOINT: &str = "http://glue.localhost:1234";
+        const ATHENA_ENDPOINT: &str = "http://athena.localhost:1234";
+
+        fn set(db: &mut AthenaDatabase, key: &str, value: &str) {
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+        }
+
+        /// Lists catalogs, which calls both Athena and Glue, and returns the
+        /// URIs of the Athena and Glue requests.
+        fn request_uris_when_listing_catalogs(db: AthenaDatabase) -> (Vec<String>, Vec<String>) {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&requests);
+            let http_client = infallible_client_fn(move |req| {
+                let target = req
+                    .headers()
+                    .get("x-amz-target")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((target.clone(), req.uri().to_string()));
+                let body = match target.as_str() {
+                    "AmazonAthena.GetWorkGroup" => {
+                        return valid_work_group_response(&req, "Athena engine version 3");
+                    }
+                    "AmazonAthena.ListDataCatalogs" => r#"{"DataCatalogsSummary": []}"#,
+                    "AWSGlue.GetCatalogs" => r#"{"CatalogList": []}"#,
+                    _ => "",
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(body.to_string())
+                    .unwrap()
+            });
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+            let conn = db.create_connection(vec![], builder).unwrap();
+
+            let reader = conn
+                .get_objects(ObjectDepth::Catalogs, None, None, None, None, None)
+                .unwrap();
+            let _ = reader.schema();
+            for batch in reader {
+                batch.unwrap();
+            }
+
+            let requests = requests.lock().unwrap();
+            let uris_for = |prefix: &str| {
+                requests
+                    .iter()
+                    .filter(|(target, _)| target.starts_with(prefix))
+                    .map(|(_, uri)| uri.clone())
+                    .collect::<Vec<_>>()
+            };
+            (uris_for("AmazonAthena."), uris_for("AWSGlue."))
+        }
+
+        #[test]
+        fn test_has_no_initial_endpoint() {
+            let db = AthenaDatabase::default();
+
+            let res = db.get_option_string(OptionDatabase::Other(
+                "athena.aws.glue_endpoint".to_string(),
+            ));
+
+            assert_that!(
+                res,
+                err(all![
+                    field!(&Error.status, eq(Status::NotFound)),
+                    field!(
+                        Error.message,
+                        contains_substring("athena.aws.glue_endpoint")
+                    ),
+                ])
+            );
+        }
+
+        #[test]
+        fn test_can_get_configured_endpoint() {
+            let mut db = AthenaDatabase::default();
+            set(&mut db, "athena.aws.glue_endpoint", GLUE_ENDPOINT);
+
+            let res = db.get_option_string(OptionDatabase::Other(
+                "athena.aws.glue_endpoint".to_string(),
+            ));
+
+            assert_that!(res, ok(eq(GLUE_ENDPOINT)));
+        }
+
+        #[test]
+        fn test_rejects_an_empty_endpoint() {
+            let mut db = AthenaDatabase::default();
+
+            let res = db.set_option(
+                OptionDatabase::Other("athena.aws.glue_endpoint".to_string()),
+                OptionValue::String("".to_string()),
+            );
+
+            assert_that!(
+                res,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        contains_substring("Glue endpoint cannot be empty")
+                    ),
+                ])
+            );
+        }
+
+        #[rstest]
+        fn test_glue_requests_use_the_glue_endpoint(mut configured_db: AthenaDatabase) {
+            set(
+                &mut configured_db,
+                "athena.aws.glue_endpoint",
+                GLUE_ENDPOINT,
+            );
+
+            let (_, glue_uris) = request_uris_when_listing_catalogs(configured_db);
+
+            assert_that!(
+                glue_uris,
+                all![not(is_empty()), each(starts_with(GLUE_ENDPOINT))]
+            );
+        }
+
+        #[rstest]
+        fn test_athena_requests_do_not_use_the_glue_endpoint(mut configured_db: AthenaDatabase) {
+            set(
+                &mut configured_db,
+                "athena.aws.glue_endpoint",
+                GLUE_ENDPOINT,
+            );
+
+            let (athena_uris, _) = request_uris_when_listing_catalogs(configured_db);
+
+            assert_that!(
+                athena_uris,
+                all![
+                    not(is_empty()),
+                    each(contains_substring("athena.us-east-1"))
+                ]
+            );
+        }
+
+        #[rstest]
+        fn test_glue_requests_do_not_use_the_athena_endpoint(mut configured_db: AthenaDatabase) {
+            set(
+                &mut configured_db,
+                "athena.aws.athena_endpoint",
+                ATHENA_ENDPOINT,
+            );
+
+            let (_, glue_uris) = request_uris_when_listing_catalogs(configured_db);
+
+            assert_that!(
+                glue_uris,
+                all![not(is_empty()), each(contains_substring("glue.us-east-1"))]
+            );
         }
     }
 
