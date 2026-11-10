@@ -929,6 +929,7 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::EngineProfile;
     use adbc_core::error::{Error, Result};
     use arrow_schema::{DataType, Field};
     use aws_sdk_athena::operation::get_query_execution::GetQueryExecutionOutput;
@@ -978,6 +979,11 @@ mod tests {
         )]))
     }
 
+    fn engine_v3() -> &'static EngineProfile {
+        EngineProfile::from_version_string("Athena engine version 3")
+            .unwrap_or_else(|| panic!("engine version 3 is not a recognized engine"))
+    }
+
     fn offline_statement(athena_responses: &[&Rule]) -> AthenaStatement {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -991,6 +997,7 @@ mod tests {
             s3_client,
             credentials_provider: None,
             connection_configuration: ConnectionConfiguration::default(),
+            engine: engine_v3(),
         })
     }
 
@@ -1246,6 +1253,7 @@ mod tests {
                     s3_client,
                     credentials_provider: None,
                     connection_configuration,
+                    engine: engine_v3(),
                 });
                 for (key, value) in [
                     (OptionStatement::TargetTable, "target_table".to_string()),

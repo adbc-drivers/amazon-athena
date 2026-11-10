@@ -28,6 +28,7 @@
 | `batch_reader.rs` | `AthenaBatchReader` (JSON API path) and `SingleBatchReader` |
 | `parquet_reader.rs` | `AthenaParquetReader` (UNLOAD / Parquet path) |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
+| `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
 | `sql_text.rs` | SQL text handling: `is_select_query` (UNLOAD routing), `unload_statement` (the UNLOAD wrapper) and `schema_only_statement` (the `LIMIT 0` wrapper behind `execute_schema`) |
@@ -43,7 +44,7 @@ AthenaDriver::new_database_with_opts()
 
 AthenaDatabase::new_connection_with_opts()
   → builds AWS config, creates Athena + S3 SDK clients, tokio Runtime
-  → wraps in AthenaState { rt: Arc<Runtime>, client, s3_client, output_location, ingest_location, ingest_staging_location, execution_mode }
+  → wraps in AthenaState { rt: Arc<Runtime>, client, s3_client, credentials_provider, connection_configuration, engine }
   → AthenaConnection { state: AthenaState }
 
 AthenaConnection::new_statement()
@@ -305,6 +306,7 @@ Required IAM permissions:
 - `athena:GetQueryExecution`
 - `athena:GetQueryResults`
 - `athena:StopQueryExecution`
+- `athena:GetWorkGroup` (the work group is read at connect to validate it and resolve its engine version)
 - `athena:ListDataCatalogs`, `athena:ListDatabases`, `athena:ListTableMetadata`, `athena:GetTableMetadata`
 - `s3:GetObject` on the Athena query results bucket
 - `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on staging bucket (if using UNLOAD / bulk ingestion)
