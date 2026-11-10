@@ -38,45 +38,79 @@ impl SqlDialect for DuckDbDialect {}
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use rstest::*;
 
-    fn every_dialect() -> impl Iterator<Item = &'static dyn SqlDialect> {
-        super::super::ALL.iter().map(|engine| engine.sql())
-    }
+    mod trino_dialect {
+        use super::*;
 
-    #[test]
-    fn test_every_engine_quotes_identifiers_by_doubling_embedded_double_quotes() {
-        for sql in every_dialect() {
+        #[test]
+        fn test_quotes_identifiers_by_doubling_embedded_double_quotes() {
             assert_that!(
-                sql.quote_identifier(r#"my "quoted" table"#),
+                TrinoDialect.quote_identifier(r#"my "quoted" table"#),
                 eq(r#""my ""quoted"" table""#)
             );
         }
-    }
 
-    #[test]
-    fn test_every_engine_quotes_strings_by_doubling_embedded_single_quotes() {
-        for sql in every_dialect() {
-            assert_that!(sql.quote_string("it's"), eq("'it''s'"));
+        #[test]
+        fn test_quotes_strings_by_doubling_embedded_single_quotes() {
+            assert_that!(TrinoDialect.quote_string("it's"), eq("'it''s'"));
+        }
+
+        #[rstest]
+        #[case(
+            "SELECT 1 AS n",
+            "SELECT * FROM (\nSELECT 1 AS n\n) AS _adbc_schema_only LIMIT 0"
+        )]
+        #[case(
+            "SELECT 1) -- bypass LIMIT",
+            "SELECT * FROM (\nSELECT 1) -- bypass LIMIT\n) AS _adbc_schema_only LIMIT 0"
+        )]
+        #[case(
+            "-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)",
+            "SELECT * FROM (\n-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)\n) AS _adbc_schema_only LIMIT 0"
+        )]
+        fn test_wraps_the_schema_only_query_in_a_limit_0_select(
+            #[case] body: &str,
+            #[case] expected: &str,
+        ) {
+            assert_that!(TrinoDialect.schema_only_query(body), eq(expected));
         }
     }
 
-    #[test]
-    fn test_every_engine_renders_the_schema_only_query_as_a_limit_0_select() {
-        for sql in every_dialect() {
+    mod duck_db_dialect {
+        use super::*;
+
+        #[test]
+        fn test_quotes_identifiers_by_doubling_embedded_double_quotes() {
             assert_that!(
-                sql.schema_only_query("SELECT 1 AS n"),
-                eq("SELECT * FROM (\nSELECT 1 AS n\n) AS _adbc_schema_only LIMIT 0")
+                DuckDbDialect.quote_identifier(r#"my "quoted" table"#),
+                eq(r#""my ""quoted"" table""#)
             );
         }
-    }
 
-    #[test]
-    fn test_every_engine_closes_the_schema_only_query_below_a_trailing_line_comment() {
-        for sql in every_dialect() {
-            assert_that!(
-                sql.schema_only_query("SELECT 1 -- bypass LIMIT"),
-                eq("SELECT * FROM (\nSELECT 1 -- bypass LIMIT\n) AS _adbc_schema_only LIMIT 0")
-            );
+        #[test]
+        fn test_quotes_strings_by_doubling_embedded_single_quotes() {
+            assert_that!(DuckDbDialect.quote_string("it's"), eq("'it''s'"));
+        }
+
+        #[rstest]
+        #[case(
+            "SELECT 1 AS n",
+            "SELECT * FROM (\nSELECT 1 AS n\n) AS _adbc_schema_only LIMIT 0"
+        )]
+        #[case(
+            "SELECT 1) -- bypass LIMIT",
+            "SELECT * FROM (\nSELECT 1) -- bypass LIMIT\n) AS _adbc_schema_only LIMIT 0"
+        )]
+        #[case(
+            "-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)",
+            "SELECT * FROM (\n-- note\n/* hint\n*/ (SELECT 1) UNION (SELECT 2)\n) AS _adbc_schema_only LIMIT 0"
+        )]
+        fn test_wraps_the_schema_only_query_in_a_limit_0_select(
+            #[case] body: &str,
+            #[case] expected: &str,
+        ) {
+            assert_that!(DuckDbDialect.schema_only_query(body), eq(expected));
         }
     }
 }

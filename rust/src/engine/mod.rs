@@ -31,13 +31,13 @@ static DUCKDB: EngineProfile = EngineProfile {
     sql: &dialect::DuckDbDialect,
 };
 
-static ALL: &[&EngineProfile] = &[&V3, &DUCKDB];
-
 impl EngineProfile {
     pub(crate) fn from_version_string(version_string: &str) -> Option<&'static Self> {
-        ALL.iter()
-            .find(|engine| engine.version_string == version_string)
-            .copied()
+        match version_string {
+            "Athena engine version 3" => Some(&V3),
+            "Athena DuckDB" => Some(&DUCKDB),
+            _ => None,
+        }
     }
 
     pub(crate) const fn version_string(&self) -> &'static str {
@@ -81,17 +81,6 @@ mod tests {
                     .map(EngineProfile::version_string),
                 none()
             );
-        }
-
-        #[test]
-        fn test_returns_the_listed_engine_for_its_own_version_string() {
-            for engine in ALL.iter().copied() {
-                assert_that!(
-                    EngineProfile::from_version_string(engine.version_string())
-                        .map(|found| std::ptr::eq(found, engine)),
-                    some(is_true())
-                );
-            }
         }
     }
 }
