@@ -309,7 +309,9 @@ Required IAM permissions:
 - `athena:StopQueryExecution`
 - `athena:GetWorkGroup` (the work group is read at connect to validate it and resolve its engine version)
 - `athena:ListDataCatalogs`, `athena:ListDatabases`, `athena:ListTableMetadata`, `athena:GetTableMetadata`
+- `athena:GetDataCatalog` (for catalog filters without wildcards, except `AwsDataCatalog`)
 - `glue:GetCatalogs` (optional; without it, catalogs only known to Glue such as S3 Tables are not listed)
+- `glue:GetCatalog` (optional; needed to resolve catalog filters without wildcards for Glue-only catalogs)
 - `s3:GetObject` on the Athena query results bucket
 - `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on staging bucket (if using UNLOAD / bulk ingestion)
 - `glue:CreateTable`, `glue:DeleteTable` (if bulk ingestion uses staging external tables)
