@@ -453,12 +453,14 @@ accepts the name without the account prefix). `GetDataCatalog` reports
 `AwsDataCatalog` as not found even though `ListDataCatalogs` returns it, so the
 default catalog is returned without a lookup. A missing catalog surfaces from
 `GetDataCatalog` as an `InvalidRequestException` whose message says it "was not
-found", and from `GetCatalog` as `EntityNotFoundException`; a Glue
-`AccessDeniedException` is logged as a warning. When `athena:GetDataCatalog` is
-not allowed, Athena returns `AccessDeniedException` (an error code the SDK does
-not model for this operation) whether or not the catalog exists; the driver
-then logs a warning and falls back to listing the catalogs, so the lookup never
-needs more permissions than listing. Any error from Glue's `GetCatalogs`, on any page,
+found", and from `GetCatalog` as `EntityNotFoundException`. When either
+lookup is not allowed, the driver logs a warning and falls back to listing, so
+the lookup never needs more permissions than listing. Athena then returns
+`AccessDeniedException` (an error code the SDK does not model for this
+operation) whether or not the catalog exists, and Glue returns
+`AccessDeniedException`. The fallback lists the Athena catalogs and returns the
+catalog if it is there; otherwise it lists the Glue catalogs. An error from
+either listing fails the call. Any error from Glue's `GetCatalogs`, on any page,
 fails the call. Databases are then listed per catalog with Athena's
 `ListDatabases`. All Athena catalog calls pass the connection's workgroup.
 

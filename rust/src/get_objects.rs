@@ -241,11 +241,11 @@ impl AthenaGetObjects {
             if name.is_empty() {
                 return Ok(vec![]);
             }
-            match self.rt_handle.block_on(self.find_catalog(&name))? {
-                CatalogLookup::Found(name) => return Ok(vec![name]),
-                CatalogLookup::NotFound => return Ok(vec![]),
-                CatalogLookup::Denied => {}
-            }
+            return match self.rt_handle.block_on(self.find_catalog(&name))? {
+                CatalogLookup::Found(name) => Ok(vec![name]),
+                CatalogLookup::NotFound => Ok(vec![]),
+                CatalogLookup::Denied => self.rt_handle.block_on(self.find_listed_catalog(name)),
+            };
         }
         let re = filter.map(like_to_regex).transpose()?;
         let filter = re.as_ref();
@@ -309,12 +309,25 @@ impl AthenaGetObjects {
                 Some(err @ GetCatalogError::AccessDeniedException(_)) => {
                     tracing::warn!(
                         catalog = name,
-                        "could not look up Glue catalog, it may be missing: {err}"
+                        "could not look up Glue catalog, listing catalogs instead: {err}"
                     );
-                    Ok(CatalogLookup::NotFound)
+                    Ok(CatalogLookup::Denied)
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get Glue catalog")),
             })
+    }
+
+    /// Find a single catalog by listing, for when looking it up is not
+    /// allowed. Glue catalogs are only listed if Athena does not have it.
+    async fn find_listed_catalog(
+        &self,
+        name: String,
+    ) -> Result<Vec<String>, driverbase::error::Error<ErrorHelper>> {
+        if self.list_athena_catalogs().await?.contains(&name) {
+            return Ok(vec![name]);
+        }
+        let in_glue = self.list_glue_catalogs().await?.contains(&name);
+        Ok(if in_glue { vec![name] } else { vec![] })
     }
 
     async fn list_athena_catalogs(
@@ -1038,38 +1051,6 @@ mod tests {
             }
 
             #[test]
-            fn test_returns_nothing_when_glue_denies_access() {
-                let athena = athena_does_not_have_catalog();
-                let glue = glue_denies_access();
-                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
-
-                let catalogs = get_objects.get_catalogs(Some("my\\_catalog"));
-
-                assert_that!(catalogs, ok(is_empty()));
-            }
-
-            #[test]
-            #[traced_test]
-            fn test_logs_a_warning_when_glue_denies_access() {
-                let athena = athena_does_not_have_catalog();
-                let glue = glue_denies_access();
-                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
-
-                get_objects.get_catalogs(Some("my\\_catalog")).unwrap();
-
-                logs_assert(|lines| {
-                    one_warning_containing(
-                        lines,
-                        &[
-                            "could not look up Glue catalog, it may be missing",
-                            "not authorized",
-                            r#"catalog="my_catalog""#,
-                        ],
-                    )
-                });
-            }
-
-            #[test]
             fn test_returns_the_status_of_other_athena_errors() {
                 let athena = mock!(Client::get_data_catalog).then_error(|| {
                     GetDataCatalogError::InvalidRequestException(invalid_request("bad request"))
@@ -1086,86 +1067,233 @@ mod tests {
                     ])
                 );
             }
-        }
 
-        mod when_athena_denies_the_catalog_lookup {
-            use super::*;
-            use aws_sdk_athena::operation::get_data_catalog::GetDataCatalogError;
+            mod when_the_lookup_is_denied {
+                use super::*;
+                use aws_sdk_glue::operation::get_catalogs::GetCatalogsError;
 
-            fn athena_denies_the_lookup() -> Rule {
-                mock!(Client::get_data_catalog).then_error(|| {
-                    GetDataCatalogError::generic(error_meta(
-                        "AccessDeniedException",
-                        "You are not authorized to perform: athena:GetDataCatalog on the resource.",
-                    ))
-                })
-            }
+                #[derive(Clone, Copy)]
+                enum DeniedBy {
+                    Athena,
+                    Glue,
+                }
 
-            #[test]
-            fn test_returns_the_catalog_from_the_athena_listing() {
-                let lookup = athena_denies_the_lookup();
-                let listing = list_catalogs(&["AwsDataCatalog", "cmdb"]);
-                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+                fn athena_denies_the_lookup() -> Rule {
+                    mock!(Client::get_data_catalog).then_error(|| {
+                        GetDataCatalogError::generic(error_meta(
+                            "AccessDeniedException",
+                            "You are not authorized to perform: athena:GetDataCatalog on the resource.",
+                        ))
+                    })
+                }
 
-                let catalogs = get_objects.get_catalogs(Some("cmdb"));
+                /// The Athena and Glue rules for a lookup that ends in a denial.
+                fn denied_lookup(denied_by: DeniedBy) -> (Vec<Rule>, Vec<Rule>) {
+                    match denied_by {
+                        DeniedBy::Athena => (vec![athena_denies_the_lookup()], vec![]),
+                        DeniedBy::Glue => (
+                            vec![athena_does_not_have_catalog()],
+                            vec![glue_denies_access()],
+                        ),
+                    }
+                }
 
-                assert_that!(catalogs, ok(elements_are![eq("cmdb")]));
-            }
+                /// Get objects whose lookup is denied, followed by the given
+                /// listing rules.
+                fn offline_get_objects_after_denial(
+                    denied_by: DeniedBy,
+                    athena_listing: &[&Rule],
+                    glue_listing: &[&Rule],
+                ) -> (Runtime, AthenaGetObjects) {
+                    let (athena_lookup, glue_lookup) = denied_lookup(denied_by);
+                    let athena: Vec<&Rule> = athena_lookup
+                        .iter()
+                        .chain(athena_listing.iter().copied())
+                        .collect();
+                    let glue: Vec<&Rule> = glue_lookup
+                        .iter()
+                        .chain(glue_listing.iter().copied())
+                        .collect();
+                    offline_get_objects_with_glue(&athena, &glue)
+                }
 
-            #[test]
-            fn test_returns_the_catalog_from_the_glue_listing() {
-                let lookup = athena_denies_the_lookup();
-                let listing = list_catalogs(&["AwsDataCatalog"]);
-                let glue = list_glue_catalogs(&["123456789012:s3tablescatalog"]);
-                let (_rt, get_objects) =
-                    offline_get_objects_with_glue(&[&lookup, &listing], &[&glue]);
+                #[rstest]
+                #[case::by_athena(DeniedBy::Athena)]
+                #[case::by_glue(DeniedBy::Glue)]
+                fn test_returns_the_catalog_from_the_athena_listing(#[case] denied_by: DeniedBy) {
+                    let listing = list_catalogs(&["AwsDataCatalog", "cmdb"]);
+                    let (_rt, get_objects) =
+                        offline_get_objects_after_denial(denied_by, &[&listing], &[]);
 
-                let catalogs = get_objects.get_catalogs(Some("s3tablescatalog"));
+                    let catalogs = get_objects.get_catalogs(Some("cmdb"));
 
-                assert_that!(catalogs, ok(elements_are![eq("s3tablescatalog")]));
-            }
+                    assert_that!(catalogs, ok(elements_are![eq("cmdb")]));
+                }
 
-            #[test]
-            fn test_matches_the_listing_against_the_unescaped_name() {
-                let lookup = athena_denies_the_lookup();
-                let listing = list_catalogs(&["my_catalog", "myXcatalog"]);
-                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+                #[rstest]
+                #[case::by_athena(DeniedBy::Athena)]
+                #[case::by_glue(DeniedBy::Glue)]
+                fn test_does_not_list_glue_catalogs_when_athena_lists_the_catalog(
+                    #[case] denied_by: DeniedBy,
+                ) {
+                    let athena_listing = list_catalogs(&["cmdb"]);
+                    let glue_listing = list_glue_catalogs(&["123456789012:cmdb"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(
+                        denied_by,
+                        &[&athena_listing],
+                        &[&glue_listing],
+                    );
 
-                let catalogs = get_objects.get_catalogs(Some("my\\_catalog"));
+                    get_objects.get_catalogs(Some("cmdb")).unwrap();
 
-                assert_that!(catalogs, ok(elements_are![eq("my_catalog")]));
-            }
+                    assert_that!(glue_listing.num_calls(), eq(0));
+                }
 
-            #[test]
-            fn test_returns_nothing_when_the_listing_does_not_have_the_catalog() {
-                let lookup = athena_denies_the_lookup();
-                let listing = list_catalogs(&["AwsDataCatalog"]);
-                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+                #[rstest]
+                #[case::by_athena(DeniedBy::Athena)]
+                #[case::by_glue(DeniedBy::Glue)]
+                fn test_returns_the_catalog_from_the_glue_listing(#[case] denied_by: DeniedBy) {
+                    let athena_listing = list_catalogs(&["AwsDataCatalog"]);
+                    let glue_listing = list_glue_catalogs(&["123456789012:s3tablescatalog"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(
+                        denied_by,
+                        &[&athena_listing],
+                        &[&glue_listing],
+                    );
 
-                let catalogs = get_objects.get_catalogs(Some("cmdb"));
+                    let catalogs = get_objects.get_catalogs(Some("s3tablescatalog"));
 
-                assert_that!(catalogs, ok(is_empty()));
-            }
+                    assert_that!(catalogs, ok(elements_are![eq("s3tablescatalog")]));
+                }
 
-            #[test]
-            #[traced_test]
-            fn test_logs_a_warning() {
-                let lookup = athena_denies_the_lookup();
-                let listing = list_catalogs(&["cmdb"]);
-                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+                #[rstest]
+                #[case::by_athena(DeniedBy::Athena)]
+                #[case::by_glue(DeniedBy::Glue)]
+                fn test_returns_nothing_when_no_listing_has_the_catalog(
+                    #[case] denied_by: DeniedBy,
+                ) {
+                    let athena_listing = list_catalogs(&["AwsDataCatalog"]);
+                    let glue_listing = list_glue_catalogs(&["123456789012:s3tablescatalog"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(
+                        denied_by,
+                        &[&athena_listing],
+                        &[&glue_listing],
+                    );
 
-                get_objects.get_catalogs(Some("cmdb")).unwrap();
+                    let catalogs = get_objects.get_catalogs(Some("cmdb"));
 
-                logs_assert(|lines| {
-                    one_warning_containing(
-                        lines,
-                        &[
-                            "could not look up Athena catalog, listing catalogs instead",
-                            "not authorized to perform: athena:GetDataCatalog",
-                            r#"catalog="cmdb""#,
-                        ],
-                    )
-                });
+                    assert_that!(catalogs, ok(is_empty()));
+                }
+
+                #[rstest]
+                #[case::by_athena(DeniedBy::Athena)]
+                #[case::by_glue(DeniedBy::Glue)]
+                fn test_matches_the_listing_against_the_unescaped_name(
+                    #[case] denied_by: DeniedBy,
+                ) {
+                    let listing = list_catalogs(&["myXcatalog", "my_catalog"]);
+                    let (_rt, get_objects) =
+                        offline_get_objects_after_denial(denied_by, &[&listing], &[]);
+
+                    let catalogs = get_objects.get_catalogs(Some("my\\_catalog"));
+
+                    assert_that!(catalogs, ok(elements_are![eq("my_catalog")]));
+                }
+
+                #[rstest]
+                #[case::by_athena(DeniedBy::Athena)]
+                #[case::by_glue(DeniedBy::Glue)]
+                fn test_fails_when_the_athena_listing_fails(#[case] denied_by: DeniedBy) {
+                    let listing = mock!(Client::list_data_catalogs).then_error(|| {
+                        ListDataCatalogsError::InvalidRequestException(invalid_request(
+                            "bad request",
+                        ))
+                    });
+                    let (_rt, get_objects) =
+                        offline_get_objects_after_denial(denied_by, &[&listing], &[]);
+
+                    let result = get_objects.get_catalogs(Some("cmdb"));
+
+                    assert_that!(
+                        result.map_err(|e| e.to_adbc()),
+                        err(all![
+                            field!(&Error.status, eq(Status::InvalidArguments)),
+                            field!(Error.message, contains_substring("list data catalogs")),
+                        ])
+                    );
+                }
+
+                #[rstest]
+                #[case::by_athena(DeniedBy::Athena)]
+                #[case::by_glue(DeniedBy::Glue)]
+                fn test_fails_when_the_glue_listing_fails(#[case] denied_by: DeniedBy) {
+                    let athena_listing = list_catalogs(&["AwsDataCatalog"]);
+                    let glue_listing = mock!(aws_sdk_glue::Client::get_catalogs).then_error(|| {
+                        GetCatalogsError::AccessDeniedException(
+                            AccessDeniedException::builder()
+                                .message("not authorized")
+                                .meta(error_meta("AccessDeniedException", "not authorized"))
+                                .build(),
+                        )
+                    });
+                    let (_rt, get_objects) = offline_get_objects_after_denial(
+                        denied_by,
+                        &[&athena_listing],
+                        &[&glue_listing],
+                    );
+
+                    let result = get_objects.get_catalogs(Some("cmdb"));
+
+                    assert_that!(
+                        result.map_err(|e| e.to_adbc()),
+                        err(all![
+                            field!(&Error.status, eq(Status::Unauthorized)),
+                            field!(Error.message, contains_substring("list Glue catalogs")),
+                        ])
+                    );
+                }
+
+                #[test]
+                #[traced_test]
+                fn test_logs_a_warning_when_athena_denies_the_lookup() {
+                    let listing = list_catalogs(&["cmdb"]);
+                    let (_rt, get_objects) =
+                        offline_get_objects_after_denial(DeniedBy::Athena, &[&listing], &[]);
+
+                    get_objects.get_catalogs(Some("cmdb")).unwrap();
+
+                    logs_assert(|lines| {
+                        one_warning_containing(
+                            lines,
+                            &[
+                                "could not look up Athena catalog, listing catalogs instead",
+                                "not authorized to perform: athena:GetDataCatalog",
+                                r#"catalog="cmdb""#,
+                            ],
+                        )
+                    });
+                }
+
+                #[test]
+                #[traced_test]
+                fn test_logs_a_warning_when_glue_denies_the_lookup() {
+                    let listing = list_catalogs(&["cmdb"]);
+                    let (_rt, get_objects) =
+                        offline_get_objects_after_denial(DeniedBy::Glue, &[&listing], &[]);
+
+                    get_objects.get_catalogs(Some("cmdb")).unwrap();
+
+                    logs_assert(|lines| {
+                        one_warning_containing(
+                            lines,
+                            &[
+                                "could not look up Glue catalog, listing catalogs instead",
+                                "not authorized",
+                                r#"catalog="cmdb""#,
+                            ],
+                        )
+                    });
+                }
             }
         }
 
