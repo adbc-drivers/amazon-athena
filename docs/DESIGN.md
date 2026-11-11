@@ -310,7 +310,7 @@ Required IAM permissions:
 - `athena:GetWorkGroup` (the work group is read at connect to validate it and resolve its engine version)
 - `athena:ListDataCatalogs`, `athena:ListDatabases`, `athena:ListTableMetadata`, `athena:GetTableMetadata`
 - `athena:GetDataCatalog` (for catalog filters without wildcards, except `AwsDataCatalog`)
-- `glue:GetCatalogs` (optional; without it, catalogs only known to Glue such as S3 Tables are not listed)
+- `glue:GetCatalogs` (for catalog filters with wildcards, or no catalog filter; listing catalogs fails without it)
 - `glue:GetCatalog` (optional; needed to resolve catalog filters without wildcards for Glue-only catalogs)
 - `s3:GetObject` on the Athena query results bucket
 - `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on staging bucket (if using UNLOAD / bulk ingestion)
@@ -458,9 +458,8 @@ found", and from `GetCatalog` as `EntityNotFoundException`; a Glue
 not allowed, Athena returns `AccessDeniedException` (an error code the SDK does
 not model for this operation) whether or not the catalog exists; the driver
 then logs a warning and falls back to listing the catalogs, so the lookup never
-needs more permissions than listing. If Glue returns `AccessDeniedException` or
-`EntityNotFoundException`, the Glue catalogs are skipped with a warning; other
-errors fail the call. Databases are then listed per catalog with Athena's
+needs more permissions than listing. Any error from Glue's `GetCatalogs`, on any page,
+fails the call. Databases are then listed per catalog with Athena's
 `ListDatabases`. All Athena catalog calls pass the connection's workgroup.
 
 The default catalog is `AwsDataCatalog` (backed by AWS Glue). Additional catalogs appear when federated query connectors (e.g., for RDS, DynamoDB, etc.) are registered.

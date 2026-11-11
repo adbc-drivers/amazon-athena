@@ -21,7 +21,6 @@ use aws_sdk_athena::operation::list_databases::ListDatabasesError;
 use aws_sdk_athena::operation::list_table_metadata::ListTableMetadataError;
 use aws_sdk_athena::types::TableMetadata;
 use aws_sdk_glue::operation::get_catalog::GetCatalogError;
-use aws_sdk_glue::operation::get_catalogs::GetCatalogsError;
 use driverbase::error::ErrorHelper as _;
 use driverbase::get_objects::{ColumnInfo, GetObjectsImpl, TableAndColumnInfo, TableInfo};
 use regex::Regex;
@@ -338,39 +337,20 @@ impl AthenaGetObjects {
     }
 
     /// List the catalogs only Glue knows about, such as S3 Tables catalogs.
-    ///
-    /// When Glue denies access or reports a missing entity, the catalogs listed
-    /// so far are returned with a warning, since the Athena catalogs are still
-    /// usable.
     async fn list_glue_catalogs(
         &self,
     ) -> Result<Vec<String>, driverbase::error::Error<ErrorHelper>> {
         let mut names = Vec::new();
         let mut next_token = None;
         loop {
-            let Some(output) = self
+            let output = self
                 .glue_client
                 .get_catalogs()
                 .recursive(true)
                 .set_next_token(next_token)
                 .send()
                 .await
-                .map(Some)
-                .or_else(|e| match e.as_service_error() {
-                    Some(
-                        err @ (GetCatalogsError::AccessDeniedException(_)
-                        | GetCatalogsError::EntityNotFoundException(_)),
-                    ) => {
-                        tracing::warn!(
-                            "could not list Glue catalogs, some catalogs may be missing: {err}"
-                        );
-                        Ok(None)
-                    }
-                    _ => Err(ErrorHelper::from_aws(e).context("list Glue catalogs")),
-                })?
-            else {
-                return Ok(names);
-            };
+                .map_err(|e| ErrorHelper::from_aws(e).context("list Glue catalogs"))?;
             names.extend(
                 output
                     .catalog_list()
@@ -1191,6 +1171,7 @@ mod tests {
 
         mod when_glue_catalogs_cannot_be_listed {
             use super::*;
+            use aws_sdk_glue::operation::get_catalogs::GetCatalogsError;
 
             fn access_denied() -> GetCatalogsError {
                 GetCatalogsError::AccessDeniedException(
@@ -1210,85 +1191,28 @@ mod tests {
                 )
             }
 
+            fn invalid_input() -> GetCatalogsError {
+                GetCatalogsError::InvalidInputException(
+                    InvalidInputException::builder()
+                        .message("bad input")
+                        .meta(error_meta("InvalidInputException", "bad input"))
+                        .build(),
+                )
+            }
+
             #[rstest]
-            #[case::access_denied(access_denied as fn() -> GetCatalogsError)]
-            #[case::entity_not_found(entity_not_found as fn() -> GetCatalogsError)]
-            fn test_returns_the_athena_catalogs(#[case] error: fn() -> GetCatalogsError) {
+            #[case::access_denied(access_denied as fn() -> GetCatalogsError, "not authorized")]
+            #[case::entity_not_found(
+                entity_not_found as fn() -> GetCatalogsError,
+                "catalog not found"
+            )]
+            #[case::invalid_input(invalid_input as fn() -> GetCatalogsError, "bad input")]
+            fn test_fails_when_the_first_page_fails(
+                #[case] error: fn() -> GetCatalogsError,
+                #[case] message: &str,
+            ) {
                 let athena = list_catalogs(&["AwsDataCatalog"]);
                 let glue = mock!(aws_sdk_glue::Client::get_catalogs).then_error(error);
-                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
-
-                let catalogs = get_objects.get_catalogs(None);
-
-                assert_that!(catalogs, ok(elements_are![eq("AwsDataCatalog")]));
-            }
-
-            #[test]
-            fn test_returns_the_glue_catalogs_listed_before_the_error() {
-                let athena = list_catalogs(&[]);
-                let glue = mock!(aws_sdk_glue::Client::get_catalogs)
-                    .sequence()
-                    .output(|| glue_catalogs_page(&["1:first"], Some("page-2")))
-                    .error(access_denied)
-                    .build();
-                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
-
-                let catalogs = get_objects.get_catalogs(None);
-
-                assert_that!(catalogs, ok(elements_are![eq("first")]));
-            }
-
-            fn list_catalogs_with_glue_failing(error: fn() -> GetCatalogsError) {
-                let athena = list_catalogs(&[]);
-                let glue = mock!(aws_sdk_glue::Client::get_catalogs).then_error(error);
-                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
-
-                get_objects.get_catalogs(None).unwrap();
-            }
-
-            #[test]
-            #[traced_test]
-            fn test_logs_a_warning_when_access_is_denied() {
-                list_catalogs_with_glue_failing(access_denied);
-
-                logs_assert(|lines| {
-                    one_warning_containing(
-                        lines,
-                        &[
-                            "could not list Glue catalogs, some catalogs may be missing",
-                            "not authorized",
-                        ],
-                    )
-                });
-            }
-
-            #[test]
-            #[traced_test]
-            fn test_logs_a_warning_when_the_entity_is_not_found() {
-                list_catalogs_with_glue_failing(entity_not_found);
-
-                logs_assert(|lines| {
-                    one_warning_containing(
-                        lines,
-                        &[
-                            "could not list Glue catalogs, some catalogs may be missing",
-                            "catalog not found",
-                        ],
-                    )
-                });
-            }
-
-            #[test]
-            fn test_returns_the_status_of_other_errors() {
-                let athena = list_catalogs(&[]);
-                let glue = mock!(aws_sdk_glue::Client::get_catalogs).then_error(|| {
-                    GetCatalogsError::InvalidInputException(
-                        InvalidInputException::builder()
-                            .message("bad input")
-                            .meta(error_meta("InvalidInputException", "bad input"))
-                            .build(),
-                    )
-                });
                 let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
 
                 let result = get_objects.get_catalogs(None);
@@ -1297,8 +1221,32 @@ mod tests {
                     result.map_err(|e| e.to_adbc()),
                     err(field!(
                         Error.message,
-                        contains_substring("list Glue catalogs")
+                        all![
+                            contains_substring("list Glue catalogs"),
+                            contains_substring(message)
+                        ]
                     ))
+                );
+            }
+
+            #[test]
+            fn test_fails_when_a_later_page_fails() {
+                let athena = list_catalogs(&[]);
+                let glue = mock!(aws_sdk_glue::Client::get_catalogs)
+                    .sequence()
+                    .output(|| glue_catalogs_page(&["1:first"], Some("page-2")))
+                    .error(access_denied)
+                    .build();
+                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
+
+                let result = get_objects.get_catalogs(None);
+
+                assert_that!(
+                    result.map_err(|e| e.to_adbc()),
+                    err(all![
+                        field!(&Error.status, eq(Status::Unauthorized)),
+                        field!(Error.message, contains_substring("list Glue catalogs")),
+                    ])
                 );
             }
         }
