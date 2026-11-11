@@ -107,7 +107,7 @@ class AthenaQuirks(model.DriverQuirks):
                             "options": {
                                 "athena.statement.execution_mode": {
                                     "apply": "unload_parquet",
-                                    "revert": "getqueryresults",
+                                    "revert": "auto",
                                 }
                             }
                         }

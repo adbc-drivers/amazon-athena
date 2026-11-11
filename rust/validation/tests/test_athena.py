@@ -186,10 +186,13 @@ def test_ingest_staging_location_validation(
 @pytest.mark.parametrize(
     "level,mode",
     [
+        ("database", "auto"),
         ("database", "getqueryresults"),
         ("database", "unload_parquet"),
+        ("connection", "auto"),
         ("connection", "getqueryresults"),
         ("connection", "unload_parquet"),
+        ("statement", "auto"),
         ("statement", "getqueryresults"),
         ("statement", "unload_parquet"),
     ],
@@ -221,7 +224,7 @@ def test_execution_mode(
 
 
 @pytest.mark.parametrize(
-    "mode", ["GETQUERYRESULTS", "UNLOAD_PARQUET", "GetQueryResults"]
+    "mode", ["AUTO", "GETQUERYRESULTS", "UNLOAD_PARQUET", "GetQueryResults"]
 )
 def test_execution_mode_case_insensitive(
     db_kwargs: dict[str, typing.Any], driver_path: str, mode: str
@@ -254,14 +257,61 @@ def test_execution_mode_invalid(
 def test_execution_mode_default(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """The default athena.statement.execution_mode should be getqueryresults."""
+    """The default athena.statement.execution_mode should be auto."""
     option = "athena.statement.execution_mode"
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
-        assert stmt.get_option(option) == "getqueryresults"
+        assert stmt.get_option(option) == "auto"
+
+
+def test_execution_mode_stream_accepted_on_athena_duckdb(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """getqueryresultstream is accepted on the Athena DuckDB engine."""
+    option = "athena.statement.execution_mode"
+    with adbc_driver_manager.dbapi.connect(
+        driver=driver_path, db_kwargs=db_kwargs, autocommit=True
+    ) as conn:
+        if conn.adbc_get_info()["vendor_version"] == "Athena engine version 3":
+            pytest.skip("the stream mode exists only on the Athena DuckDB engine")
+        conn.adbc_connection.set_options(**{option: "getqueryresultstream"})
+        assert conn.adbc_connection.get_option(option) == "getqueryresultstream"
+
+
+def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """Under auto a managed-results work group reads through the stream and a
+    customer-bucket work group through GetQueryResults; a pinned
+    getqueryresultstream reads the former and is refused on the latter."""
+    option = "athena.statement.last_execution_mode"
+    with adbc_driver_manager.dbapi.connect(
+        driver=driver_path, db_kwargs=db_kwargs, autocommit=True
+    ) as conn:
+        if conn.adbc_get_info()["vendor_version"] == "Athena engine version 3":
+            pytest.skip("the stream mode exists only on the Athena DuckDB engine")
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 AS n")
+            assert len(cur.fetchall()) == 1
+            managed_results = (
+                cur.adbc_statement.get_option(option) == "getqueryresultstream"
+            )
+        conn.adbc_connection.set_options(
+            **{"athena.statement.execution_mode": "getqueryresultstream"}
+        )
+        with conn.cursor() as cur:
+            if not managed_results:
+                with pytest.raises(
+                    adbc_driver_manager.NotSupportedError, match="managed query results"
+                ):
+                    cur.execute("SELECT 1 AS n")
+                return
+            cur.execute("SELECT 1 AS n")
+            assert cur.fetchall() == [(1,)]
+            assert cur.adbc_statement.get_option(option) == "getqueryresultstream"
 
 
 # ---------------------------------------------------------------------------
