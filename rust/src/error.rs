@@ -153,7 +153,7 @@ where
 
 /// Format a service error as `"ErrorCode: message (request ID: ...)"`, omitting the raw
 /// HTTP response details that [`DisplayErrorContext`] would include.
-fn format_service_error<E>(err: &E) -> String
+pub(crate) fn format_service_error<E>(err: &E) -> String
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {

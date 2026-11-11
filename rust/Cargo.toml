@@ -37,6 +37,8 @@ aws-sdk-s3 = { version = "1.127.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
+aws-runtime = "1"
+aws-smithy-runtime = { version = "1", features = ["client"] }
 aws-smithy-runtime-api = "1"
 aws-smithy-json = "0.63"
 aws-smithy-types = "1"
