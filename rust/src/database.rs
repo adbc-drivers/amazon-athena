@@ -374,6 +374,23 @@ impl Database for AthenaDatabase {
     }
 }
 
+/// Returns the endpoint, or an error if the endpoint is empty
+fn validate_endpoint(
+    endpoint_type: &str,
+    key: &OptionDatabase,
+    value: &OptionValue,
+) -> Result<String> {
+    let v = ErrorHelper::option_as_string(key, value)?;
+    if v.is_empty() {
+        Err(ErrorHelper::invalid_argument()
+            .context("set option")
+            .message(format!("{} endpoint cannot be empty", endpoint_type))
+            .to_adbc())
+    } else {
+        Ok(v.to_string())
+    }
+}
+
 impl Optionable for AthenaDatabase {
     type Option = OptionDatabase;
 
@@ -385,28 +402,12 @@ impl Optionable for AthenaDatabase {
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.athena_endpoint" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                if v.is_empty() {
-                    Err(ErrorHelper::invalid_argument()
-                        .context("set option")
-                        .message("Athena endpoint cannot be empty")
-                        .to_adbc())
-                } else {
-                    self.athena_endpoint = Some(v.to_string());
-                    Ok(())
-                }
+                self.athena_endpoint = Some(validate_endpoint("Athena", &key, &value)?);
+                Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.glue_endpoint" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                if v.is_empty() {
-                    Err(ErrorHelper::invalid_argument()
-                        .context("set option")
-                        .message("Glue endpoint cannot be empty")
-                        .to_adbc())
-                } else {
-                    self.glue_endpoint = Some(v.to_string());
-                    Ok(())
-                }
+                self.glue_endpoint = Some(validate_endpoint("Glue", &key, &value)?);
+                Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.auth_type" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
