@@ -1002,6 +1002,7 @@ mod tests {
             credentials_provider: None,
             connection_configuration: ConnectionConfiguration::default(),
             engine: engine_v3(),
+            result_stream: None,
         })
     }
 
@@ -1282,6 +1283,7 @@ mod tests {
                 credentials_provider: None,
                 connection_configuration,
                 engine: engine_v3(),
+                result_stream: None,
             });
             for (key, value) in [
                 (OptionStatement::TargetTable, "target_table".to_string()),

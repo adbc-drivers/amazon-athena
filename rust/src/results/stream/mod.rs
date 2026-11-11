@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::error::{ErrorHelper, format_service_error};
+use crate::state::AthenaState;
 use adbc_core::error::Result;
+use arrow_array::RecordBatchReader;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::auth::SigV4OperationSigningConfig;
 use aws_runtime::auth::sigv4::{SCHEME_ID, SigV4AuthScheme};
@@ -44,11 +46,34 @@ use aws_smithy_types::byte_stream::ByteStream;
 use aws_smithy_types::config_bag::{ConfigBag, Layer};
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 use driverbase::error::ErrorHelper as _;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 mod ipc_reader;
 
 const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
 const ERROR_BODY_IN_MESSAGE: usize = 256;
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn open_result_stream(
+    state: &AthenaState,
+    query_id: &str,
+    cancel_token: CancellationToken,
+) -> Result<impl RecordBatchReader + Send + 'static> {
+    let client = state.result_stream.as_ref().ok_or_else(|| {
+        ErrorHelper::unauthenticated()
+            .context("open query result stream")
+            .message("no AWS credentials provider is configured")
+            .to_adbc()
+    })?;
+    ipc_reader::IpcReader::connect(
+        state.rt.handle().clone(),
+        client,
+        query_id,
+        SILENCE_TIMEOUT,
+        cancel_token,
+    )
+}
 
 #[derive(Clone)]
 pub(crate) struct ResultStreamClient {

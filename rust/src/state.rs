@@ -14,6 +14,7 @@
 
 use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
+use crate::results::stream::ResultStreamClient;
 use adbc_core::error::Result;
 use adbc_core::options::OptionValue;
 use async_trait::async_trait;
@@ -175,6 +176,7 @@ pub(crate) struct AthenaState {
     pub(crate) credentials_provider: Option<SharedCredentialsProvider>,
     pub(crate) connection_configuration: ConnectionConfiguration,
     pub(crate) engine: &'static EngineProfile,
+    pub(crate) result_stream: Option<ResultStreamClient>,
 }
 
 pub(crate) fn reject_unsupported_execution_mode(
