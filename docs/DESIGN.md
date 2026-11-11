@@ -454,7 +454,11 @@ accepts the name without the account prefix). `GetDataCatalog` reports
 default catalog is returned without a lookup. A missing catalog surfaces from
 `GetDataCatalog` as an `InvalidRequestException` whose message says it "was not
 found", and from `GetCatalog` as `EntityNotFoundException`; a Glue
-`AccessDeniedException` is logged as a warning. If Glue returns `AccessDeniedException` or
+`AccessDeniedException` is logged as a warning. When `athena:GetDataCatalog` is
+not allowed, Athena returns `AccessDeniedException` (an error code the SDK does
+not model for this operation) whether or not the catalog exists; the driver
+then logs a warning and falls back to listing the catalogs, so the lookup never
+needs more permissions than listing. If Glue returns `AccessDeniedException` or
 `EntityNotFoundException`, the Glue catalogs are skipped with a warning; other
 errors fail the call. Databases are then listed per catalog with Athena's
 `ListDatabases`. All Athena catalog calls pass the connection's workgroup.

@@ -60,6 +60,14 @@ impl AthenaGetObjects {
     }
 }
 
+/// The outcome of looking up a single catalog by name.
+enum CatalogLookup {
+    Found(String),
+    NotFound,
+    /// The lookup was not allowed, so the catalogs have to be listed instead.
+    Denied,
+}
+
 /// Convert a Glue catalog ID (`<account>:<name>`) into the catalog name Athena
 /// accepts.
 fn glue_catalog_name(catalog_id: &str) -> String {
@@ -234,10 +242,11 @@ impl AthenaGetObjects {
             if name.is_empty() {
                 return Ok(vec![]);
             }
-            return self
-                .rt_handle
-                .block_on(self.find_catalog(&name))
-                .map(|found| found.into_iter().collect());
+            match self.rt_handle.block_on(self.find_catalog(&name))? {
+                CatalogLookup::Found(name) => return Ok(vec![name]),
+                CatalogLookup::NotFound => return Ok(vec![]),
+                CatalogLookup::Denied => {}
+            }
         }
         let re = filter.map(like_to_regex).transpose()?;
         let filter = re.as_ref();
@@ -259,43 +268,51 @@ impl AthenaGetObjects {
     async fn find_catalog(
         &self,
         name: &str,
-    ) -> Result<Option<String>, driverbase::error::Error<ErrorHelper>> {
+    ) -> Result<CatalogLookup, driverbase::error::Error<ErrorHelper>> {
         if name == DEFAULT_CATALOG {
-            return Ok(Some(name.to_string()));
+            return Ok(CatalogLookup::Found(name.to_string()));
         }
-        let in_athena = self
+        let athena_lookup = self
             .client
             .get_data_catalog()
             .name(name)
             .work_group(&self.work_group)
             .send()
             .await
-            .map(|_| true)
+            .map(|_| Some(CatalogLookup::Found(name.to_string())))
             .or_else(|e| match e.as_service_error() {
                 Some(err @ GetDataCatalogError::InvalidRequestException(_))
                     if is_catalog_not_found(err) =>
                 {
-                    Ok(false)
+                    Ok(None)
+                }
+                Some(err) if err.code() == Some("AccessDeniedException") => {
+                    tracing::warn!(
+                        catalog = name,
+                        "could not look up Athena catalog, listing catalogs instead: {}",
+                        err.message().unwrap_or_default()
+                    );
+                    Ok(Some(CatalogLookup::Denied))
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get data catalog")),
             })?;
-        if in_athena {
-            return Ok(Some(name.to_string()));
+        if let Some(lookup) = athena_lookup {
+            return Ok(lookup);
         }
         self.glue_client
             .get_catalog()
             .catalog_id(name)
             .send()
             .await
-            .map(|_| Some(name.to_string()))
+            .map(|_| CatalogLookup::Found(name.to_string()))
             .or_else(|e| match e.as_service_error() {
-                Some(GetCatalogError::EntityNotFoundException(_)) => Ok(None),
+                Some(GetCatalogError::EntityNotFoundException(_)) => Ok(CatalogLookup::NotFound),
                 Some(err @ GetCatalogError::AccessDeniedException(_)) => {
                     tracing::warn!(
                         catalog = name,
                         "could not look up Glue catalog, it may be missing: {err}"
                     );
-                    Ok(None)
+                    Ok(CatalogLookup::NotFound)
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get Glue catalog")),
             })
@@ -1088,6 +1105,87 @@ mod tests {
                         field!(Error.message, contains_substring("get data catalog")),
                     ])
                 );
+            }
+        }
+
+        mod when_athena_denies_the_catalog_lookup {
+            use super::*;
+            use aws_sdk_athena::operation::get_data_catalog::GetDataCatalogError;
+
+            fn athena_denies_the_lookup() -> Rule {
+                mock!(Client::get_data_catalog).then_error(|| {
+                    GetDataCatalogError::generic(error_meta(
+                        "AccessDeniedException",
+                        "You are not authorized to perform: athena:GetDataCatalog on the resource.",
+                    ))
+                })
+            }
+
+            #[test]
+            fn test_returns_the_catalog_from_the_athena_listing() {
+                let lookup = athena_denies_the_lookup();
+                let listing = list_catalogs(&["AwsDataCatalog", "cmdb"]);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+
+                let catalogs = get_objects.get_catalogs(Some("cmdb"));
+
+                assert_that!(catalogs, ok(elements_are![eq("cmdb")]));
+            }
+
+            #[test]
+            fn test_returns_the_catalog_from_the_glue_listing() {
+                let lookup = athena_denies_the_lookup();
+                let listing = list_catalogs(&["AwsDataCatalog"]);
+                let glue = list_glue_catalogs(&["123456789012:s3tablescatalog"]);
+                let (_rt, get_objects) =
+                    offline_get_objects_with_glue(&[&lookup, &listing], &[&glue]);
+
+                let catalogs = get_objects.get_catalogs(Some("s3tablescatalog"));
+
+                assert_that!(catalogs, ok(elements_are![eq("s3tablescatalog")]));
+            }
+
+            #[test]
+            fn test_matches_the_listing_against_the_unescaped_name() {
+                let lookup = athena_denies_the_lookup();
+                let listing = list_catalogs(&["my_catalog", "myXcatalog"]);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+
+                let catalogs = get_objects.get_catalogs(Some("my\\_catalog"));
+
+                assert_that!(catalogs, ok(elements_are![eq("my_catalog")]));
+            }
+
+            #[test]
+            fn test_returns_nothing_when_the_listing_does_not_have_the_catalog() {
+                let lookup = athena_denies_the_lookup();
+                let listing = list_catalogs(&["AwsDataCatalog"]);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+
+                let catalogs = get_objects.get_catalogs(Some("cmdb"));
+
+                assert_that!(catalogs, ok(is_empty()));
+            }
+
+            #[test]
+            #[traced_test]
+            fn test_logs_a_warning() {
+                let lookup = athena_denies_the_lookup();
+                let listing = list_catalogs(&["cmdb"]);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+
+                get_objects.get_catalogs(Some("cmdb")).unwrap();
+
+                logs_assert(|lines| {
+                    one_warning_containing(
+                        lines,
+                        &[
+                            "could not look up Athena catalog, listing catalogs instead",
+                            "not authorized to perform: athena:GetDataCatalog",
+                            r#"catalog="cmdb""#,
+                        ],
+                    )
+                });
             }
         }
 
