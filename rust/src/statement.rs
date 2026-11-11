@@ -668,9 +668,9 @@ impl AthenaStatement {
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
         let result = self.run_query(query, self.state.connection_configuration.reuse_results)?;
         let csv_location = result.output_location.ok_or_else(|| {
-            ErrorHelper::internal(driverbase::location!())
-                .context("get query output location")
-                .message("no output_location in query result")
+            ErrorHelper::not_supported()
+                .context("partition query results")
+                .message("managed query results have no result file to partition")
                 .to_adbc()
         })?;
         let schema = ResultFetcher::GetQueryResults
@@ -753,15 +753,17 @@ impl Statement for AthenaStatement {
         self.reset_cancel_state();
         let query = self.require_query()?;
 
-        let should_unload = self.state.connection_configuration.execution_mode
-            == ExecutionMode::UnloadParquet
-            && is_select_query(&query);
-
-        if should_unload {
-            self.execute_partitions_unload(&query)
-        } else {
-            self.execute_partitions_csv(&query)
+        if self.unloads(&query) {
+            return self.execute_partitions_unload(&query);
         }
+        if self.state.connection_configuration.execution_mode == ExecutionMode::GetQueryResultStream
+        {
+            return Err(ErrorHelper::not_supported()
+                .context("partition query results")
+                .message("the result stream has no partitions; use execute")
+                .to_adbc());
+        }
+        self.execute_partitions_csv(&query)
     }
 
     fn get_parameter_schema(&self) -> Result<Schema> {
@@ -1870,6 +1872,69 @@ mod tests {
                     )
                 );
             }
+        }
+    }
+
+    mod execute_partitions {
+        use super::*;
+
+        #[rstest]
+        fn test_fails_as_not_supported_when_the_stream_is_pinned(
+            query_succeeds: [Rule; 2],
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll],
+                &offline_stream_stub(vec![]),
+            );
+            pin_stream(&mut statement)?;
+
+            let result = statement.execute_partitions().map(|_| ());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::NotImplemented)),
+                    field!(
+                        Error.message,
+                        eq(
+                            "[athena] could not partition query results: the result stream has no partitions; use execute"
+                        )
+                    )
+                ])
+            );
+            assert_that!(start.num_calls(), eq(0));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_fails_as_not_supported_on_managed_query_results(
+            query_succeeds: [Rule; 2],
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll, &text_results_one_row],
+                &offline_stream_stub(vec![]),
+            );
+
+            let result = statement.execute_partitions().map(|_| ());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::NotImplemented)),
+                    field!(
+                        Error.message,
+                        eq(
+                            "[athena] could not partition query results: managed query results have no result file to partition"
+                        )
+                    )
+                ])
+            );
+            Ok(())
         }
     }
 }
