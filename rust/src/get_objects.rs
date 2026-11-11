@@ -23,7 +23,7 @@ use aws_sdk_athena::types::TableMetadata;
 use aws_sdk_glue::operation::get_catalog::GetCatalogError;
 use driverbase::error::ErrorHelper as _;
 use driverbase::get_objects::{ColumnInfo, GetObjectsImpl, TableAndColumnInfo, TableInfo};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 use tokio::runtime::Handle;
 
@@ -102,11 +102,45 @@ fn like_to_pattern(pattern: &str, any_sequence: &str) -> String {
 
 /// Compile a SQL LIKE pattern into a [`Regex`] matching whole strings.
 fn like_to_regex(pattern: &str) -> Result<Regex, driverbase::error::Error<ErrorHelper>> {
-    Regex::new(&format!("^{}$", like_to_pattern(pattern, ".*"))).map_err(|e| {
-        ErrorHelper::invalid_argument()
-            .context("convert LIKE pattern to regexp")
-            .message(format!("{e}"))
-    })
+    build_like_regex(pattern, false)
+}
+
+fn build_like_regex(
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<Regex, driverbase::error::Error<ErrorHelper>> {
+    RegexBuilder::new(&format!("^{}$", like_to_pattern(pattern, ".*")))
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| {
+            ErrorHelper::invalid_argument()
+                .context("convert LIKE pattern to regexp")
+                .message(format!("{e}"))
+        })
+}
+
+/// A catalog name filter. Catalog names are matched case-sensitively, except
+/// `AwsDataCatalog`, whose case differs between APIs.
+struct CatalogFilter {
+    exact_case: Regex,
+    any_case: Regex,
+}
+
+impl CatalogFilter {
+    fn new(pattern: &str) -> Result<Self, driverbase::error::Error<ErrorHelper>> {
+        Ok(Self {
+            exact_case: build_like_regex(pattern, false)?,
+            any_case: build_like_regex(pattern, true)?,
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        if name == DEFAULT_CATALOG {
+            self.any_case.is_match(name)
+        } else {
+            self.exact_case.is_match(name)
+        }
+    }
 }
 
 /// Convert a SQL LIKE pattern into a `ListTableMetadata` expression.
@@ -247,8 +281,7 @@ impl AthenaGetObjects {
                 CatalogLookup::Denied => self.rt_handle.block_on(self.find_listed_catalog(name)),
             };
         }
-        let re = filter.map(like_to_regex).transpose()?;
-        let filter = re.as_ref();
+        let filter = filter.map(CatalogFilter::new).transpose()?;
         self.rt_handle.block_on(async {
             let athena_catalogs = self.list_athena_catalogs().await?;
             let glue_catalogs = self.list_glue_catalogs().await?;
@@ -256,7 +289,7 @@ impl AthenaGetObjects {
             Ok(athena_catalogs
                 .into_iter()
                 .chain(glue_catalogs)
-                .filter(|name| filter.is_none_or(|re| re.is_match(name)))
+                .filter(|name| filter.as_ref().is_none_or(|filter| filter.matches(name)))
                 .filter(|name| seen.insert(name.clone()))
                 .collect())
         })
@@ -268,8 +301,8 @@ impl AthenaGetObjects {
         &self,
         name: &str,
     ) -> Result<CatalogLookup, driverbase::error::Error<ErrorHelper>> {
-        if name == DEFAULT_CATALOG {
-            return Ok(CatalogLookup::Found(name.to_string()));
+        if name.eq_ignore_ascii_case(DEFAULT_CATALOG) {
+            return Ok(CatalogLookup::Found(DEFAULT_CATALOG.to_string()));
         }
         let athena_lookup = self
             .client
@@ -942,11 +975,14 @@ mod tests {
                 })
             }
 
-            #[test]
-            fn test_returns_the_default_catalog() {
+            #[rstest]
+            #[case("AwsDataCatalog")]
+            #[case("awsdatacatalog")]
+            #[case("AWSDATACATALOG")]
+            fn test_returns_the_default_catalog_in_any_case(#[case] filter: &str) {
                 let (_rt, get_objects) = offline_get_objects_with_glue(&[], &[]);
 
-                let catalogs = get_objects.get_catalogs(Some("AwsDataCatalog"));
+                let catalogs = get_objects.get_catalogs(Some(filter));
 
                 assert_that!(catalogs, ok(elements_are![eq("AwsDataCatalog")]));
             }
@@ -962,6 +998,7 @@ mod tests {
 
             #[rstest]
             #[case::default_catalog("AwsDataCatalog")]
+            #[case::default_catalog_in_lowercase("awsdatacatalog")]
             #[case::empty_filter("")]
             fn test_does_not_send_a_request(#[case] filter: &str) {
                 let athena_lookup = mock!(Client::get_data_catalog)
@@ -1434,6 +1471,29 @@ mod tests {
                 let catalogs = get_objects.get_catalogs(Some(pattern));
 
                 assert_that!(catalogs, ok(eq(expected)));
+            }
+
+            #[rstest]
+            #[case("awsdata%")]
+            #[case("AWS%")]
+            #[case("%datacatalog")]
+            fn test_matches_the_default_catalog_ignoring_case(#[case] pattern: &str) {
+                let rule = list_catalogs(&["AwsDataCatalog", "other"]);
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                let catalogs = get_objects.get_catalogs(Some(pattern));
+
+                assert_that!(catalogs, ok(elements_are![eq("AwsDataCatalog")]));
+            }
+
+            #[test]
+            fn test_matches_other_catalogs_case_sensitively() {
+                let rule = list_catalogs(&["MyCatalog"]);
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                let catalogs = get_objects.get_catalogs(Some("my%"));
+
+                assert_that!(catalogs, ok(is_empty()));
             }
         }
     }

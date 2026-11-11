@@ -451,7 +451,10 @@ listed. A catalog filter without wildcards is looked up by name instead of
 listing: Athena's `GetDataCatalog` first, then Glue's `GetCatalog` (which
 accepts the name without the account prefix). `GetDataCatalog` reports
 `AwsDataCatalog` as not found even though `ListDataCatalogs` returns it, so the
-default catalog is returned without a lookup. A missing catalog surfaces from
+default catalog is returned without a lookup. Catalog filters are matched
+case-sensitively, like the Athena JDBC driver, except for `AwsDataCatalog`:
+its case differs between APIs, so a filter matches it ignoring case, and it is
+always returned as `AwsDataCatalog`. A missing catalog surfaces from
 `GetDataCatalog` as an `InvalidRequestException` whose message says it "was not
 found", and from `GetCatalog` as `EntityNotFoundException`. When either
 lookup is not allowed, the driver logs a warning and falls back to listing, so
