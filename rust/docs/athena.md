@@ -134,7 +134,9 @@ dbapi.connect(
   `GetQueryResultStream` is rejected on engine version 3. A stream the service
   refuses fails the statement; there is no fallback. On Athena DuckDB,
   `GetQueryResults` returns every column as a string and the stream returns
-  the engine's Arrow types.
+  the engine's Arrow types. For update-count statements read through the
+  stream, `execute_update` reports the Count the engine returns; through
+  `GetQueryResults` it reports no count.
 
   `GetQueryResults` tends to be very slow and is not recommended for more than
   a few thousand rows of data. It returns nested types as text.

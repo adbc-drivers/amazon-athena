@@ -209,7 +209,7 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 | Athena DuckDB, managed query results | Method C |
 | Athena DuckDB, customer-managed bucket | Method A |
 
-`GetQueryResultStream` is rejected on engine version 3. `execute_update` reports no row count. `athena.statement.last_result_fetcher` reports the fetcher the last statement selected.
+`GetQueryResultStream` is rejected on engine version 3. For update-count statements read through the stream, `execute_update` reports the Count the engine returns; through `GetQueryResults` it reports no count. `athena.statement.last_result_fetcher` reports the fetcher the last statement selected.
 
 ---
 

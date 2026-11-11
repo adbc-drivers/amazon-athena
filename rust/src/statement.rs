@@ -15,7 +15,7 @@
 use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
-use crate::results::{GetQueryResults, ResultFetcher, select_fetcher};
+use crate::results::{GetQueryResults, ResultFetcher, read_update_count, select_fetcher};
 use crate::sql_text::schema_only_statement;
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::Result;
@@ -300,11 +300,16 @@ impl Statement for AthenaStatement {
     fn execute_update(&mut self) -> Result<Option<i64>> {
         self.reset_cancel_state();
         let query = self.require_query()?;
-        self.run_query_and_select_fetcher(
+        let (result, fetcher) = self.run_query_and_select_fetcher(
             &query,
             self.state.connection_configuration.reuse_results,
         )?;
-        Ok(None)
+        if fetcher.execution_mode() != ExecutionMode::GetQueryResultStream {
+            return Ok(None);
+        }
+        fetcher
+            .fetch(&self.state, &result.query_id, self.cancel_token.clone())
+            .and_then(read_update_count)
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
@@ -433,7 +438,7 @@ mod tests {
         rejects_the_stream_execution_mode_on_engine_v3,
     };
     use adbc_core::error::{Error, Result, Status};
-    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_array::{Int32Array, Int64Array, RecordBatch};
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::Schema;
     use arrow_schema::{DataType, Field};
@@ -535,6 +540,26 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("could not build the test batch: {e}"));
         stream_body(&schema, &[batch])
+    }
+
+    fn count_response(batches: &[Vec<Option<i64>>]) -> Response {
+        let schema = Schema::new(vec![
+            Field::new("Count", DataType::Int64, true).with_metadata(HashMap::from([(
+                "ATHENA:type".to_string(),
+                "BIGINT".to_string(),
+            )])),
+        ]);
+        let batches = batches
+            .iter()
+            .map(|counts| {
+                RecordBatch::try_new(
+                    Arc::new(schema.clone()),
+                    vec![Arc::new(Int64Array::from(counts.clone()))],
+                )
+                .unwrap_or_else(|e| panic!("could not build the test batch: {e}"))
+            })
+            .collect::<Vec<_>>();
+        arrow_response(stream_body(&schema, &batches))
     }
 
     #[derive(Clone, Debug)]
@@ -1194,6 +1219,84 @@ mod tests {
                 &mut statement,
                 OptionStatement::Other("athena.statement.result_fetcher".to_string()),
             );
+        }
+    }
+
+    mod execute_update {
+        use super::*;
+
+        #[rstest]
+        #[case::one_row(vec![vec![Some(2)]], Some(2))]
+        #[case::after_an_empty_batch(vec![vec![], vec![Some(3)]], Some(3))]
+        #[case::no_rows(vec![], None)]
+        #[case::null_value(vec![vec![None]], None)]
+        fn test_reports_the_count_the_stream_returns_on_athena_duckdb(
+            #[case] batches: Vec<Vec<Option<i64>>>,
+            #[case] expected: Option<i64>,
+            query_succeeds: [Rule; 2],
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let requests = offline_stream_stub(vec![count_response(&batches)]);
+            let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&expected)));
+            assert_that!(request_count(&requests), eq(1));
+            assert_that!(
+                last_execution_mode(&statement),
+                ok(eq("GetQueryResultStream"))
+            );
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_rejects_a_count_result_with_more_than_one_row(
+            query_succeeds: [Rule; 2],
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let requests = offline_stream_stub(vec![count_response(&[vec![Some(1), Some(2)]])]);
+            let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(
+                affected,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidData)),
+                    displays_as(contains_substring("more than one row"))
+                ])
+            );
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::athena_duckdb_customer_bucket(
+            athena_duckdb(),
+            Some("s3://bucket/results/query-1.csv")
+        )]
+        #[case::engine_v3(engine_v3(), None)]
+        fn test_reports_no_row_count_when_getqueryresults_reads_the_result(
+            #[case] engine: &'static EngineProfile,
+            #[case] output_location: Option<&str>,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds_with_results_in(output_location);
+            let text = text_result("Count", "BIGINT", "2");
+            let mut statement = statement(
+                engine,
+                &[&start, &poll, &text],
+                &offline_stream_stub(vec![]),
+            );
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&None)));
+            assert_that!(text.num_calls(), eq(0));
+            assert_that!(last_execution_mode(&statement), ok(eq("GetQueryResults")));
+            Ok(())
         }
     }
 

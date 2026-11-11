@@ -13,10 +13,14 @@
 // limitations under the License.
 
 use crate::batch_reader::{AthenaBatchReader, fetch_result_set_schema};
+use crate::error::ErrorHelper;
 use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::Result;
-use arrow_array::RecordBatchReader;
-use arrow_schema::SchemaRef;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use arrow_array::{Array, RecordBatchReader};
+use arrow_schema::{ArrowError, DataType, SchemaRef};
+use driverbase::error::ErrorHelper as _;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod stream;
@@ -112,5 +116,86 @@ pub(crate) fn select_fetcher(
         ExecutionMode::GetQueryResultStream => &GetQueryResultStream,
         ExecutionMode::GetQueryResults => &GetQueryResults,
         ExecutionMode::Auto => state.engine.result_routing().auto_fetcher(output_location),
+    }
+}
+
+pub(crate) fn read_update_count(reader: impl RecordBatchReader) -> Result<Option<i64>> {
+    let schema = reader.schema();
+    if schema.fields().len() != 1
+        || schema.field(0).name() != "Count"
+        || schema.field(0).data_type() != &DataType::Int64
+    {
+        return Ok(None);
+    }
+    let mut count = None;
+    let mut rows = 0;
+    for batch in reader {
+        let batch = batch.map_err(read_error)?;
+        rows += batch.num_rows();
+        if rows > 1 {
+            return Err(ErrorHelper::invalid_data()
+                .context("read the update count")
+                .message("the Count result has more than one row")
+                .to_adbc());
+        }
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        count = batch
+            .column(0)
+            .as_primitive_opt::<Int64Type>()
+            .filter(|values| !values.is_null(0))
+            .map(|values| values.value(0));
+    }
+    Ok(count)
+}
+
+fn read_error(e: ArrowError) -> adbc_core::error::Error {
+    let arrow = match e {
+        ArrowError::ExternalError(source) => match source.downcast::<adbc_core::error::Error>() {
+            Ok(driver) => return *driver,
+            Err(source) => ArrowError::ExternalError(source),
+        },
+        other => other,
+    };
+    ErrorHelper::io()
+        .context("read the update count")
+        .message(arrow.to_string())
+        .to_adbc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adbc_core::error::{Error, Status};
+    use arrow_array::RecordBatchIterator;
+    use arrow_schema::{DataType, Field, Schema};
+    use googletest::prelude::*;
+    use rstest::rstest;
+    use std::sync::Arc;
+
+    #[rstest]
+    #[case::driver_error(
+        ArrowError::ExternalError(Box::new(Error::with_message_and_status(
+            "cancelled",
+            Status::Cancelled
+        ))),
+        Status::Cancelled
+    )]
+    #[case::arrow_error(ArrowError::IpcError("truncated".to_string()), Status::IO)]
+    fn test_reports_a_failed_read_with_the_status_of_its_cause(
+        #[case] failure: ArrowError,
+        #[case] expected: Status,
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "Count",
+            DataType::Int64,
+            true,
+        )]));
+        let reader = RecordBatchIterator::new(vec![Err(failure)], schema);
+
+        let count = read_update_count(reader);
+
+        assert_that!(count, err(field!(&Error.status, eq(expected))));
     }
 }
