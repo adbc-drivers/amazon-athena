@@ -13,22 +13,27 @@
 // limitations under the License.
 
 mod dialect;
+mod routing;
 
 pub(crate) use dialect::SqlDialect;
+pub(crate) use routing::ResultRouting;
 
 pub(crate) struct EngineProfile {
     version_string: &'static str,
     sql_dialect: &'static dyn SqlDialect,
+    result_routing: &'static ResultRouting,
 }
 
 static V3: EngineProfile = EngineProfile {
     version_string: "Athena engine version 3",
     sql_dialect: &dialect::TrinoDialect,
+    result_routing: &routing::TRINO_ROUTING,
 };
 
 static DUCKDB: EngineProfile = EngineProfile {
     version_string: "Athena DuckDB",
     sql_dialect: &dialect::DuckDbDialect,
+    result_routing: &routing::DUCKDB_ROUTING,
 };
 
 impl EngineProfile {
@@ -46,6 +51,10 @@ impl EngineProfile {
 
     pub(crate) fn sql_dialect(&self) -> &'static dyn SqlDialect {
         self.sql_dialect
+    }
+
+    pub(crate) fn result_routing(&self) -> &'static ResultRouting {
+        self.result_routing
     }
 }
 

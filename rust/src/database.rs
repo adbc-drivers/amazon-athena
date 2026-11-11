@@ -15,7 +15,10 @@
 use crate::connection::AthenaConnection;
 use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
-use crate::state::{AthenaState, AuthType, ConnectionConfiguration, parse_auth_type};
+use crate::state::{
+    AthenaState, AuthType, ConnectionConfiguration, parse_auth_type,
+    reject_unsupported_execution_mode,
+};
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
@@ -291,6 +294,7 @@ impl AthenaDatabase {
             engine_version = engine.version_string(),
             "connected"
         );
+        reject_unsupported_execution_mode(&self.connection_configuration, engine)?;
 
         let state = AthenaState {
             rt,
@@ -1151,6 +1155,8 @@ mod tests {
 
         /// Connects `configured_db` through an http client whose work group reports
         /// `effective_engine_version`, counting every request it receives.
+        const STREAM_NOT_SUPPORTED_ON_ENGINE_V3: &str = "[athena] could not set athena.statement.execution_mode: \"getqueryresultstream\" is not supported by Athena engine version 3; supported values are \"auto\", \"getqueryresults\", \"unload_parquet\"";
+
         fn connect_counting_requests(
             configured_db: &AthenaDatabase,
             effective_engine_version: &'static str,
@@ -1198,6 +1204,73 @@ mod tests {
                 connect_counting_requests(&configured_db, effective_engine_version);
 
             assert_that!(vendor_version(&connection), eq(effective_engine_version));
+        }
+
+        #[rstest]
+        fn test_rejects_the_stream_execution_mode_on_an_engine_v3_work_group(
+            mut configured_db: AthenaDatabase,
+        ) {
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.statement.execution_mode".to_string()),
+                    OptionValue::String("getqueryresultstream".to_string()),
+                )
+                .unwrap_or_else(|e| panic!("set_option failed: {e}"));
+            let http_client = infallible_client_fn(|req| {
+                valid_work_group_response(&req, "Athena engine version 3")
+            });
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+
+            let result = configured_db.create_connection(vec![], builder).map(|_| ());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, eq(STREAM_NOT_SUPPORTED_ON_ENGINE_V3))
+                ])
+            );
+        }
+
+        #[rstest]
+        fn test_rejects_the_stream_execution_mode_on_an_engine_v3_connection(
+            configured_db: AthenaDatabase,
+        ) {
+            let (mut connection, _) =
+                connect_counting_requests(&configured_db, "Athena engine version 3");
+            let option = OptionConnection::Other("athena.statement.execution_mode".to_string());
+
+            let result = connection.set_option(
+                option.clone(),
+                OptionValue::String("getqueryresultstream".to_string()),
+            );
+
+            assert_that!(
+                result,
+                err(field!(Error.message, eq(STREAM_NOT_SUPPORTED_ON_ENGINE_V3)))
+            );
+            assert_that!(connection.get_option_string(option), ok(eq("auto")));
+        }
+
+        #[rstest]
+        fn test_accepts_the_stream_execution_mode_on_an_athena_duckdb_connection(
+            configured_db: AthenaDatabase,
+        ) {
+            let (mut connection, _) = connect_counting_requests(&configured_db, "Athena DuckDB");
+            let option = OptionConnection::Other("athena.statement.execution_mode".to_string());
+
+            connection
+                .set_option(
+                    option.clone(),
+                    OptionValue::String("getqueryresultstream".to_string()),
+                )
+                .unwrap_or_else(|e| panic!("set_option failed: {e}"));
+
+            assert_that!(
+                connection.get_option_string(option),
+                ok(eq("getqueryresultstream"))
+            );
         }
 
         #[rstest]

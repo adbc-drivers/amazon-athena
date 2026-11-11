@@ -59,14 +59,55 @@ impl CredentialProvider for SdkCredentialProvider {
     }
 }
 
-/// How SELECT results are fetched from Athena.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// How results are fetched from Athena.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum ExecutionMode {
-    /// Retrieve results page-by-page via `GetQueryResults` (the default).
     #[default]
+    Auto,
     GetQueryResults,
+    GetQueryResultStream,
     /// Wrap SELECT in UNLOAD, write Parquet to S3, read it back.
     UnloadParquet,
+}
+
+impl ExecutionMode {
+    const ALL: [ExecutionMode; 4] = [
+        ExecutionMode::Auto,
+        ExecutionMode::GetQueryResults,
+        ExecutionMode::GetQueryResultStream,
+        ExecutionMode::UnloadParquet,
+    ];
+}
+
+impl std::fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ExecutionMode::Auto => "auto",
+            ExecutionMode::GetQueryResults => "getqueryresults",
+            ExecutionMode::GetQueryResultStream => "getqueryresultstream",
+            ExecutionMode::UnloadParquet => "unload_parquet",
+        })
+    }
+}
+
+impl std::str::FromStr for ExecutionMode {
+    type Err = adbc_core::error::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let value = value.to_lowercase();
+        ExecutionMode::ALL
+            .into_iter()
+            .find(|mode| mode.to_string() == value)
+            .ok_or_else(|| {
+                ErrorHelper::invalid_argument()
+                    .context("set athena.statement.execution_mode")
+                    .message(format!(
+                        "value must be one of {}",
+                        quoted_mode_names(&ExecutionMode::ALL)
+                    ))
+                    .to_adbc()
+            })
+    }
 }
 
 /// How AWS credentials are resolved for the connection.
@@ -136,6 +177,25 @@ pub(crate) struct AthenaState {
     pub(crate) engine: &'static EngineProfile,
 }
 
+pub(crate) fn reject_unsupported_execution_mode(
+    configuration: &ConnectionConfiguration,
+    engine: &EngineProfile,
+) -> Result<()> {
+    let routing = engine.result_routing();
+    if routing.supports(configuration.execution_mode) {
+        return Ok(());
+    }
+    Err(ErrorHelper::invalid_argument()
+        .context("set athena.statement.execution_mode")
+        .message(format!(
+            "\"{}\" is not supported by {}; supported values are {}",
+            configuration.execution_mode,
+            engine.version_string(),
+            quoted_mode_names(routing.supported_modes())
+        ))
+        .to_adbc())
+}
+
 /// Validate an S3 URI for a named option.
 pub(crate) fn validate_s3_location(option_name: &str, value: &str) -> Result<()> {
     if !value.starts_with("s3://") {
@@ -153,15 +213,12 @@ pub(crate) fn validate_output_location(value: &str) -> Result<()> {
 }
 
 /// Parse `athena.statement.execution_mode` from a string value.
-pub(crate) fn parse_execution_mode(v: &str) -> Result<ExecutionMode> {
-    match v.to_lowercase().as_str() {
-        "getqueryresults" => Ok(ExecutionMode::GetQueryResults),
-        "unload_parquet" => Ok(ExecutionMode::UnloadParquet),
-        _ => Err(ErrorHelper::invalid_argument()
-            .context("set athena.statement.execution_mode")
-            .message("value must be \"getqueryresults\" or \"unload_parquet\"")
-            .to_adbc()),
-    }
+fn quoted_mode_names(modes: &[ExecutionMode]) -> String {
+    modes
+        .iter()
+        .map(|mode| format!("\"{mode}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Parse `athena.auth_type` from a string value. An empty value is treated as
@@ -204,7 +261,7 @@ impl ConnectionConfiguration {
             }
             "athena.statement.execution_mode" => {
                 let v = ErrorHelper::option_as_string(&key, value)?;
-                self.execution_mode = parse_execution_mode(v)?;
+                self.execution_mode = v.parse()?;
                 Ok(true)
             }
             "athena.statement.read_batch_rows" => {
@@ -256,10 +313,7 @@ impl ConnectionConfiguration {
             "athena.output_location" => self.output_location.clone().map(Ok),
             "athena.ingest.location" => self.ingest_location.clone().map(Ok),
             "athena.ingest.staging_location" => self.ingest_staging_location.clone().map(Ok),
-            "athena.statement.execution_mode" => Some(Ok(match self.execution_mode {
-                ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
-                ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
-            })),
+            "athena.statement.execution_mode" => Some(Ok(self.execution_mode.to_string())),
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),
@@ -278,6 +332,18 @@ impl ConnectionConfiguration {
 }
 
 impl AthenaState {
+    pub(crate) fn try_set_option(&mut self, key: &str, value: &OptionValue) -> Result<bool> {
+        let previous_mode = self.connection_configuration.execution_mode;
+        let handled = self.connection_configuration.try_set_option(key, value)?;
+        if let Err(e) =
+            reject_unsupported_execution_mode(&self.connection_configuration, self.engine)
+        {
+            self.connection_configuration.execution_mode = previous_mode;
+            return Err(e);
+        }
+        Ok(handled)
+    }
+
     /// Build an ObjectStore for the given S3 bucket, starting from environment
     /// variables and overriding credentials with the resolved AWS SDK provider.
     ///

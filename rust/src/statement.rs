@@ -842,10 +842,7 @@ impl Optionable for AthenaStatement {
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
         if let OptionStatement::Other(k) = &key
-            && self
-                .state
-                .connection_configuration
-                .try_set_option(k.as_str(), &value)?
+            && self.state.try_set_option(k.as_str(), &value)?
         {
             return Ok(());
         }
@@ -865,8 +862,7 @@ impl Optionable for AthenaStatement {
         match &key {
             OptionStatement::Other(k) if k.as_str() == "athena.statement.last_execution_mode" => {
                 match &self.last_execution_mode {
-                    Some(ExecutionMode::GetQueryResults) => Ok("getqueryresults".to_string()),
-                    Some(ExecutionMode::UnloadParquet) => Ok("unload_parquet".to_string()),
+                    Some(mode) => Ok(mode.to_string()),
                     None => Err(ErrorHelper::invalid_state()
                         .message("no query has been executed yet")
                         .to_adbc()),
@@ -982,6 +978,8 @@ mod tests {
             athena_type.to_string(),
         )]))
     }
+
+    const STREAM_NOT_SUPPORTED_ON_ENGINE_V3: &str = "[athena] could not set athena.statement.execution_mode: \"getqueryresultstream\" is not supported by Athena engine version 3; supported values are \"auto\", \"getqueryresults\", \"unload_parquet\"";
 
     fn engine_v3() -> &'static EngineProfile {
         EngineProfile::from_version_string("Athena engine version 3")
@@ -1179,6 +1177,30 @@ mod tests {
                 assert_that!(last_execution_mode, ok(eq("getqueryresults")));
                 Ok(())
             }
+        }
+    }
+
+    mod set_option {
+        use super::*;
+
+        #[rstest]
+        fn test_rejects_the_stream_execution_mode_on_engine_v3() {
+            let mut statement = offline_statement(&[]);
+            let option = OptionStatement::Other("athena.statement.execution_mode".to_string());
+
+            let result = statement.set_option(
+                option.clone(),
+                OptionValue::String("getqueryresultstream".to_string()),
+            );
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, eq(STREAM_NOT_SUPPORTED_ON_ENGINE_V3))
+                ])
+            );
+            assert_that!(statement.get_option_string(option), ok(eq("auto")));
         }
     }
 
