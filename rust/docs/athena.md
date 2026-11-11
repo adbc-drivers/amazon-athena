@@ -120,7 +120,7 @@ dbapi.connect(
 
   Number of rows per Arrow record batch when reading Parquet files produced by
   `unload_parquet` mode. Also used as the page size for the `GetQueryResults`
-  API in `getqueryresults` mode (clamped to 1000, Athena's maximum).
+  API (clamped to 1000, Athena's maximum).
 
 ``athena.statement.unload_reader.datafusion.target_partitions``
 : Type: integer. Default: `2`.
@@ -130,12 +130,22 @@ dbapi.connect(
   throughput when result sets are spread across many files.
 
 ``athena.statement.execution_mode``
-: Type: string (`"getqueryresults"` or `"unload_parquet"`). Default: `"getqueryresults"`.
+: Type: string (`"auto"`, `"getqueryresults"`, `"getqueryresultstream"` or
+  `"unload_parquet"`). Default: `"auto"`.
 
-  Controls how SELECT query results are retrieved. `getqueryresults` uses the
-  standard paginated `GetQueryResults` API. `unload_parquet` wraps SELECT
-  queries in an `UNLOAD` statement, writing results as Parquet files to S3 and
-  reading them back. Values are case-insensitive.
+  Controls how query results are retrieved. `getqueryresults` uses the
+  standard paginated `GetQueryResults` API. `getqueryresultstream` reads the
+  result as an Arrow stream through `GetQueryResultStream`; available on
+  Athena DuckDB with managed query results, and requires
+  `athena:GetQueryResultStream`. `auto` uses the stream where it is available
+  and `GetQueryResults` otherwise. `unload_parquet` wraps SELECT queries in an
+  `UNLOAD` statement, writing results as Parquet files to S3 and reading them
+  back. Values are case-insensitive.
+
+  `getqueryresultstream` is rejected on engine version 3. A stream the service
+  refuses fails the statement; there is no fallback. On Athena DuckDB,
+  `GetQueryResults` returns every column as a string and the stream returns
+  the engine's Arrow types.
 
   `unload_parquet` provides better support for nested types (e.g. arrays,
   maps, and structs), but requires `athena.output_location` to be set. It only
