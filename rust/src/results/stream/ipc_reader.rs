@@ -13,20 +13,26 @@
 // limitations under the License.
 
 use super::ResultStreamClient;
+use crate::batch_reader::canonical_type_name;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchOptions, RecordBatchReader};
 use arrow_ipc::reader::StreamReader;
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use aws_smithy_types::byte_stream::ByteStream;
 use bytes::Bytes;
 use driverbase::error::ErrorHelper as _;
+use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 type ArrowResult<T> = std::result::Result<T, ArrowError>;
+
+const ATHENA_TYPE_KEY: &str = "ATHENA:type";
+const TYPE_DETAILS_KEY: &str = "ATHENA:type_details";
 
 pub(super) struct IpcReader<R: Read> {
     inner: StreamReader<R>,
@@ -39,11 +45,26 @@ impl<R: Read> IpcReader<R> {
         let inner = StreamReader::try_new(reader, None)
             .map_err(|e| recover_driver_error(e).unwrap_or_else(|e| schema_error(e.to_string())))?;
         let schema = inner.schema();
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| athena_field(field))
+            .collect::<Result<Vec<Field>>>()?;
+        let rewritten = Schema::new_with_metadata(fields, schema.metadata().clone());
         Ok(Self {
             inner,
-            schema,
+            schema: Arc::new(rewritten),
             finished: false,
         })
+    }
+
+    fn athena_batch(&self, batch: RecordBatch) -> ArrowResult<RecordBatch> {
+        let columns = batch.columns().to_vec();
+        RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
     }
 }
 
@@ -88,7 +109,8 @@ impl<R: Read> Iterator for IpcReader<R> {
             .map_err(|e| match recover_driver_error(e) {
                 Ok(driver) => ArrowError::ExternalError(Box::new(driver)),
                 Err(arrow) => arrow,
-            });
+            })
+            .and_then(|batch| self.athena_batch(batch));
         self.finished = item.is_err();
         Some(item)
     }
@@ -98,6 +120,31 @@ impl<R: Read> RecordBatchReader for IpcReader<R> {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
+}
+
+fn athena_field(field: &Field) -> Result<Field> {
+    let details = field
+        .metadata()
+        .get(TYPE_DETAILS_KEY)
+        .filter(|details| !details.is_empty())
+        .ok_or_else(|| {
+            schema_error(format!(
+                "field {:?} is missing the required {TYPE_DETAILS_KEY} metadata",
+                field.name()
+            ))
+        })?;
+    let decoded = field.clone();
+    let metadata: HashMap<String, String> = decoded
+        .metadata()
+        .iter()
+        .filter(|(key, _)| !key.starts_with("ATHENA:"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .chain(std::iter::once((
+            ATHENA_TYPE_KEY.to_string(),
+            canonical_type_name(details),
+        )))
+        .collect();
+    Ok(decoded.with_metadata(metadata))
 }
 
 fn schema_error(message: String) -> adbc_core::error::Error {
@@ -181,11 +228,15 @@ mod tests {
     use adbc_core::error::Error as AdbcError;
     use adbc_core::error::{Result, Status};
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Int32Type;
-    use arrow_array::{Array, ArrayRef, BinaryArray, Int32Array, RecordBatchOptions};
+    use arrow_array::types::{Int32Type, TimestampNanosecondType};
+    use arrow_array::{
+        Array, ArrayRef, BinaryArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
+        Int32Array, NullArray, RecordBatchOptions, StringArray, TimestampMicrosecondArray,
+        TimestampNanosecondArray,
+    };
     use arrow_ipc::CompressionType;
     use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Fields, IntervalUnit, Schema, TimeUnit};
     use aws_credential_types::Credentials;
     use aws_credential_types::provider::SharedCredentialsProvider;
     use aws_sdk_athena::config::{BehaviorVersion, Region};
@@ -204,6 +255,8 @@ mod tests {
     use tokio::runtime::Runtime;
 
     type OpenedStream = (Runtime, IpcReader<StreamBody>);
+
+    const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 
     fn offline_answer(
         status: u16,
@@ -466,6 +519,160 @@ mod tests {
         (endpoint, release_tx)
     }
 
+    fn field<'a>(schema: &'a Schema, name: &str) -> Result<&'a Field> {
+        schema.field_with_name(name).map_err(arrow_failure)
+    }
+
+    fn athena_types(schema: &Schema) -> Vec<(String, DataType, String)> {
+        schema
+            .fields()
+            .iter()
+            .map(|f| {
+                (
+                    f.name().clone(),
+                    f.data_type().clone(),
+                    f.metadata()
+                        .get(ATHENA_TYPE_KEY)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn described_field(
+        name: &str,
+        data_type: DataType,
+        details: &str,
+        precision: &str,
+        scale: &str,
+    ) -> Field {
+        Field::new(name, data_type, true).with_metadata(HashMap::from([
+            (TYPE_DETAILS_KEY.to_string(), details.to_string()),
+            ("ATHENA:type_precision".to_string(), precision.to_string()),
+            ("ATHENA:type_scale".to_string(), scale.to_string()),
+        ]))
+    }
+
+    fn extension_field(name: &str, data_type: DataType, extension: &str, details: &str) -> Field {
+        Field::new(name, data_type, true).with_metadata(HashMap::from([
+            (EXTENSION_NAME_KEY.to_string(), extension.to_string()),
+            ("ARROW:extension:metadata".to_string(), String::new()),
+            (TYPE_DETAILS_KEY.to_string(), details.to_string()),
+        ]))
+    }
+
+    fn type_matrix_body() -> Result<Bytes> {
+        let item = Field::new("item", DataType::Int32, true).with_metadata(HashMap::from([
+            (TYPE_DETAILS_KEY.to_string(), "INTEGER".to_string()),
+            ("ATHENA:type_precision".to_string(), "32".to_string()),
+        ]));
+        let members = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("c", DataType::Int32, true),
+        ]);
+        let schema = Schema::new(vec![
+            described_field("c_tinyint", DataType::Int8, "TINYINT", "8", "0"),
+            described_field("c_real", DataType::Float32, "real", "24", "0"),
+            described_field(
+                "c_decimal",
+                DataType::Decimal128(18, 3),
+                "DECIMAL(18,3)",
+                "18",
+                "3",
+            ),
+            described_field("c_varbinary", DataType::Binary, "BLOB", "0", "0"),
+            described_field(
+                "c_time",
+                DataType::Time64(TimeUnit::Microsecond),
+                "TIME",
+                "0",
+                "0",
+            ),
+            described_field(
+                "c_timestamp",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                "TIMESTAMP",
+                "0",
+                "0",
+            ),
+            described_field(
+                "c_interval_ds",
+                DataType::Interval(IntervalUnit::MonthDayNano),
+                "INTERVAL",
+                "0",
+                "0",
+            ),
+            described_field(
+                "c_lit",
+                DataType::Decimal128(2, 1),
+                "DECIMAL(2,1)",
+                "2",
+                "1",
+            ),
+            described_field(
+                "c_array",
+                DataType::List(Arc::new(item)),
+                "INTEGER[]",
+                "0",
+                "0",
+            ),
+            described_field(
+                "c_row",
+                DataType::Struct(members),
+                "STRUCT(a INTEGER, b VARCHAR, c INTEGER)",
+                "0",
+                "0",
+            ),
+        ]);
+        ipc_stream_body(&schema, &[], IpcWriteOptions::default())
+    }
+
+    #[fixture]
+    fn type_matrix() -> OpenedStream {
+        open_fixture(type_matrix_body())
+    }
+
+    fn athena_duckdb_types_body() -> Result<Bytes> {
+        let schema = Schema::new(vec![
+            field_with_type_details(
+                "c_ts_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                "TIMESTAMP_NS",
+            ),
+            field_with_type_details(
+                "c_tstz",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                "TIMESTAMP WITH TIME ZONE",
+            ),
+            field_with_type_details("c_hugeint", DataType::Decimal128(38, 0), "HUGEINT"),
+            field_with_type_details("c_null", DataType::Null, "NULL"),
+        ]);
+        let hugeint = Decimal128Array::from(vec![1i128])
+            .with_precision_and_scale(38, 0)
+            .map_err(arrow_failure)?;
+        batch_body(
+            &schema,
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_705_314_030_123_456_789,
+                ])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![1_705_314_030_123_456])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(hugeint),
+                Arc::new(NullArray::new(1)),
+            ],
+        )
+    }
+
+    #[fixture]
+    fn athena_duckdb_types() -> OpenedStream {
+        open_fixture(athena_duckdb_types_body())
+    }
+
     mod connect {
         use super::*;
 
@@ -506,6 +713,213 @@ mod tests {
                 reader.err(),
                 some(field!(&AdbcError.status, eq(Status::IO)))
             );
+        }
+
+        #[rstest]
+        #[case::absent(HashMap::from([(ATHENA_TYPE_KEY.to_string(), "INTEGER".to_string())]))]
+        #[case::empty(HashMap::from([(TYPE_DETAILS_KEY.to_string(), String::new())]))]
+        fn test_fails_when_a_field_lacks_type_details(
+            #[case] metadata: HashMap<String, String>,
+        ) -> Result<()> {
+            let schema = Schema::new(vec![
+                Field::new("c0", DataType::Int32, true).with_metadata(metadata),
+            ]);
+            let body = ipc_stream_body(&schema, &[], IpcWriteOptions::default())?;
+
+            let (_rt, reader) = open_offline_body(body);
+
+            assert_that!(
+                reader.err(),
+                some(all!(
+                    field!(&AdbcError.status, eq(Status::IO)),
+                    field!(
+                        AdbcError.message,
+                        eq(
+                            "[athena] could not read query result stream schema: field \"c0\" is missing the required ATHENA:type_details metadata"
+                        )
+                    )
+                ))
+            );
+            Ok(())
+        }
+    }
+
+    mod schema {
+        use super::*;
+
+        #[rstest]
+        #[case("c_tinyint", DataType::Int8, "TINYINT")]
+        #[case("c_real", DataType::Float32, "FLOAT")]
+        #[case("c_decimal", DataType::Decimal128(18, 3), "DECIMAL(18,3)")]
+        #[case("c_varbinary", DataType::Binary, "VARBINARY")]
+        #[case("c_time", DataType::Time64(TimeUnit::Microsecond), "TIME")]
+        #[case(
+            "c_timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            "TIMESTAMP"
+        )]
+        #[case(
+            "c_interval_ds",
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            "INTERVAL"
+        )]
+        #[case("c_lit", DataType::Decimal128(2, 1), "DECIMAL(2,1)")]
+        fn test_rewrites_a_type_matrix_field_to_its_canonical_athena_type(
+            type_matrix: OpenedStream,
+            #[case] name: &str,
+            #[case] arrow_type: DataType,
+            #[case] athena: &str,
+        ) {
+            let (_rt, reader) = type_matrix;
+            let expected = (name.to_string(), arrow_type, athena.to_string());
+
+            assert_that!(athena_types(&reader.schema()), contains(eq(&expected)));
+        }
+
+        #[rstest]
+        #[case(
+            "c_ts_ns",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            "TIMESTAMP_NS"
+        )]
+        #[case(
+            "c_tstz",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "TIMESTAMP WITH TIME ZONE"
+        )]
+        #[case("c_hugeint", DataType::Decimal128(38, 0), "HUGEINT")]
+        #[case("c_null", DataType::Null, "NULL")]
+        fn test_passes_an_athena_duckdb_type_through_unchanged(
+            athena_duckdb_types: OpenedStream,
+            #[case] name: &str,
+            #[case] arrow_type: DataType,
+            #[case] athena: &str,
+        ) {
+            let (_rt, reader) = athena_duckdb_types;
+            let expected = (name.to_string(), arrow_type, athena.to_string());
+
+            assert_that!(athena_types(&reader.schema()), contains(eq(&expected)));
+        }
+
+        #[rstest]
+        fn test_keeps_nested_type_parameters_as_served(type_matrix: OpenedStream) -> Result<()> {
+            let (_rt, reader) = type_matrix;
+            let schema = reader.schema();
+
+            let array = field(&schema, "c_array")?;
+            let DataType::List(item) = array.data_type() else {
+                return Err(setup_failure(format!("c_array is {:?}", array.data_type())));
+            };
+            assert_that!(item.data_type(), eq(&DataType::Int32));
+            assert_that!(
+                item.metadata().get(TYPE_DETAILS_KEY).map(String::as_str),
+                some(eq("INTEGER"))
+            );
+            assert_that!(
+                array.metadata().get(ATHENA_TYPE_KEY).map(String::as_str),
+                some(eq("INTEGER[]"))
+            );
+            assert_that!(
+                field(&schema, "c_row")?
+                    .metadata()
+                    .get(ATHENA_TYPE_KEY)
+                    .map(String::as_str),
+                some(eq("STRUCT(a INTEGER, b VARCHAR, c INTEGER)"))
+            );
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_leaves_only_the_athena_type_key_on_each_top_level_field(type_matrix: OpenedStream) {
+            let (_rt, reader) = type_matrix;
+            let schema = reader.schema();
+
+            let keys: Vec<Vec<String>> = schema
+                .fields()
+                .iter()
+                .map(|f| f.metadata().keys().cloned().collect())
+                .collect();
+            assert_that!(keys, not(is_empty()));
+            assert_that!(keys, each(elements_are![eq(ATHENA_TYPE_KEY)]));
+        }
+
+        #[test]
+        fn test_keeps_schema_level_metadata() -> Result<()> {
+            let schema = Schema::new_with_metadata(
+                vec![field_with_type_details("n", DataType::Int32, "INTEGER")],
+                HashMap::from([("producer".to_string(), "test".to_string())]),
+            );
+            let body = ipc_stream_body(&schema, &[], IpcWriteOptions::default())?;
+
+            let (_rt, reader) = open_offline_body(body);
+
+            let schema = reader?.schema();
+            assert_that!(
+                schema.metadata(),
+                eq(&HashMap::from([(
+                    "producer".to_string(),
+                    "test".to_string()
+                )]))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_passes_an_arrow_uuid_column_through_with_its_tag() -> Result<()> {
+            let body = single_column_body(
+                extension_field("c0", DataType::FixedSizeBinary(16), "arrow.uuid", "UUID"),
+                Arc::new(FixedSizeBinaryArray::from(vec![&[7u8; 16][..]])),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+
+            let schema = reader?.schema();
+            let column = schema.field(0);
+            assert_that!(column.data_type(), eq(&DataType::FixedSizeBinary(16)));
+            assert_that!(
+                column.metadata(),
+                eq(&HashMap::from([
+                    (EXTENSION_NAME_KEY.to_string(), "arrow.uuid".to_string()),
+                    ("ARROW:extension:metadata".to_string(), String::new()),
+                    (ATHENA_TYPE_KEY.to_string(), "UUID".to_string()),
+                ]))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_passes_a_dictionary_encoded_column_through() -> Result<()> {
+            let body = single_column_body(
+                field_with_type_details(
+                    "c_enum",
+                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                    "ENUM('a', 'b')",
+                ),
+                Arc::new(DictionaryArray::<Int32Type>::new(
+                    Int32Array::from(vec![1, 0]),
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                )),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+            let mut reader = reader?;
+
+            let schema = reader.schema();
+            assert_that!(
+                schema.field(0).data_type(),
+                eq(&DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Utf8)
+                ))
+            );
+            let batch = first_batch(&mut reader)?;
+            let keys = batch
+                .column(0)
+                .as_dictionary_opt::<Int32Type>()
+                .map(|d| d.keys().values().to_vec())
+                .ok_or_else(|| setup_failure("not a dictionary"))?;
+            assert_that!(keys, elements_are![eq(&1), eq(&0)]);
+            Ok(())
         }
     }
 
@@ -751,6 +1165,20 @@ mod tests {
                 .ok_or_else(|| setup_failure("not int32"))?;
             assert_that!(ints.len(), eq(4096));
             assert_that!(ints.value(4095), eq(4095));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_reads_a_nanosecond_timestamp(athena_duckdb_types: OpenedStream) -> Result<()> {
+            let (_rt, mut reader) = athena_duckdb_types;
+
+            let batch = first_batch(&mut reader)?;
+
+            let ns = batch
+                .column_by_name("c_ts_ns")
+                .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>())
+                .ok_or_else(|| setup_failure("c_ts_ns is not a nanosecond timestamp"))?;
+            assert_that!(ns.value(0), eq(1_705_314_030_123_456_789));
             Ok(())
         }
     }
