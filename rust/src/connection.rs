@@ -239,6 +239,7 @@ impl Connection for AthenaConnection {
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let inner = crate::get_objects::AthenaGetObjects::new(
             self.state.client.clone(),
+            self.state.glue_client.clone(),
             self.state.rt.handle().clone(),
             self.state.connection_configuration.work_group.clone(),
         );

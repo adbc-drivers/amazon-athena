@@ -164,6 +164,16 @@ dbapi.connect(
   endpoint constructed by the AWS SDK. Even though the endpoint often contains
   the region, the region must be set separately.
 
+``athena.aws.glue_endpoint``
+: Type: string. Default: not set (uses AWS SDK default).
+
+  The endpoint to use when making Glue API requests, overriding the default
+  endpoint constructed by the AWS SDK. The driver calls Glue when listing
+  catalogs, to find catalogs that only Glue knows about, such as S3 Tables
+  catalogs. `athena.aws.athena_endpoint` does not apply to Glue requests. Even
+  though the endpoint often contains the region, the region must be set
+  separately.
+
 ### Options Affecting AWS Authentication
 
 ``athena.aws.profile``
