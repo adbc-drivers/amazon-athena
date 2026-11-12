@@ -19,7 +19,6 @@ dependencies = [
  "adbc_core",
  "adbc_ffi",
  "arrow-array",
- "arrow-cast",
  "arrow-ipc",
  "arrow-schema",
  "async-trait",

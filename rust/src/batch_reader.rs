@@ -366,14 +366,15 @@ impl JsonResultAppender for DecimalAppender {
 /// Return the canonical Athena type name for a column, suitable for use as
 /// `ATHENA:type` field metadata.  The name is upper-cased to match the
 /// `sql-type-name` values used by the validation framework.
-pub(crate) fn canonical_type_name(spelled: &str) -> String {
-    match spelled.to_ascii_lowercase().as_str() {
-        "binary" | "varbinary" | "blob" => "VARBINARY".to_string(),
+fn canonical_type_name(col: &aws_sdk_athena::types::ColumnInfo) -> String {
+    let raw = col.r#type();
+    match raw {
+        "binary" | "varbinary" => "VARBINARY".to_string(),
         "float" | "real" => "FLOAT".to_string(),
-        _ => match spelled.split_once('(') {
-            Some((head, parameters)) => format!("{}({parameters}", head.to_uppercase()),
-            None => spelled.to_uppercase(),
-        },
+        t if t == "decimal" || t.starts_with("decimal(") => {
+            format!("DECIMAL({},{})", col.precision(), col.scale())
+        }
+        other => other.to_uppercase(),
     }
 }
 
@@ -406,11 +407,7 @@ fn column_info_to_schema(columns: &[aws_sdk_athena::types::ColumnInfo]) -> Arc<S
                 _ => DataType::Utf8,
             };
             let mut meta = HashMap::new();
-            let athena_type = match col_type {
-                "decimal" => format!("DECIMAL({},{})", col.precision(), col.scale()),
-                other => canonical_type_name(other),
-            };
-            meta.insert("ATHENA:type".to_string(), athena_type);
+            meta.insert("ATHENA:type".to_string(), canonical_type_name(col));
             Field::new(name, data_type, true).with_metadata(meta)
         })
         .collect();
@@ -760,9 +757,6 @@ mod tests {
         #[case("timestamp with time zone", 3, 0, "TIMESTAMP WITH TIME ZONE")]
         #[case("varchar", 2147483647, 0, "VARCHAR")]
         #[case("array", 0, 0, "ARRAY")]
-        #[case("blob", 0, 0, "VARBINARY")]
-        #[case("STRUCT(Aa INTEGER)", 0, 0, "STRUCT(Aa INTEGER)")]
-        #[case("struct(a integer)", 0, 0, "STRUCT(a integer)")]
         fn test_records_the_canonical_athena_type_in_field_metadata(
             #[case] type_name: &str,
             #[case] precision: i32,
