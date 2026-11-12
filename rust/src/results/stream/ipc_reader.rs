@@ -591,7 +591,13 @@ mod tests {
 
             assert_that!(
                 reader.err(),
-                some(field!(&AdbcError.status, eq(Status::IO)))
+                some(all!(
+                    field!(&AdbcError.status, eq(Status::IO)),
+                    field!(
+                        AdbcError.message,
+                        starts_with("[athena] could not read query result stream schema: ")
+                    )
+                ))
             );
         }
 
