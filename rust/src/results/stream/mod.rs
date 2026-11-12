@@ -45,6 +45,8 @@ use aws_smithy_types::config_bag::{ConfigBag, Layer};
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 use driverbase::error::ErrorHelper as _;
 
+mod ipc_reader;
+
 const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
 const ERROR_BODY_IN_MESSAGE: usize = 256;
 
