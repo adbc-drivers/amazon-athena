@@ -449,7 +449,10 @@ return different catalogs with the same name; a catalog from
 `ListDataCatalogs` then shadows the Glue catalog, and only the Athena one is
 listed. A catalog filter without wildcards is looked up by name instead of
 listing: Athena's `GetDataCatalog` first, then Glue's `GetCatalog` (which
-accepts the name without the account prefix). `GetDataCatalog` reports
+accepts the name without the account prefix). Both lookups ignore case, and
+the driver returns the name from the response (`DataCatalog.Name`, or the
+`CatalogId` without the account prefix), so the catalog is named as it is
+registered rather than as it was written in the filter. `GetDataCatalog` reports
 `AwsDataCatalog` as not found even though `ListDataCatalogs` returns it, so the
 default catalog is returned without a lookup. Catalog filters are matched
 case-sensitively, like the Athena JDBC driver, except for `AwsDataCatalog`:

@@ -296,7 +296,7 @@ impl AthenaGetObjects {
     }
 
     /// Look up a single catalog by name, first in Athena and then in Glue,
-    /// without listing all catalogs.
+    /// without listing all catalogs. The name is returned as it is registered.
     async fn find_catalog(
         &self,
         name: &str,
@@ -311,7 +311,13 @@ impl AthenaGetObjects {
             .work_group(&self.work_group)
             .send()
             .await
-            .map(|_| Some(CatalogLookup::Found(name.to_string())))
+            .map(|output| {
+                Some(CatalogLookup::Found(
+                    output
+                        .data_catalog
+                        .map_or_else(|| name.to_string(), |catalog| catalog.name),
+                ))
+            })
             .or_else(|e| match e.as_service_error() {
                 Some(err @ GetDataCatalogError::InvalidRequestException(_))
                     if is_catalog_not_found(err) =>
@@ -336,7 +342,14 @@ impl AthenaGetObjects {
             .catalog_id(name)
             .send()
             .await
-            .map(|_| CatalogLookup::Found(name.to_string()))
+            .map(|output| {
+                CatalogLookup::Found(
+                    output
+                        .catalog()
+                        .and_then(|catalog| catalog.catalog_id())
+                        .map_or_else(|| name.to_string(), glue_catalog_name),
+                )
+            })
             .or_else(|e| match e.as_service_error() {
                 Some(GetCatalogError::EntityNotFoundException(_)) => Ok(CatalogLookup::NotFound),
                 Some(err @ GetCatalogError::AccessDeniedException(_)) => {
@@ -632,7 +645,9 @@ mod tests {
     use aws_sdk_athena::operation::list_databases::ListDatabasesOutput;
     use aws_sdk_athena::operation::list_table_metadata::ListTableMetadataOutput;
     use aws_sdk_athena::types::error::{InvalidRequestException, MetadataException};
-    use aws_sdk_athena::types::{Column, DataCatalogSummary, Database};
+    use aws_sdk_athena::types::{
+        Column, DataCatalog, DataCatalogSummary, DataCatalogType, Database,
+    };
     use aws_sdk_glue::operation::get_catalogs::GetCatalogsOutput;
     use aws_sdk_glue::types::Catalog;
     use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
@@ -930,13 +945,25 @@ mod tests {
             use aws_sdk_glue::operation::get_catalog::{GetCatalogError, GetCatalogOutput};
             use aws_sdk_glue::types::error::{AccessDeniedException, EntityNotFoundException};
 
-            fn athena_has_catalog(name: &'static str) -> Rule {
+            /// Athena has a catalog registered as `registered`, which a lookup for
+            /// `requested` finds.
+            fn athena_has_catalog(requested: &'static str, registered: &'static str) -> Rule {
                 mock!(Client::get_data_catalog)
                     .match_requests(move |request| {
-                        request.name() == Some(name)
+                        request.name() == Some(requested)
                             && request.work_group() == Some("my_work_group")
                     })
-                    .then_output(|| GetDataCatalogOutput::builder().build())
+                    .then_output(move || {
+                        GetDataCatalogOutput::builder()
+                            .data_catalog(
+                                DataCatalog::builder()
+                                    .name(registered)
+                                    .r#type(DataCatalogType::Lambda)
+                                    .build()
+                                    .unwrap(),
+                            )
+                            .build()
+                    })
             }
 
             fn athena_does_not_have_catalog() -> Rule {
@@ -947,10 +974,22 @@ mod tests {
                 })
             }
 
-            fn glue_has_catalog(catalog_id: &'static str) -> Rule {
+            /// Glue has a catalog with the ID `registered_id`, which a lookup for
+            /// `requested` finds.
+            fn glue_has_catalog(requested: &'static str, registered_id: &'static str) -> Rule {
                 mock!(aws_sdk_glue::Client::get_catalog)
-                    .match_requests(move |request| request.catalog_id() == Some(catalog_id))
-                    .then_output(|| GetCatalogOutput::builder().build())
+                    .match_requests(move |request| request.catalog_id() == Some(requested))
+                    .then_output(move || {
+                        GetCatalogOutput::builder()
+                            .catalog(
+                                Catalog::builder()
+                                    .catalog_id(registered_id)
+                                    .name(glue_catalog_name(registered_id))
+                                    .build()
+                                    .unwrap(),
+                            )
+                            .build()
+                    })
             }
 
             fn glue_does_not_have_catalog() -> Rule {
@@ -1046,7 +1085,7 @@ mod tests {
                 #[case] filter: &str,
                 #[case] name: &'static str,
             ) {
-                let athena = athena_has_catalog(name);
+                let athena = athena_has_catalog(name, name);
                 let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[]);
 
                 let catalogs = get_objects.get_catalogs(Some(filter));
@@ -1056,8 +1095,8 @@ mod tests {
 
             #[test]
             fn test_does_not_look_up_glue_when_athena_has_the_catalog() {
-                let athena = athena_has_catalog("my_catalog");
-                let glue = glue_has_catalog("my_catalog");
+                let athena = athena_has_catalog("my_catalog", "my_catalog");
+                let glue = glue_has_catalog("my_catalog", "123456789012:my_catalog");
                 let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
 
                 get_objects.get_catalogs(Some("my\\_catalog")).unwrap();
@@ -1068,12 +1107,36 @@ mod tests {
             #[test]
             fn test_returns_a_catalog_found_in_glue() {
                 let athena = athena_does_not_have_catalog();
-                let glue = glue_has_catalog("s3tablescatalog/bucket");
+                let glue = glue_has_catalog(
+                    "s3tablescatalog/bucket",
+                    "123456789012:s3tablescatalog/bucket",
+                );
                 let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
 
                 let catalogs = get_objects.get_catalogs(Some("s3tablescatalog/bucket"));
 
                 assert_that!(catalogs, ok(elements_are![eq("s3tablescatalog/bucket")]));
+            }
+
+            #[test]
+            fn test_returns_the_name_registered_in_athena() {
+                let athena = athena_has_catalog("mycat", "MyCat");
+                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[]);
+
+                let catalogs = get_objects.get_catalogs(Some("mycat"));
+
+                assert_that!(catalogs, ok(elements_are![eq("MyCat")]));
+            }
+
+            #[test]
+            fn test_returns_the_name_registered_in_glue() {
+                let athena = athena_does_not_have_catalog();
+                let glue = glue_has_catalog("MyCat", "123456789012:mycat");
+                let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
+
+                let catalogs = get_objects.get_catalogs(Some("MyCat"));
+
+                assert_that!(catalogs, ok(elements_are![eq("mycat")]));
             }
 
             #[test]
