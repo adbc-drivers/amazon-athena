@@ -21,6 +21,7 @@ use aws_sdk_athena::operation::list_databases::ListDatabasesError;
 use aws_sdk_athena::operation::list_table_metadata::ListTableMetadataError;
 use aws_sdk_athena::types::TableMetadata;
 use aws_sdk_glue::operation::get_catalog::GetCatalogError;
+use aws_sdk_glue::operation::get_catalogs::GetCatalogsError;
 use driverbase::error::ErrorHelper as _;
 use driverbase::get_objects::{ColumnInfo, GetObjectsImpl, TableAndColumnInfo, TableInfo};
 use regex::{Regex, RegexBuilder};
@@ -396,20 +397,41 @@ impl AthenaGetObjects {
     }
 
     /// List the catalogs only Glue knows about, such as S3 Tables catalogs.
+    ///
+    /// Listing recursively reaches into federation sources, such as S3 Tables
+    /// buckets, that the caller may not be allowed to read or that no longer
+    /// exist. As in the Athena JDBC driver, such a page ends the listing with a
+    /// warning and the catalogs listed so far are returned, since the failed
+    /// page has no token to continue from.
     async fn list_glue_catalogs(
         &self,
     ) -> Result<Vec<String>, driverbase::error::Error<ErrorHelper>> {
         let mut names = Vec::new();
         let mut next_token = None;
         loop {
-            let output = self
+            let Some(output) = self
                 .glue_client
                 .get_catalogs()
                 .recursive(true)
                 .set_next_token(next_token)
                 .send()
                 .await
-                .map_err(|e| ErrorHelper::from_aws(e).context("list Glue catalogs"))?;
+                .map(Some)
+                .or_else(|e| match e.as_service_error() {
+                    Some(
+                        err @ (GetCatalogsError::AccessDeniedException(_)
+                        | GetCatalogsError::EntityNotFoundException(_)),
+                    ) => {
+                        tracing::warn!(
+                            "could not list all Glue catalogs, some catalogs may be missing: {err}"
+                        );
+                        Ok(None)
+                    }
+                    _ => Err(ErrorHelper::from_aws(e).context("list Glue catalogs")),
+                })?
+            else {
+                return Ok(names);
+            };
             names.extend(
                 output
                     .catalog_list()
@@ -1329,10 +1351,10 @@ mod tests {
                 fn test_fails_when_the_glue_listing_fails(#[case] denied_by: DeniedBy) {
                     let athena_listing = list_catalogs(&["AwsDataCatalog"]);
                     let glue_listing = mock!(aws_sdk_glue::Client::get_catalogs).then_error(|| {
-                        GetCatalogsError::AccessDeniedException(
-                            AccessDeniedException::builder()
-                                .message("not authorized")
-                                .meta(error_meta("AccessDeniedException", "not authorized"))
+                        GetCatalogsError::InvalidInputException(
+                            InvalidInputException::builder()
+                                .message("bad input")
+                                .meta(error_meta("InvalidInputException", "bad input"))
                                 .build(),
                         )
                     });
@@ -1346,10 +1368,13 @@ mod tests {
 
                     assert_that!(
                         result.map_err(|e| e.to_adbc()),
-                        err(all![
-                            field!(&Error.status, eq(Status::Unauthorized)),
-                            field!(Error.message, contains_substring("list Glue catalogs")),
-                        ])
+                        err(field!(
+                            Error.message,
+                            all![
+                                contains_substring("list Glue catalogs"),
+                                contains_substring("bad input")
+                            ]
+                        ))
                     );
                 }
 
@@ -1401,24 +1426,6 @@ mod tests {
             use super::*;
             use aws_sdk_glue::operation::get_catalogs::GetCatalogsError;
 
-            fn access_denied() -> GetCatalogsError {
-                GetCatalogsError::AccessDeniedException(
-                    AccessDeniedException::builder()
-                        .message("not authorized")
-                        .meta(error_meta("AccessDeniedException", "not authorized"))
-                        .build(),
-                )
-            }
-
-            fn entity_not_found() -> GetCatalogsError {
-                GetCatalogsError::EntityNotFoundException(
-                    EntityNotFoundException::builder()
-                        .message("catalog not found")
-                        .meta(error_meta("EntityNotFoundException", "catalog not found"))
-                        .build(),
-                )
-            }
-
             fn invalid_input() -> GetCatalogsError {
                 GetCatalogsError::InvalidInputException(
                     InvalidInputException::builder()
@@ -1428,19 +1435,10 @@ mod tests {
                 )
             }
 
-            #[rstest]
-            #[case::access_denied(access_denied as fn() -> GetCatalogsError, "not authorized")]
-            #[case::entity_not_found(
-                entity_not_found as fn() -> GetCatalogsError,
-                "catalog not found"
-            )]
-            #[case::invalid_input(invalid_input as fn() -> GetCatalogsError, "bad input")]
-            fn test_fails_when_the_first_page_fails(
-                #[case] error: fn() -> GetCatalogsError,
-                #[case] message: &str,
-            ) {
+            #[test]
+            fn test_fails_when_the_first_page_fails() {
                 let athena = list_catalogs(&["AwsDataCatalog"]);
-                let glue = mock!(aws_sdk_glue::Client::get_catalogs).then_error(error);
+                let glue = mock!(aws_sdk_glue::Client::get_catalogs).then_error(invalid_input);
                 let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
 
                 let result = get_objects.get_catalogs(None);
@@ -1451,7 +1449,7 @@ mod tests {
                         Error.message,
                         all![
                             contains_substring("list Glue catalogs"),
-                            contains_substring(message)
+                            contains_substring("bad input")
                         ]
                     ))
                 );
@@ -1463,7 +1461,7 @@ mod tests {
                 let glue = mock!(aws_sdk_glue::Client::get_catalogs)
                     .sequence()
                     .output(|| glue_catalogs_page(&["1:first"], Some("page-2")))
-                    .error(access_denied)
+                    .error(invalid_input)
                     .build();
                 let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
 
@@ -1471,11 +1469,114 @@ mod tests {
 
                 assert_that!(
                     result.map_err(|e| e.to_adbc()),
-                    err(all![
-                        field!(&Error.status, eq(Status::Unauthorized)),
-                        field!(Error.message, contains_substring("list Glue catalogs")),
-                    ])
+                    err(field!(
+                        Error.message,
+                        all![
+                            contains_substring("list Glue catalogs"),
+                            contains_substring("bad input")
+                        ]
+                    ))
                 );
+            }
+
+            mod when_a_federation_source_cannot_be_read {
+                use super::*;
+
+                /// The error Glue returns when listing recursively reaches an S3
+                /// Tables bucket the caller cannot read.
+                fn federation_source_denied() -> GetCatalogsError {
+                    let message = "From federation source: User: arn:aws:sts::123456789012:assumed-role/my-role/session is not authorized to perform: s3tables:GetTableBucket on resource: arn:aws:s3tables:us-east-1:123456789012:bucket/my-bucket";
+                    GetCatalogsError::AccessDeniedException(
+                        AccessDeniedException::builder()
+                            .message(message)
+                            .meta(error_meta("AccessDeniedException", message))
+                            .build(),
+                    )
+                }
+
+                /// The error Glue returns when listing recursively reaches an S3
+                /// Tables bucket that does not exist.
+                fn federation_source_not_found() -> GetCatalogsError {
+                    let message = "From federation source: The specified bucket does not exist.";
+                    GetCatalogsError::EntityNotFoundException(
+                        EntityNotFoundException::builder()
+                            .message(message)
+                            .meta(error_meta("EntityNotFoundException", message))
+                            .build(),
+                    )
+                }
+
+                #[rstest]
+                #[case::denied(federation_source_denied as fn() -> GetCatalogsError)]
+                #[case::not_found(federation_source_not_found as fn() -> GetCatalogsError)]
+                fn test_returns_the_athena_catalogs(#[case] error: fn() -> GetCatalogsError) {
+                    let athena = list_catalogs(&["AwsDataCatalog"]);
+                    let glue = mock!(aws_sdk_glue::Client::get_catalogs).then_error(error);
+                    let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
+
+                    let catalogs = get_objects.get_catalogs(None);
+
+                    assert_that!(catalogs, ok(elements_are![eq("AwsDataCatalog")]));
+                }
+
+                #[rstest]
+                #[case::denied(federation_source_denied as fn() -> GetCatalogsError)]
+                #[case::not_found(federation_source_not_found as fn() -> GetCatalogsError)]
+                fn test_returns_the_glue_catalogs_listed_before_the_failed_page(
+                    #[case] error: fn() -> GetCatalogsError,
+                ) {
+                    let athena = list_catalogs(&[]);
+                    let glue = mock!(aws_sdk_glue::Client::get_catalogs)
+                        .sequence()
+                        .output(|| glue_catalogs_page(&["1:first"], Some("page-2")))
+                        .error(error)
+                        .build();
+                    let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
+
+                    let catalogs = get_objects.get_catalogs(None);
+
+                    assert_that!(catalogs, ok(elements_are![eq("first")]));
+                }
+
+                fn list_catalogs_with_glue_failing(error: fn() -> GetCatalogsError) {
+                    let athena = list_catalogs(&[]);
+                    let glue = mock!(aws_sdk_glue::Client::get_catalogs).then_error(error);
+                    let (_rt, get_objects) = offline_get_objects_with_glue(&[&athena], &[&glue]);
+
+                    get_objects.get_catalogs(None).unwrap();
+                }
+
+                #[test]
+                #[traced_test]
+                fn test_logs_a_warning_when_access_is_denied() {
+                    list_catalogs_with_glue_failing(federation_source_denied);
+
+                    logs_assert(|lines| {
+                        one_warning_containing(
+                            lines,
+                            &[
+                                "could not list all Glue catalogs, some catalogs may be missing",
+                                "not authorized to perform: s3tables:GetTableBucket",
+                            ],
+                        )
+                    });
+                }
+
+                #[test]
+                #[traced_test]
+                fn test_logs_a_warning_when_the_source_does_not_exist() {
+                    list_catalogs_with_glue_failing(federation_source_not_found);
+
+                    logs_assert(|lines| {
+                        one_warning_containing(
+                            lines,
+                            &[
+                                "could not list all Glue catalogs, some catalogs may be missing",
+                                "The specified bucket does not exist",
+                            ],
+                        )
+                    });
+                }
             }
         }
 
