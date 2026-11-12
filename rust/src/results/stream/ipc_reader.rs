@@ -17,8 +17,9 @@ use crate::batch_reader::canonical_type_name;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::{RecordBatch, RecordBatchOptions, RecordBatchReader};
+use arrow_cast::cast;
 use arrow_ipc::reader::StreamReader;
-use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use aws_smithy_types::byte_stream::ByteStream;
 use bytes::Bytes;
 use driverbase::error::ErrorHelper as _;
@@ -33,6 +34,8 @@ type ArrowResult<T> = std::result::Result<T, ArrowError>;
 
 const ATHENA_TYPE_KEY: &str = "ATHENA:type";
 const TYPE_DETAILS_KEY: &str = "ATHENA:type_details";
+const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+const BOOL8: &str = "arrow.bool8";
 
 pub(super) struct IpcReader<R: Read> {
     inner: StreamReader<R>,
@@ -59,7 +62,18 @@ impl<R: Read> IpcReader<R> {
     }
 
     fn athena_batch(&self, batch: RecordBatch) -> ArrowResult<RecordBatch> {
-        let columns = batch.columns().to_vec();
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(self.schema.fields())
+            .map(|(column, field)| {
+                if column.data_type() == field.data_type() {
+                    Ok(Arc::clone(column))
+                } else {
+                    cast(column, field.data_type())
+                }
+            })
+            .collect::<ArrowResult<Vec<_>>>()?;
         RecordBatch::try_new_with_options(
             self.schema.clone(),
             columns,
@@ -133,7 +147,7 @@ fn athena_field(field: &Field) -> Result<Field> {
                 field.name()
             ))
         })?;
-    let decoded = field.clone();
+    let decoded = decoded_field(field)?.unwrap_or_else(|| field.clone());
     let metadata: HashMap<String, String> = decoded
         .metadata()
         .iter()
@@ -145,6 +159,65 @@ fn athena_field(field: &Field) -> Result<Field> {
         )))
         .collect();
     Ok(decoded.with_metadata(metadata))
+}
+
+fn decoded_field(field: &Field) -> Result<Option<Field>> {
+    if field.metadata().get(EXTENSION_NAME_KEY).map(String::as_str) == Some(BOOL8) {
+        let storage = match field.data_type() {
+            DataType::Dictionary(_, values) => values.as_ref(),
+            other => other,
+        };
+        if storage != &DataType::Int8 {
+            return Err(schema_error(format!(
+                "field {:?} is tagged {BOOL8} on {:?} storage, not Int8",
+                field.name(),
+                field.data_type()
+            )));
+        }
+        let metadata = field
+            .metadata()
+            .iter()
+            .filter(|(key, _)| !key.starts_with("ARROW:extension:"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        return Ok(Some(
+            field
+                .clone()
+                .with_data_type(DataType::Boolean)
+                .with_metadata(metadata),
+        ));
+    }
+    let children = match field.data_type() {
+        DataType::List(item) => decoded_field(item)?.map(|item| DataType::List(Arc::new(item))),
+        DataType::LargeList(item) => {
+            decoded_field(item)?.map(|item| DataType::LargeList(Arc::new(item)))
+        }
+        DataType::FixedSizeList(item, size) => {
+            decoded_field(item)?.map(|item| DataType::FixedSizeList(Arc::new(item), *size))
+        }
+        DataType::Map(entries, sorted) => {
+            decoded_field(entries)?.map(|entries| DataType::Map(Arc::new(entries), *sorted))
+        }
+        DataType::Struct(members) => {
+            let decoded = members
+                .iter()
+                .map(|member| decoded_field(member))
+                .collect::<Result<Vec<_>>>()?;
+            decoded.iter().any(Option::is_some).then(|| {
+                DataType::Struct(
+                    members
+                        .iter()
+                        .zip(decoded)
+                        .map(|(member, decoded)| {
+                            decoded.map(Arc::new).unwrap_or_else(|| Arc::clone(member))
+                        })
+                        .collect(),
+                )
+            })
+        }
+        _ => None,
+    };
+    Ok(children.map(|data_type| field.clone().with_data_type(data_type)))
 }
 
 fn schema_error(message: String) -> adbc_core::error::Error {
@@ -227,12 +300,13 @@ mod tests {
     use super::*;
     use adbc_core::error::Error as AdbcError;
     use adbc_core::error::{Result, Status};
+    use arrow_array::builder::{Int8Builder, Int16Builder, Int32Builder, ListBuilder, MapBuilder};
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int32Type, TimestampNanosecondType};
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
-        Int32Array, NullArray, RecordBatchOptions, StringArray, TimestampMicrosecondArray,
-        TimestampNanosecondArray,
+        Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray,
+        FixedSizeBinaryArray, Int8Array, Int16Array, Int32Array, NullArray, RecordBatchOptions,
+        StringArray, StructArray, TimestampMicrosecondArray, TimestampNanosecondArray,
     };
     use arrow_ipc::CompressionType;
     use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
@@ -255,8 +329,6 @@ mod tests {
     use tokio::runtime::Runtime;
 
     type OpenedStream = (Runtime, IpcReader<StreamBody>);
-
-    const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 
     fn offline_answer(
         status: u16,
@@ -673,6 +745,56 @@ mod tests {
         open_fixture(athena_duckdb_types_body())
     }
 
+    fn bool8_field(name: &str, storage: DataType) -> Field {
+        Field::new(name, storage, true).with_metadata(HashMap::from([
+            (EXTENSION_NAME_KEY.to_string(), BOOL8.to_string()),
+            ("ARROW:extension:metadata".to_string(), String::new()),
+        ]))
+    }
+
+    fn extension_types_body() -> Result<Bytes> {
+        let aa = Fields::from(vec![Field::new("Aa", DataType::Int32, true)]);
+        let schema = Schema::new(vec![
+            extension_field("c_bool", DataType::Int8, BOOL8, "BOOLEAN"),
+            extension_field("c_false", DataType::Int8, BOOL8, "BOOLEAN"),
+            extension_field("c_bool_null", DataType::Int8, BOOL8, "BOOLEAN"),
+            Field::new("c_hugeint", DataType::FixedSizeBinary(16), true).with_metadata(
+                HashMap::from([
+                    (EXTENSION_NAME_KEY.to_string(), "arrow.opaque".to_string()),
+                    (
+                        "ARROW:extension:metadata".to_string(),
+                        r#"{"type_name":"hugeint","vendor_name":"DuckDB"}"#.to_string(),
+                    ),
+                    (TYPE_DETAILS_KEY.to_string(), "HUGEINT".to_string()),
+                ]),
+            ),
+            field_with_type_details("c_row", DataType::Struct(aa.clone()), "STRUCT(Aa INTEGER)"),
+            field_with_type_details(
+                "c_tstz",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                "TIMESTAMP WITH TIME ZONE",
+            ),
+        ]);
+        let row = StructArray::try_new(aa, vec![Arc::new(Int32Array::from(vec![1]))], None)
+            .map_err(arrow_failure)?;
+        batch_body(
+            &schema,
+            vec![
+                Arc::new(Int8Array::from(vec![Some(1i8)])),
+                Arc::new(Int8Array::from(vec![Some(0i8)])),
+                Arc::new(Int8Array::from(vec![None::<i8>])),
+                Arc::new(FixedSizeBinaryArray::from(vec![&[0u8; 16][..]])),
+                Arc::new(row),
+                Arc::new(TimestampMicrosecondArray::from(vec![0]).with_timezone("UTC")),
+            ],
+        )
+    }
+
+    #[fixture]
+    fn extension_types() -> OpenedStream {
+        open_fixture(extension_types_body())
+    }
+
     mod connect {
         use super::*;
 
@@ -737,6 +859,70 @@ mod tests {
                         eq(
                             "[athena] could not read query result stream schema: field \"c0\" is missing the required ATHENA:type_details metadata"
                         )
+                    )
+                ))
+            );
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::int16(
+            DataType::Int16,
+            Arc::new(Int16Array::from(vec![1i16])) as ArrayRef,
+            "Int16"
+        )]
+        #[case::dictionary(
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int16)),
+            Arc::new(DictionaryArray::<Int32Type>::new(
+                Int32Array::from(vec![0]),
+                Arc::new(Int16Array::from(vec![1i16])),
+            )) as ArrayRef,
+            "Dictionary(Int32, Int16)"
+        )]
+        fn test_fails_a_bool8_tag_on_storage_other_than_int8(
+            #[case] storage: DataType,
+            #[case] column: ArrayRef,
+            #[case] spelled: &str,
+        ) -> Result<()> {
+            let body =
+                single_column_body(extension_field("c0", storage, BOOL8, "BOOLEAN"), column)?;
+
+            let (_rt, reader) = open_offline_body(body);
+
+            assert_that!(
+                reader.err(),
+                some(all!(
+                    field!(&AdbcError.status, eq(Status::IO)),
+                    field!(
+                        AdbcError.message,
+                        eq(&format!(
+                            "[athena] could not read query result stream schema: field \"c0\" is tagged arrow.bool8 on {spelled} storage, not Int8"
+                        ))
+                    )
+                ))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_fails_a_bool8_tag_on_a_list_item_with_storage_other_than_int8() -> Result<()> {
+            let item = Arc::new(bool8_field("item", DataType::Int16));
+            let mut values = ListBuilder::new(Int16Builder::new()).with_field(Arc::clone(&item));
+            values.values().append_value(1);
+            values.append(true);
+            let body = single_column_body(
+                field_with_type_details("c_list", DataType::List(item), "BOOLEAN[]"),
+                Arc::new(values.finish()),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+
+            assert_that!(
+                reader.err(),
+                some(field!(
+                    AdbcError.message,
+                    contains_substring(
+                        "field \"item\" is tagged arrow.bool8 on Int16 storage, not Int8"
                     )
                 ))
             );
@@ -919,6 +1105,208 @@ mod tests {
                 .map(|d| d.keys().values().to_vec())
                 .ok_or_else(|| setup_failure("not a dictionary"))?;
             assert_that!(keys, elements_are![eq(&1), eq(&0)]);
+            Ok(())
+        }
+
+        #[rstest]
+        #[case("c_bool")]
+        #[case("c_false")]
+        #[case("c_bool_null")]
+        fn test_rewrites_a_bool8_column_to_boolean(
+            extension_types: OpenedStream,
+            #[case] name: &str,
+        ) -> Result<()> {
+            let (_rt, reader) = extension_types;
+            let schema = reader.schema();
+
+            let column = field(&schema, name)?;
+            assert_that!(column.data_type(), eq(&DataType::Boolean));
+            assert_that!(
+                column.metadata(),
+                eq(&HashMap::from([(
+                    ATHENA_TYPE_KEY.to_string(),
+                    "BOOLEAN".to_string()
+                )]))
+            );
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_passes_opaque_extension_types_through_with_their_tags(
+            extension_types: OpenedStream,
+        ) -> Result<()> {
+            let (_rt, reader) = extension_types;
+            let schema = reader.schema();
+
+            let hugeint = field(&schema, "c_hugeint")?;
+            assert_that!(hugeint.data_type(), eq(&DataType::FixedSizeBinary(16)));
+            assert_that!(
+                hugeint
+                    .metadata()
+                    .get(EXTENSION_NAME_KEY)
+                    .map(String::as_str),
+                some(eq("arrow.opaque"))
+            );
+            assert_that!(
+                hugeint.metadata().get(ATHENA_TYPE_KEY).map(String::as_str),
+                some(eq("HUGEINT"))
+            );
+            assert_that!(
+                field(&schema, "c_row")?
+                    .metadata()
+                    .get(ATHENA_TYPE_KEY)
+                    .map(String::as_str),
+                some(eq("STRUCT(Aa INTEGER)"))
+            );
+            let tstz = field(&schema, "c_tstz")?;
+            assert_that!(
+                tstz.data_type(),
+                eq(&DataType::Timestamp(
+                    TimeUnit::Microsecond,
+                    Some("UTC".into())
+                ))
+            );
+            assert_that!(
+                tstz.metadata().get(ATHENA_TYPE_KEY).map(String::as_str),
+                some(eq("TIMESTAMP WITH TIME ZONE"))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_decodes_a_bool8_list_item_as_booleans() -> Result<()> {
+            let item = Arc::new(bool8_field("item", DataType::Int8));
+            let mut values = ListBuilder::new(Int8Builder::new()).with_field(Arc::clone(&item));
+            values.values().append_value(1);
+            values.values().append_value(0);
+            values.append(true);
+            let body = single_column_body(
+                field_with_type_details("c_list", DataType::List(item), "BOOLEAN[]"),
+                Arc::new(values.finish()),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+            let mut reader = reader?;
+
+            let schema = reader.schema();
+            let column = field(&schema, "c_list")?;
+            assert_that!(
+                column.data_type(),
+                eq(&DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Boolean,
+                    true
+                ))))
+            );
+            assert_that!(
+                column.metadata(),
+                eq(&HashMap::from([(
+                    ATHENA_TYPE_KEY.to_string(),
+                    "BOOLEAN[]".to_string()
+                )]))
+            );
+            let batch = first_batch(&mut reader)?;
+            let list = batch
+                .column(0)
+                .as_list_opt::<i32>()
+                .ok_or_else(|| setup_failure("not a list"))?;
+            let booleans = list
+                .values()
+                .as_boolean_opt()
+                .ok_or_else(|| setup_failure("the items are not boolean"))?;
+            assert_that!(
+                booleans.iter().collect::<Vec<_>>(),
+                elements_are![some(is_true()), some(is_false())]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_decodes_a_bool8_struct_member_as_booleans() -> Result<()> {
+            let members = Fields::from(vec![
+                Field::new("a", DataType::Int32, true),
+                bool8_field("b", DataType::Int8),
+            ]);
+            let column = StructArray::try_new(
+                members.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![7])),
+                    Arc::new(Int8Array::from(vec![1i8])),
+                ],
+                None,
+            )
+            .map_err(arrow_failure)?;
+            let body = single_column_body(
+                field_with_type_details(
+                    "c_row",
+                    DataType::Struct(members),
+                    "STRUCT(a INTEGER, b BOOLEAN)",
+                ),
+                Arc::new(column),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+            let mut reader = reader?;
+
+            let schema = reader.schema();
+            assert_that!(
+                field(&schema, "c_row")?.data_type(),
+                eq(&DataType::Struct(Fields::from(vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Boolean, true),
+                ])))
+            );
+            let batch = first_batch(&mut reader)?;
+            let row = batch
+                .column(0)
+                .as_struct_opt()
+                .ok_or_else(|| setup_failure("not a struct"))?;
+            let b = row
+                .column(1)
+                .as_boolean_opt()
+                .ok_or_else(|| setup_failure("b is not boolean"))?;
+            assert_that!(b.iter().collect::<Vec<_>>(), elements_are![some(is_true())]);
+            Ok(())
+        }
+
+        #[test]
+        fn test_decodes_a_bool8_map_value_as_booleans() -> Result<()> {
+            let mut values = MapBuilder::new(None, Int32Builder::new(), Int8Builder::new())
+                .with_values_field(bool8_field("values", DataType::Int8));
+            values.keys().append_value(1);
+            values.values().append_value(1);
+            values.keys().append_value(2);
+            values.values().append_value(0);
+            values.append(true).map_err(arrow_failure)?;
+            let map = values.finish();
+            let body = single_column_body(
+                field_with_type_details("c_map", map.data_type().clone(), "MAP(INTEGER, BOOLEAN)"),
+                Arc::new(map),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+            let mut reader = reader?;
+
+            let schema = reader.schema();
+            let DataType::Map(entries, _) = field(&schema, "c_map")?.data_type() else {
+                return Err(setup_failure("c_map is not a map"));
+            };
+            let DataType::Struct(members) = entries.data_type() else {
+                return Err(setup_failure("the entries are not a struct"));
+            };
+            assert_that!(members[1].data_type(), eq(&DataType::Boolean));
+            let batch = first_batch(&mut reader)?;
+            let booleans = batch
+                .column(0)
+                .as_map_opt()
+                .map(|m| m.values().clone())
+                .and_then(|values| {
+                    values
+                        .as_boolean_opt()
+                        .map(|b| b.iter().collect::<Vec<_>>())
+                })
+                .ok_or_else(|| setup_failure("the map values are not boolean"))?;
+            assert_that!(booleans, elements_are![some(is_true()), some(is_false())]);
             Ok(())
         }
     }
@@ -1179,6 +1567,86 @@ mod tests {
                 .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>())
                 .ok_or_else(|| setup_failure("c_ts_ns is not a nanosecond timestamp"))?;
             assert_that!(ns.value(0), eq(1_705_314_030_123_456_789));
+            Ok(())
+        }
+
+        #[rstest]
+        #[case("c_bool", Some(true))]
+        #[case("c_false", Some(false))]
+        #[case("c_bool_null", None)]
+        fn test_decodes_a_bool8_column_as_booleans(
+            extension_types: OpenedStream,
+            #[case] name: &str,
+            #[case] value: Option<bool>,
+        ) -> Result<()> {
+            let (_rt, mut reader) = extension_types;
+
+            let batch = first_batch(&mut reader)?;
+
+            let booleans = batch
+                .column_by_name(name)
+                .and_then(|c| c.as_boolean_opt())
+                .ok_or_else(|| setup_failure(format!("{name} is not boolean")))?;
+            assert_that!(
+                booleans.iter().collect::<Vec<_>>(),
+                elements_are![eq(&value)]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_passes_a_native_boolean_column_through() -> Result<()> {
+            let body = single_column_body(
+                field_with_type_details("c0", DataType::Boolean, "BOOLEAN"),
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+            let mut reader = reader?;
+
+            let schema = reader.schema();
+            assert_that!(schema.field(0).data_type(), eq(&DataType::Boolean));
+            let batch = first_batch(&mut reader)?;
+            let booleans = batch
+                .column(0)
+                .as_boolean_opt()
+                .ok_or_else(|| setup_failure("not boolean"))?;
+            assert_that!(
+                booleans.iter().collect::<Vec<_>>(),
+                elements_are![some(is_true()), some(is_false()), none()]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_decodes_a_dictionary_encoded_bool8_column_as_booleans() -> Result<()> {
+            let body = single_column_body(
+                extension_field(
+                    "c0",
+                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int8)),
+                    BOOL8,
+                    "BOOLEAN",
+                ),
+                Arc::new(DictionaryArray::<Int32Type>::new(
+                    Int32Array::from(vec![Some(1), Some(0), None]),
+                    Arc::new(Int8Array::from(vec![0i8, 1])),
+                )),
+            )?;
+
+            let (_rt, reader) = open_offline_body(body);
+            let mut reader = reader?;
+
+            let schema = reader.schema();
+            assert_that!(schema.field(0).data_type(), eq(&DataType::Boolean));
+            let batch = first_batch(&mut reader)?;
+            let booleans = batch
+                .column(0)
+                .as_boolean_opt()
+                .ok_or_else(|| setup_failure("not boolean"))?;
+            assert_that!(
+                booleans.iter().collect::<Vec<_>>(),
+                elements_are![some(is_true()), some(is_false()), none()]
+            );
             Ok(())
         }
     }
