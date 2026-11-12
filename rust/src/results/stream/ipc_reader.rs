@@ -15,15 +15,13 @@
 use super::ResultStreamClient;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
-use arrow_array::{RecordBatch, RecordBatchOptions, RecordBatchReader};
-use arrow_cast::cast;
+use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_ipc::reader::StreamReader;
-use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, Field, SchemaRef};
 use aws_smithy_types::byte_stream::ByteStream;
 use bytes::Bytes;
 use driverbase::error::ErrorHelper as _;
 use std::io::Read;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
@@ -31,8 +29,6 @@ use tokio_util::sync::CancellationToken;
 type ArrowResult<T> = std::result::Result<T, ArrowError>;
 
 const ATHENA_TYPE_KEY: &str = "ATHENA:type";
-const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
-const BOOL8: &str = "arrow.bool8";
 
 pub(super) struct IpcReader<R: Read> {
     inner: StreamReader<R>,
@@ -45,37 +41,15 @@ impl<R: Read> IpcReader<R> {
         let inner = StreamReader::try_new(reader, None)
             .map_err(|e| recover_driver_error(e).unwrap_or_else(|e| schema_error(e.to_string())))?;
         let schema = inner.schema();
-        let fields = schema
+        schema
             .fields()
             .iter()
-            .map(|field| athena_field(field))
-            .collect::<Result<Vec<Field>>>()?;
-        let rewritten = Schema::new_with_metadata(fields, schema.metadata().clone());
+            .try_for_each(|field| require_athena_type(field))?;
         Ok(Self {
             inner,
-            schema: Arc::new(rewritten),
+            schema,
             finished: false,
         })
-    }
-
-    fn athena_batch(&self, batch: RecordBatch) -> ArrowResult<RecordBatch> {
-        let columns = batch
-            .columns()
-            .iter()
-            .zip(self.schema.fields())
-            .map(|(column, field)| {
-                if column.data_type() == field.data_type() {
-                    Ok(Arc::clone(column))
-                } else {
-                    cast(column, field.data_type())
-                }
-            })
-            .collect::<ArrowResult<Vec<_>>>()?;
-        RecordBatch::try_new_with_options(
-            self.schema.clone(),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-        )
     }
 }
 
@@ -120,8 +94,7 @@ impl<R: Read> Iterator for IpcReader<R> {
             .map_err(|e| match recover_driver_error(e) {
                 Ok(driver) => ArrowError::ExternalError(Box::new(driver)),
                 Err(arrow) => arrow,
-            })
-            .and_then(|batch| self.athena_batch(batch));
+            });
         self.finished = item.is_err();
         Some(item)
     }
@@ -131,11 +104,6 @@ impl<R: Read> RecordBatchReader for IpcReader<R> {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
-}
-
-fn athena_field(field: &Field) -> Result<Field> {
-    require_athena_type(field)?;
-    Ok(decoded_field(field)?.unwrap_or_else(|| field.clone()))
 }
 
 fn require_athena_type(field: &Field) -> Result<()> {
@@ -151,65 +119,6 @@ fn require_athena_type(field: &Field) -> Result<()> {
             field.name()
         )))
     }
-}
-
-fn decoded_field(field: &Field) -> Result<Option<Field>> {
-    if field.metadata().get(EXTENSION_NAME_KEY).map(String::as_str) == Some(BOOL8) {
-        let storage = match field.data_type() {
-            DataType::Dictionary(_, values) => values.as_ref(),
-            other => other,
-        };
-        if storage != &DataType::Int8 {
-            return Err(schema_error(format!(
-                "field {:?} is tagged {BOOL8} on {:?} storage, not Int8",
-                field.name(),
-                field.data_type()
-            )));
-        }
-        let metadata = field
-            .metadata()
-            .iter()
-            .filter(|(key, _)| !key.starts_with("ARROW:extension:"))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        return Ok(Some(
-            field
-                .clone()
-                .with_data_type(DataType::Boolean)
-                .with_metadata(metadata),
-        ));
-    }
-    let children = match field.data_type() {
-        DataType::List(item) => decoded_field(item)?.map(|item| DataType::List(Arc::new(item))),
-        DataType::LargeList(item) => {
-            decoded_field(item)?.map(|item| DataType::LargeList(Arc::new(item)))
-        }
-        DataType::FixedSizeList(item, size) => {
-            decoded_field(item)?.map(|item| DataType::FixedSizeList(Arc::new(item), *size))
-        }
-        DataType::Map(entries, sorted) => {
-            decoded_field(entries)?.map(|entries| DataType::Map(Arc::new(entries), *sorted))
-        }
-        DataType::Struct(members) => {
-            let decoded = members
-                .iter()
-                .map(|member| decoded_field(member))
-                .collect::<Result<Vec<_>>>()?;
-            decoded.iter().any(Option::is_some).then(|| {
-                DataType::Struct(
-                    members
-                        .iter()
-                        .zip(decoded)
-                        .map(|(member, decoded)| {
-                            decoded.map(Arc::new).unwrap_or_else(|| Arc::clone(member))
-                        })
-                        .collect(),
-                )
-            })
-        }
-        _ => None,
-    };
-    Ok(children.map(|data_type| field.clone().with_data_type(data_type)))
 }
 
 fn schema_error(message: String) -> adbc_core::error::Error {
@@ -314,6 +223,8 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use tokio::runtime::Runtime;
+
+    const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 
     type OpenedStream = (Runtime, IpcReader<StreamBody>);
 
@@ -554,7 +465,7 @@ mod tests {
 
     fn extension_types_body() -> Result<Bytes> {
         let schema = Schema::new(vec![
-            extension_field("c_bool", DataType::Int8, BOOL8, "BOOLEAN"),
+            extension_field("c_bool", DataType::Int8, "arrow.bool8", "BOOLEAN"),
             extension_field(
                 "c_hugeint",
                 DataType::FixedSizeBinary(16),
@@ -736,11 +647,13 @@ mod tests {
         }
 
         #[rstest]
-        #[case("c_hugeint", "arrow.opaque", "HUGEINT")]
-        #[case("c_uuid", "arrow.uuid", "UUID")]
-        fn test_keeps_an_extension_column_with_its_tag(
+        #[case("c_bool", DataType::Int8, "arrow.bool8", "BOOLEAN")]
+        #[case("c_hugeint", DataType::FixedSizeBinary(16), "arrow.opaque", "HUGEINT")]
+        #[case("c_uuid", DataType::FixedSizeBinary(16), "arrow.uuid", "UUID")]
+        fn test_keeps_an_extension_column_as_its_tagged_storage(
             extension_types: OpenedStream,
             #[case] name: &str,
+            #[case] storage: DataType,
             #[case] extension: &str,
             #[case] athena_type: &str,
         ) -> Result<()> {
@@ -748,7 +661,7 @@ mod tests {
             let schema = reader.schema();
 
             let column = field(&schema, name)?;
-            assert_that!(column.data_type(), eq(&DataType::FixedSizeBinary(16)));
+            assert_that!(column.data_type(), eq(&storage));
             assert_that!(
                 metadata_value(column, EXTENSION_NAME_KEY),
                 some(eq(extension))
