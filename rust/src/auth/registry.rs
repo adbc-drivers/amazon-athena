@@ -294,25 +294,41 @@ mod tests {
     mod validate_test {
         use super::*;
 
-        #[test]
-        fn test_describes_every_option_problem() {
-            let result = auth_type("access_key").validate(&build_options(&[(PROFILE, "dev")]));
+        #[rstest]
+        #[case::conflicting(
+            "iam",
+            &[(PROFILE, "dev")],
+            "[athena] could not configure credentials: athena.auth.type is \"iam\", which does \
+             not use: athena.auth.profile.name; set athena.auth.type to match the credentials you \
+             provide, or remove the options it does not use"
+        )]
+        #[case::missing(
+            "profile",
+            &[],
+            "[athena] could not configure credentials: athena.auth.type is \"profile\", which \
+             requires: athena.auth.profile.name"
+        )]
+        #[case::conflicting_and_missing(
+            "access_key",
+            &[(PROFILE, "dev")],
+            "[athena] could not configure credentials: athena.auth.type is \"access_key\", which \
+             does not use: athena.auth.profile.name; and requires: \
+             athena.auth.access_key.access_key_id, athena.auth.access_key.secret_access_key; set \
+             athena.auth.type to match the credentials you provide, or remove the options it does \
+             not use"
+        )]
+        fn test_describes_every_option_problem(
+            #[case] name: &str,
+            #[case] set: &[(&str, &str)],
+            #[case] message: &str,
+        ) {
+            let result = auth_type(name).validate(&build_options(set));
 
             assert_that!(
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(
-                        Error.message,
-                        eq(
-                            "[athena] could not configure credentials: athena.auth.type is \
-                            \"access_key\", which does not use: athena.auth.profile.name; \
-                            and requires: athena.auth.access_key.access_key_id, \
-                            athena.auth.access_key.secret_access_key; set athena.auth.type \
-                            to match the credentials you provide, or remove the options it \
-                            does not use"
-                        )
-                    )
+                    field!(Error.message, eq(message))
                 ])
             );
         }

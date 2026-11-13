@@ -144,7 +144,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn test_ignores_credentials_in_the_environment() {
+        async fn test_ignores_credentials_the_loader_finds_in_the_environment() {
             let files = EnvConfigFiles::builder()
                 .with_contents(
                     EnvConfigFileKind::Credentials,

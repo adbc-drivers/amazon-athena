@@ -112,7 +112,9 @@ def test_auth_type_profile_missing_profile(
         "athena.auth.type": "profile",
     }
     with (
-        pytest.raises(adbc_driver_manager.ProgrammingError, match="profile"),
+        pytest.raises(
+            adbc_driver_manager.ProgrammingError, match="athena.auth.profile.name"
+        ),
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
         adbc_driver_manager.AdbcConnection(db),
     ):
