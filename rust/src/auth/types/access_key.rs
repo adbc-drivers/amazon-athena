@@ -56,7 +56,7 @@ mod tests {
     use super::*;
     use crate::auth::test_support::{
         access_key_id, build_base_with_credentials, build_empty_profile_files, build_options,
-        missing_message, resolve_auth_type,
+        requires, resolve_auth_type,
     };
     use adbc_core::error::{Error, Status};
     use googletest::prelude::*;
@@ -97,7 +97,7 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, eq(&missing_message(missing, "access_key")))
+                    field!(Error.message, requires(missing, "access_key"))
                 ])
             );
         }
@@ -146,10 +146,7 @@ mod tests {
                 result.map(|_| ()),
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(
-                        Error.message,
-                        eq(&missing_message(ACCESS_KEY_ID, "access_key"))
-                    )
+                    field!(Error.message, requires(ACCESS_KEY_ID, "access_key"))
                 ])
             );
         }

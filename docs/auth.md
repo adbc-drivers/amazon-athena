@@ -32,9 +32,9 @@ it adds, its build function and its tests. An entry declares:
 
 `create_connection` treats every auth type the same way:
 
-1. Validate the auth options against the selected entry. An option that
-   belongs to another auth type is rejected, naming that option; a missing
-   required option is rejected too.
+1. Validate the auth options against the selected entry. Options that
+   belong to another auth type and required options that are missing are
+   rejected together, in one error that names each of them.
 2. Load the base `SdkConfig` from the `ConfigLoader`: region, endpoint
    settings, HTTP client, the per-connection identity cache, the database's
    profile files, and whatever the entry's `configure_base` adds (for
@@ -79,7 +79,7 @@ still builds the default chain; `access_key` does not use it.
    build function receives the loader's profile files as
    `AuthInputs::profile_files`.
 3. Add the entry to `AUTH_TYPES` in `auth/registry.rs`. Parsing
-   `athena.auth.type`, its "value must be ..." error, and the option conflict
+   `athena.auth.type`, its "value must be one of: ..." error, and the option
    checks come from the table.
 4. Test its own options and build in its module, and any conflict with
    another auth type's options in `auth/registry.rs`.

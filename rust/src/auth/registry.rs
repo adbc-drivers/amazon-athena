@@ -17,11 +17,12 @@ use super::types::access_key::ACCESS_KEY;
 use super::types::iam::IAM;
 use super::types::profile::PROFILE_AUTH;
 use crate::error::ErrorHelper;
-use adbc_core::error::Result;
+use adbc_core::error::{Error, Result};
 use aws_config::{ConfigLoader, SdkConfig};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use driverbase::error::ErrorHelper as _;
+use std::collections::BTreeSet;
 
 pub(crate) const AUTH_TYPE: &str = "athena.auth.type";
 
@@ -56,14 +57,9 @@ pub(in crate::auth) fn required<'a>(
     key: &str,
     auth_type: &str,
 ) -> Result<&'a str> {
-    options.get(key).ok_or_else(|| {
-        ErrorHelper::invalid_argument()
-            .context("configure credentials")
-            .message(format!(
-                "{key} is required when athena.auth.type is {auth_type:?}"
-            ))
-            .to_adbc()
-    })
+    options
+        .get(key)
+        .ok_or_else(|| options_error(auth_type, &[], &[key]))
 }
 
 pub(crate) fn lookup(value: &str) -> Result<&'static AuthType> {
@@ -74,23 +70,40 @@ pub(crate) fn lookup(value: &str) -> Result<&'static AuthType> {
             .copied()
             .find(|auth_type| auth_type.name == value)
             .ok_or_else(|| {
+                let mut names: Vec<String> = AUTH_TYPES
+                    .iter()
+                    .map(|auth_type| format!("{:?}", auth_type.name))
+                    .collect();
+                names.sort();
                 ErrorHelper::invalid_argument()
-                    .context("set athena.auth.type")
-                    .message(format!("value must be {}", quoted_names()))
+                    .context(format!("set {AUTH_TYPE}"))
+                    .message(format!("value must be one of: {}", names.join(", ")))
                     .to_adbc()
             }),
     }
 }
 
-fn quoted_names() -> String {
-    let names: Vec<String> = AUTH_TYPES
-        .iter()
-        .map(|auth_type| format!("{:?}", auth_type.name))
-        .collect();
-    match names.split_last() {
-        Some((last, rest)) => format!("{}, or {last}", rest.join(", ")),
-        None => String::new(),
+fn options_error(auth_type: &str, conflicting: &[&str], missing: &[&str]) -> Error {
+    let mut problems = Vec::new();
+    if !conflicting.is_empty() {
+        problems.push(format!("does not use: {}", conflicting.join(", ")));
     }
+    if !missing.is_empty() {
+        problems.push(format!("requires: {}", missing.join(", ")));
+    }
+    let mut message = format!(
+        "{AUTH_TYPE} is {auth_type:?}, which {}",
+        problems.join("; and ")
+    );
+    if !conflicting.is_empty() {
+        message.push_str(&format!(
+            "; set {AUTH_TYPE} to match the credentials you provide, or remove the options it does not use"
+        ));
+    }
+    ErrorHelper::invalid_argument()
+        .context("configure credentials")
+        .message(message)
+        .to_adbc()
 }
 
 pub(crate) fn is_auth_option(key: &str) -> bool {
@@ -121,26 +134,26 @@ impl AuthType {
         (self.build)(inputs)
     }
 
-    /// Rejects options that belong to another auth type, then options this
-    /// auth type requires but that are not set.
+    /// Rejects options that belong to another auth type and options this auth
+    /// type requires but that are not set, naming all of them in one error.
     pub(crate) fn validate(&self, options: &AuthOptions) -> Result<()> {
-        if let Some(key) =
-            all_option_keys().find(|key| options.get(key).is_some() && !self.allows(key))
-        {
-            return Err(ErrorHelper::invalid_argument()
-                .context("configure credentials")
-                .message(format!(
-                    "{key} conflicts with athena.auth.type={:?}; set \
-                     athena.auth.type to match the credentials you provide, or \
-                     remove the conflicting option",
-                    self.name
-                ))
-                .to_adbc());
+        let conflicting: BTreeSet<&str> = all_option_keys()
+            .filter(|key| options.get(key).is_some() && !self.allows(key))
+            .collect();
+        let missing: BTreeSet<&str> = self
+            .options
+            .iter()
+            .filter(|spec| spec.required && options.get(spec.key).is_none())
+            .map(|spec| spec.key)
+            .collect();
+        if conflicting.is_empty() && missing.is_empty() {
+            return Ok(());
         }
-        for spec in self.options.iter().filter(|spec| spec.required) {
-            required(options, spec.key, self.name)?;
-        }
-        Ok(())
+        Err(options_error(
+            self.name,
+            &Vec::from_iter(conflicting),
+            &Vec::from_iter(missing),
+        ))
     }
 
     fn allows(&self, key: &str) -> bool {
@@ -151,20 +164,12 @@ impl AuthType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::test_support::build_options;
+    use crate::auth::test_support::{build_options, conflicts_with, requires};
     use crate::auth::types::access_key::{ACCESS_KEY_ID, SECRET_ACCESS_KEY, SESSION_TOKEN};
     use crate::auth::types::profile::PROFILE;
     use adbc_core::error::{Error, Status};
     use googletest::prelude::*;
     use rstest::*;
-
-    fn conflict_message(key: &str, name: &str) -> String {
-        format!(
-            "[athena] could not configure credentials: {key} conflicts with \
-             athena.auth.type=\"{name}\"; set athena.auth.type to match the \
-             credentials you provide, or remove the conflicting option"
-        )
-    }
 
     fn auth_type(name: &str) -> &'static AuthType {
         lookup(name).unwrap_or_else(|e| panic!("lookup failed: {e}"))
@@ -172,6 +177,9 @@ mod tests {
 
     mod lookup_test {
         use super::*;
+
+        const UNKNOWN_VALUE_PREFIX: &str =
+            "[athena] could not set athena.auth.type: value must be one of: ";
 
         #[rstest]
         #[case("iam")]
@@ -198,13 +206,7 @@ mod tests {
                 result.map(AuthType::name),
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(
-                        Error.message,
-                        eq(
-                            "[athena] could not set athena.auth.type: value must be \"iam\", \
-                            \"access_key\", or \"profile\""
-                        )
-                    )
+                    field!(Error.message, starts_with(UNKNOWN_VALUE_PREFIX))
                 ])
             );
         }
@@ -217,14 +219,24 @@ mod tests {
                 result.map(AuthType::name),
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(
-                        Error.message,
-                        eq(
-                            "[athena] could not set athena.auth.type: value must be \"iam\", \
-                            \"access_key\", or \"profile\""
-                        )
-                    )
+                    field!(Error.message, starts_with(UNKNOWN_VALUE_PREFIX))
                 ])
+            );
+        }
+
+        #[test]
+        fn test_lists_every_auth_type_sorted() {
+            let result = lookup("not_a_real_auth_type");
+
+            assert_that!(
+                result.map(AuthType::name),
+                err(field!(
+                    Error.message,
+                    eq(
+                        "[athena] could not set athena.auth.type: value must be one of: \
+                        \"access_key\", \"iam\", \"profile\""
+                    )
+                ))
             );
         }
     }
@@ -232,14 +244,12 @@ mod tests {
     mod auth_types {
         use super::*;
 
-        #[test]
+        #[gtest]
         fn test_every_name_looks_up_its_own_auth_type() {
             for auth_type in AUTH_TYPES.iter().copied() {
-                let found = lookup(auth_type.name).unwrap_or_else(|e| panic!("lookup failed: {e}"));
-
-                assert_that!(
-                    std::ptr::eq(found, auth_type),
-                    eq(true),
+                expect_that!(
+                    lookup(auth_type.name).map(|found| std::ptr::eq(found, auth_type)),
+                    ok(eq(&true)),
                     "name {:?}",
                     auth_type.name
                 );
@@ -263,10 +273,10 @@ mod tests {
         use super::*;
 
         #[rstest]
-        #[case("athena.auth.access_key.access_key_id")]
-        #[case("athena.auth.access_key.secret_access_key")]
-        #[case("athena.auth.access_key.session_token")]
-        #[case("athena.auth.profile.name")]
+        #[case(ACCESS_KEY_ID)]
+        #[case(SECRET_ACCESS_KEY)]
+        #[case(SESSION_TOKEN)]
+        #[case(PROFILE)]
         fn test_accepts_a_credential_option(#[case] key: &str) {
             assert_that!(is_auth_option(key), eq(true));
         }
@@ -280,16 +290,39 @@ mod tests {
         }
     }
 
-    mod validate_across_auth_types {
+    mod validate_test {
         use super::*;
+
+        #[test]
+        fn test_describes_every_option_problem() {
+            let result = auth_type("access_key").validate(&build_options(&[(PROFILE, "dev")]));
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        eq(
+                            "[athena] could not configure credentials: athena.auth.type is \
+                            \"access_key\", which does not use: athena.auth.profile.name; \
+                            and requires: athena.auth.access_key.access_key_id, \
+                            athena.auth.access_key.secret_access_key; set athena.auth.type \
+                            to match the credentials you provide, or remove the options it \
+                            does not use"
+                        )
+                    )
+                ])
+            );
+        }
 
         mod when_auth_type_is_iam {
             use super::*;
 
             #[rstest]
-            #[case("athena.auth.access_key.access_key_id", "AKIA")]
-            #[case("athena.auth.access_key.secret_access_key", "secret")]
-            #[case("athena.auth.access_key.session_token", "token")]
+            #[case(ACCESS_KEY_ID, "AKIA")]
+            #[case(SECRET_ACCESS_KEY, "secret")]
+            #[case(SESSION_TOKEN, "token")]
             fn test_does_not_accept_access_keys(#[case] key: &str, #[case] value: &str) {
                 let result = auth_type("iam").validate(&build_options(&[(key, value)]));
 
@@ -297,7 +330,7 @@ mod tests {
                     result,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, eq(&conflict_message(key, "iam")))
+                        field!(Error.message, conflicts_with(key, "iam"))
                     ])
                 );
             }
@@ -310,13 +343,13 @@ mod tests {
                     result,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, eq(&conflict_message(PROFILE, "iam")))
+                        field!(Error.message, conflicts_with(PROFILE, "iam"))
                     ])
                 );
             }
 
             #[test]
-            fn test_reports_access_keys_before_a_profile() {
+            fn test_reports_every_conflicting_option() {
                 let result = auth_type("iam").validate(&build_options(&[
                     (PROFILE, "dev"),
                     (SESSION_TOKEN, "token"),
@@ -326,7 +359,10 @@ mod tests {
                     result,
                     err(field!(
                         Error.message,
-                        eq(&conflict_message(SESSION_TOKEN, "iam"))
+                        all![
+                            conflicts_with(PROFILE, "iam"),
+                            conflicts_with(SESSION_TOKEN, "iam")
+                        ]
                     ))
                 );
             }
@@ -347,20 +383,24 @@ mod tests {
                     result,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, eq(&conflict_message(PROFILE, "access_key")))
+                        field!(Error.message, conflicts_with(PROFILE, "access_key"))
                     ])
                 );
             }
 
             #[test]
-            fn test_reports_a_conflict_before_a_missing_option() {
-                let result = auth_type("access_key").validate(&build_options(&[(PROFILE, "dev")]));
+            fn test_reports_conflicting_and_missing_options_together() {
+                let result = auth_type("access_key")
+                    .validate(&build_options(&[(PROFILE, "dev"), (ACCESS_KEY_ID, "AKIA")]));
 
                 assert_that!(
                     result,
                     err(field!(
                         Error.message,
-                        eq(&conflict_message(PROFILE, "access_key"))
+                        all![
+                            conflicts_with(PROFILE, "access_key"),
+                            requires(SECRET_ACCESS_KEY, "access_key")
+                        ]
                     ))
                 );
             }
@@ -370,9 +410,9 @@ mod tests {
             use super::*;
 
             #[rstest]
-            #[case("athena.auth.access_key.access_key_id", "AKIA")]
-            #[case("athena.auth.access_key.secret_access_key", "secret")]
-            #[case("athena.auth.access_key.session_token", "token")]
+            #[case(ACCESS_KEY_ID, "AKIA")]
+            #[case(SECRET_ACCESS_KEY, "secret")]
+            #[case(SESSION_TOKEN, "token")]
             fn test_does_not_accept_access_keys(#[case] key: &str, #[case] value: &str) {
                 let result = auth_type("profile")
                     .validate(&build_options(&[(key, value), (PROFILE, "dev")]));
@@ -381,7 +421,7 @@ mod tests {
                     result,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, eq(&conflict_message(key, "profile")))
+                        field!(Error.message, conflicts_with(key, "profile"))
                     ])
                 );
             }

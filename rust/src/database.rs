@@ -382,7 +382,8 @@ impl Optionable for AthenaDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::test_support::build_empty_profile_files;
+    use crate::auth::test_support::{build_empty_profile_files, conflicts_with};
+    use crate::auth::types::profile::PROFILE;
     use crate::state::shared_examples::{
         accepts_the_stream_execution_mode_on_athena_duckdb,
         rejects_the_stream_execution_mode_on_engine_v3,
@@ -1196,15 +1197,7 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(
-                        Error.message,
-                        eq(
-                            "[athena] could not configure credentials: athena.auth.profile.name \
-                            conflicts with athena.auth.type=\"access_key\"; set \
-                            athena.auth.type to match the credentials you provide, or remove \
-                            the conflicting option"
-                        )
-                    )
+                    field!(Error.message, conflicts_with(PROFILE, "access_key"))
                 ])
             );
             assert_that!(sent.lock().unwrap().len(), eq(0));

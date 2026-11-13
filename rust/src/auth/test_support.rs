@@ -19,6 +19,7 @@ use aws_config::SdkConfig;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+use googletest::prelude::*;
 
 pub(crate) fn build_base_with_credentials(access_key_id: &str) -> SdkConfig {
     SdkConfig::builder()
@@ -91,8 +92,22 @@ pub(crate) async fn access_key_id(
         .to_string()
 }
 
-pub(crate) fn missing_message(key: &str, name: &str) -> String {
-    format!(
-        "[athena] could not configure credentials: {key} is required when athena.auth.type is \"{name}\""
-    )
+/// Matches a credentials error from `auth_type` that names `key` among the
+/// options it does not use.
+pub(crate) fn conflicts_with(key: &str, auth_type: &str) -> impl for<'a> Matcher<&'a String> {
+    credentials_error(auth_type, "does not use", key)
+}
+
+/// Matches a credentials error from `auth_type` that names `key` among the
+/// options it requires.
+pub(crate) fn requires(key: &str, auth_type: &str) -> impl for<'a> Matcher<&'a String> {
+    credentials_error(auth_type, "requires", key)
+}
+
+fn credentials_error(auth_type: &str, list: &str, key: &str) -> impl for<'a> Matcher<&'a String> {
+    all![
+        starts_with("[athena] could not configure credentials: "),
+        contains_substring(format!("athena.auth.type is \"{auth_type}\"")),
+        contains_regex(format!(r"{list}: [^;]*\b{}\b", key.replace('.', r"\."))),
+    ]
 }

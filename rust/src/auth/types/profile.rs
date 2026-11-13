@@ -54,7 +54,7 @@ fn build_profile(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::test_support::{build_base_with_credentials, build_options, missing_message};
+    use crate::auth::test_support::{build_base_with_credentials, build_options, requires};
     use adbc_core::error::{Error, Status};
     use aws_credential_types::provider::ProvideCredentials;
     use googletest::prelude::*;
@@ -77,7 +77,7 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, eq(&missing_message(PROFILE, "profile")))
+                    field!(Error.message, requires(PROFILE, "profile"))
                 ])
             );
         }
