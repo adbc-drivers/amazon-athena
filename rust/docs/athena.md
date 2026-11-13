@@ -171,11 +171,14 @@ dbapi.connect(
 ### Options Affecting AWS Authentication
 
 ``athena.aws.profile``
-: Type: string. Default: not set (uses the AWS SDK default, e.g. the
-  `AWS_PROFILE` environment variable).
+: Type: string. Default: not set. Required when `athena.auth_type` is
+  `profile`, and rejected with the other auth types.
 
-  AWS credentials profile name to use, overriding the AWS SDK's default
-  profile.
+  AWS shared-config profile name. Credentials come only from this profile:
+  credentials in `AWS_*` environment variables are ignored unless the profile
+  sets `credential_source = Environment`, and a profile that is not defined
+  fails the connection. The profile's region, endpoint and
+  retry settings also apply.
 
 ``athena.aws.access_key_id``
 : Type: string. Default: not set (uses the AWS SDK default credential chain).

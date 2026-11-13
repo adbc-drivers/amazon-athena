@@ -27,6 +27,11 @@
 | `state.rs` | `AthenaState` — shared state cloned from connection into each statement |
 | `batch_reader.rs` | `AthenaBatchReader` (JSON API path) and `SingleBatchReader` |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
+| `auth/registry.rs` | `AuthType` registry: the table of auth types, `lookup`, option validation (see [auth.md](auth.md)) |
+| `auth/types/` | One module per auth type: `iam.rs`, `access_key.rs`, `profile.rs`, each with its entry, any option keys it adds, and its build function |
+| `auth/options.rs` | `AuthOptions`, the auth option values set on the database |
+| `auth/pipeline.rs` | `AuthStage`, the trait every auth stage implements, and `Then`, which chains two stages into a pipeline |
+| `auth/stages/` | One file per stage: `default_chain.rs` (`DefaultChain`), `profile_chain.rs` (`ProfileChain`), `static_keys.rs` (`StaticKeys`) |
 | `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
 | `engine/dialect.rs` | `SqlDialect`, an engine's SQL quoting and schema-only query; `TrinoDialect`, `DuckDbDialect` |
 | `engine/routing.rs` | `ResultRouting`, the result fetchers an engine accepts and the one `auto` selects on it; `TrinoRouting`, `DuckDbRouting` |
@@ -223,6 +228,8 @@ Not supported. `bind`, `bind_stream` and the ADBC ingest options return
 ---
 
 ## 4. Authentication
+
+The auth type registry, how auth types build the credentials provider, and how to add one are described in [auth.md](auth.md). The chain below is what `"iam"` uses; `"profile"` takes credentials only from the named profile, not from this chain (see [auth.md](auth.md#native-auth-types)).
 
 Authentication is delegated entirely to the AWS SDK's standard **credential provider chain** via `aws-config`. This covers all standard AWS authentication methods without custom implementation:
 
@@ -544,7 +551,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 |---|---|---|---|
 | `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
 | `athena.auth_type` | string | `iam` | Credential mode: `iam`, `access_key`, or `profile` |
-| `athena.aws.profile` | string | `default` | AWS credentials profile (used when `athena.auth_type` is `profile`) |
+| `athena.aws.profile` | string | — | AWS credentials profile (required when `athena.auth_type` is `profile`; credentials come only from this profile) |
 | `athena.aws.access_key_id` | string | — | Explicit AWS access key ID (used when `athena.auth_type` is `access_key`) |
 | `athena.aws.secret_access_key` | string | — | Explicit AWS secret access key (used when `athena.auth_type` is `access_key`) |
 | `athena.aws.session_token` | string | — | Explicit session token |

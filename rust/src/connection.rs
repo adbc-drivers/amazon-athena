@@ -95,7 +95,7 @@ fn parse_decimal_params(lower: &str) -> Option<(u8, i8)> {
 }
 
 pub struct AthenaConnection {
-    state: AthenaState,
+    pub(crate) state: AthenaState,
 }
 
 impl AthenaConnection {
