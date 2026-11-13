@@ -247,7 +247,7 @@ ADBC connection options expose:
 - `athena.aws.region` — AWS region (also reads `AWS_DEFAULT_REGION`)
 - `athena.auth.type` — credential resolution mode: `"iam"` (default, uses the standard provider chain), `"access_key"` (explicit static credentials), or `"profile"` (named shared-config profile)
 - `athena.auth.profile.name` — Named profile to use (required when `athena.auth.type` is `"profile"`)
-- `athena.auth.access_key.access_key_id` / `athena.auth.access_key.secret_access_key` / `athena.auth.access_key.session_token` — Explicit credentials (required when `athena.auth.type` is `"access_key"`; not recommended for production)
+- `athena.auth.access_key.access_key_id` / `athena.auth.access_key.secret_access_key` / `athena.auth.access_key.session_token` — Explicit credentials (the key id and secret are required when `athena.auth.type` is `"access_key"`; the session token is optional; not recommended for production)
 
 Required IAM permissions:
 - `athena:StartQueryExecution`

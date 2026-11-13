@@ -108,9 +108,9 @@ A pipeline is a chain of stages built with `then`: `a.then(b)` is a
 `ChainedAuthStages` that runs `a` and hands its output to `b`. The bound on
 `then` makes the compiler reject a stage whose input type does not match the
 previous stage's output, and the first failing stage ends the chain with its
-error. A chain is itself a stage, so chains nest. Each auth type's build function, in its
-module under `auth/types/`, constructs its pipeline from the options and
-runs it.
+error. A chain is itself a stage, so chains nest. Each auth type's build
+function, in its module under `auth/types/`, constructs its pipeline from the
+options and runs it.
 
 Today's auth types are single-stage pipelines. Each stage has its own file
 under `auth/stages/` (`default_chain.rs`, `profile_chain.rs`,

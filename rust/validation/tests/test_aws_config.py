@@ -77,7 +77,9 @@ def test_auth_type_invalid(db_kwargs: dict[str, typing.Any], driver_path: str) -
         "athena.auth.type": "not_a_real_auth_type",
     }
     with (
-        pytest.raises(adbc_driver_manager.ProgrammingError),
+        pytest.raises(
+            adbc_driver_manager.ProgrammingError, match="value must be one of"
+        ),
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params),
     ):
         pass
