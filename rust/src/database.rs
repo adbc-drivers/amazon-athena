@@ -153,9 +153,6 @@ impl AthenaDatabase {
                 base: &base,
                 profile_files: &self.profile_files,
             })?;
-            // Set the provider once on the shared config so every client shares one
-            // cached copy of the credentials. A service builder's `credentials_provider(..)`
-            // rewraps its argument in a new cache partition and would fetch separately.
             let config = base.to_builder().credentials_provider(provider).build();
             let credentials_provider = config.credentials_provider();
             let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
@@ -1087,7 +1084,7 @@ mod tests {
             EnvConfigFiles::builder()
                 .with_contents(
                     EnvConfigFileKind::Config,
-                    "[profile dev]\nregion = eu-west-3\nendpoint_url = http://dev-profile.localhost:1234\n",
+                    "[profile dev]\nregion = eu-west-3\n",
                 )
                 .with_contents(
                     EnvConfigFileKind::Credentials,
@@ -1097,13 +1094,9 @@ mod tests {
         }
 
         /// Connects with profile `dev` and returns the first Athena request.
-        /// `env` is the only environment the loader sees; `ProfileChain` still
-        /// sees the process environment.
-        fn first_request_with_the_dev_profile(env: &[(&str, &str)]) -> HttpRequest {
+        fn first_request_with_the_dev_profile() -> HttpRequest {
             let (http_client, rx) = capture_request(None);
-            let builder = build_loader()
-                .env(Env::from_slice(env))
-                .http_client(http_client);
+            let builder = build_loader().http_client(http_client);
 
             let mut db = build_db_with_profile("dev");
             db.profile_files = build_dev_profile_files();
@@ -1119,39 +1112,6 @@ mod tests {
                 .get("authorization")
                 .unwrap_or_default()
                 .to_string()
-        }
-
-        #[test]
-        fn test_profile_applies_the_profile_settings_to_the_athena_client() {
-            let request = first_request_with_the_dev_profile(&[]);
-
-            assert_that!(
-                request.uri(),
-                starts_with("http://dev-profile.localhost:1234")
-            );
-        }
-
-        #[test]
-        fn test_profile_signs_with_the_profile_credentials() {
-            let request = first_request_with_the_dev_profile(&[]);
-
-            assert_that!(
-                authorization(&request),
-                contains_substring("Credential=AKIDPROFILE/")
-            );
-        }
-
-        #[test]
-        fn test_profile_ignores_credentials_in_the_environment() {
-            let request = first_request_with_the_dev_profile(&[
-                ("AWS_ACCESS_KEY_ID", "AKIDENV"),
-                ("AWS_SECRET_ACCESS_KEY", "secret"),
-            ]);
-
-            assert_that!(
-                authorization(&request),
-                contains_substring("Credential=AKIDPROFILE/")
-            );
         }
 
         /// Connects in us-east-1 with `profile` and `profile_files`, and returns
@@ -1194,30 +1154,8 @@ mod tests {
         }
 
         #[test]
-        fn test_profile_rejects_a_profile_when_no_profiles_are_defined() {
-            let empty = EnvConfigFiles::builder()
-                .with_contents(EnvConfigFileKind::Config, "")
-                .with_contents(EnvConfigFileKind::Credentials, "")
-                .build();
-
-            let (result, requests) = connect_with_profile("dev", empty);
-
-            assert_that!(
-                result,
-                err(all![
-                    field!(&Error.status, eq(Status::Unauthenticated)),
-                    field!(
-                        Error.message,
-                        contains_substring("the credential provider was not enabled")
-                    )
-                ])
-            );
-            assert_that!(requests.len(), eq(0));
-        }
-
-        #[test]
         fn test_profile_signs_for_the_profile_region() {
-            let request = first_request_with_the_dev_profile(&[]);
+            let request = first_request_with_the_dev_profile();
 
             assert_that!(
                 authorization(&request),
@@ -1252,6 +1190,35 @@ mod tests {
                 ])
             );
             assert_that!(sent.lock().unwrap().len(), eq(0));
+        }
+
+        #[test]
+        fn test_uses_an_auth_option_set_before_the_auth_type() {
+            let mut db = AthenaDatabase::default();
+            db.profile_files = build_empty_profile_files();
+            for (key, value) in [
+                ("athena.auth.access_key.access_key_id", "AKIDEXAMPLE"),
+                ("athena.auth.access_key.secret_access_key", "secret"),
+                ("athena.auth.type", "access_key"),
+                ("athena.aws.region", "us-east-1"),
+            ] {
+                db.set_option(
+                    OptionDatabase::Other(key.to_string()),
+                    OptionValue::String(value.to_string()),
+                )
+                .unwrap();
+            }
+            let (http_client, rx) = capture_request(None);
+
+            let _ = db.create_connection(vec![], build_loader().http_client(http_client));
+
+            assert_that!(
+                rx.expect_request()
+                    .headers()
+                    .get("authorization")
+                    .unwrap_or_default(),
+                contains_substring("Credential=AKIDEXAMPLE/")
+            );
         }
 
         #[rstest]

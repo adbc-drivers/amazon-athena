@@ -114,6 +114,7 @@ mod tests {
     mod build {
         use super::*;
         use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+        use aws_types::os_shim_internal::{Env, Fs};
 
         #[tokio::test]
         async fn test_resolves_the_profile_named_by_the_option() {
@@ -129,6 +130,40 @@ mod tests {
             let creds = PROFILE_AUTH
                 .build(AuthInputs {
                     options: &build_options(&[(PROFILE, "dev")]),
+                    base: &base,
+                    profile_files: &files,
+                })
+                .unwrap_or_else(|e| panic!("build failed: {e}"))
+                .provide_credentials()
+                .await;
+
+            assert_that!(
+                creds.map(|c| c.access_key_id().to_string()),
+                ok(eq("AKIDDEV"))
+            );
+        }
+
+        #[tokio::test]
+        async fn test_ignores_credentials_in_the_environment() {
+            let files = EnvConfigFiles::builder()
+                .with_contents(
+                    EnvConfigFileKind::Credentials,
+                    "[dev]\naws_access_key_id = AKIDDEV\naws_secret_access_key = secret\n",
+                )
+                .build();
+            let options = build_options(&[(PROFILE, "dev")]);
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .env(Env::from_slice(&[
+                    ("AWS_ACCESS_KEY_ID", "AKIDENV"),
+                    ("AWS_SECRET_ACCESS_KEY", "secret"),
+                ]))
+                .fs(Fs::from_slice(&[]))
+                .profile_files(files.clone());
+            let base = PROFILE_AUTH.configure_base(builder, &options).load().await;
+
+            let creds = PROFILE_AUTH
+                .build(AuthInputs {
+                    options: &options,
                     base: &base,
                     profile_files: &files,
                 })

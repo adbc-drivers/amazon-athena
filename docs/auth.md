@@ -74,10 +74,10 @@ still builds the default chain; `access_key` does not use it.
 1. Add each stage it needs as its own file under `auth/stages/` and declare
    it in `stages/mod.rs`, or reuse existing ones.
 2. Add a module under `auth/types/`, declared in `types/mod.rs`, with the
-   entry's static `AuthType`: name, options (under `athena.auth.<name>.`), a `configure_base` function, and a build function that runs a
-   pipeline of those stages and returns a `SharedCredentialsProvider`. The
-   build function receives the loader's profile files as
-   `AuthInputs::profile_files`.
+   entry's static `AuthType`: name, options (under `athena.auth.<name>.`), a
+   `configure_base` function, and a build function that runs a pipeline of
+   those stages and returns a `SharedCredentialsProvider`. The build function
+   receives the loader's profile files as `AuthInputs::profile_files`.
 3. Add the entry to `AUTH_TYPES` in `auth/registry.rs`. Parsing
    `athena.auth.type`, its "value must be one of: ..." error, and the option
    checks come from the table.
@@ -94,7 +94,7 @@ credential. It is a struct that implements `AuthStage<In>`
 pub(crate) trait AuthStage<In> {
     type Out;
     fn run(&self, input: In) -> Result<Self::Out>;
-    fn then<B: AuthStage<Self::Out>>(self, next: B) -> Then<Self, B>
+    fn then<B: AuthStage<Self::Out>>(self, next: B) -> ChainedAuthStages<Self, B>
     where
         Self: Sized;
 }
@@ -104,11 +104,11 @@ A stage holds its own configuration, filled from the auth options when the
 pipeline is built; reading options is not a stage. Its input is only the
 previous stage's output, or `()` for a first stage.
 
-A pipeline is a chain of stages built with `then`: `a.then(b)` is a `Then`
-that runs `a` and hands its output to `b`. The bound on `then` makes the
-compiler reject a stage whose input type does not match the previous stage's
-output, and the first failing stage ends the chain with its error. A chain
-is itself a stage, so chains nest. Each auth type's build function, in its
+A pipeline is a chain of stages built with `then`: `a.then(b)` is a
+`ChainedAuthStages` that runs `a` and hands its output to `b`. The bound on
+`then` makes the compiler reject a stage whose input type does not match the
+previous stage's output, and the first failing stage ends the chain with its
+error. A chain is itself a stage, so chains nest. Each auth type's build function, in its
 module under `auth/types/`, constructs its pipeline from the options and
 runs it.
 
