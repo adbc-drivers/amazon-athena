@@ -19,6 +19,7 @@ dependencies = [
  "adbc_core",
  "adbc_ffi",
  "arrow-array",
+ "arrow-ipc",
  "arrow-schema",
  "async-trait",
  "aws-config",
@@ -313,6 +314,7 @@ dependencies = [
  "arrow-select",
  "flatbuffers",
  "lz4_flex",
+ "zstd",
 ]
 
 [[package]]
