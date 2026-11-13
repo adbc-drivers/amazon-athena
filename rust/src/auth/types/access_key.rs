@@ -28,14 +28,17 @@ pub(in crate::auth) static ACCESS_KEY: AuthType = AuthType {
         OptionSpec {
             key: ACCESS_KEY_ID,
             required: true,
+            sensitive: false,
         },
         OptionSpec {
             key: SECRET_ACCESS_KEY,
             required: true,
+            sensitive: true,
         },
         OptionSpec {
             key: SESSION_TOKEN,
             required: false,
+            sensitive: true,
         },
     ],
     configure_base: unchanged_base,

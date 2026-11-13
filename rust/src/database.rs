@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::auth::options::AuthOptions;
-use crate::auth::registry::{self, AUTH_TYPE, AuthInputs, AuthType, is_auth_option};
+use crate::auth::registry::{self, AUTH_TYPE, AuthInputs, AuthType};
 use crate::connection::AthenaConnection;
 use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
@@ -311,7 +311,7 @@ impl Optionable for AthenaDatabase {
                 self.auth_type = registry::lookup(v)?;
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if is_auth_option(k) => {
+            (OptionDatabase::Other(k), _) if registry::find_option(k).is_some() => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.auth_options.set(k, v);
                 Ok(())
@@ -357,6 +357,11 @@ impl Optionable for AthenaDatabase {
                     .clone()
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
                 AUTH_TYPE => Ok(self.auth_type.name().to_string()),
+                k if registry::find_option(k).is_some_and(|spec| !spec.is_sensitive()) => self
+                    .auth_options
+                    .get(k)
+                    .map(str::to_string)
+                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
                 _ => self
                     .connection_configuration
                     .try_get_option(k)
@@ -577,11 +582,45 @@ mod tests {
         }
 
         #[rstest]
-        #[case("athena.auth.access_key.access_key_id")]
+        #[case("athena.auth.access_key.access_key_id", "AKIDEXAMPLE")]
+        #[case("athena.auth.profile.name", "dev")]
+        fn test_returns_a_non_sensitive_auth_option(#[case] key: &str, #[case] value: &str) {
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String(value.to_string()),
+            )
+            .unwrap();
+
+            let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
+
+            assert_that!(result, ok(eq(value)));
+        }
+
+        #[test]
+        fn test_does_not_return_an_unset_auth_option() {
+            let db = AthenaDatabase::default();
+
+            let result = db.get_option_string(OptionDatabase::Other(
+                "athena.auth.profile.name".to_string(),
+            ));
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::NotFound)),
+                    field!(
+                        Error.message,
+                        contains_substring("athena.auth.profile.name")
+                    )
+                ])
+            );
+        }
+
+        #[rstest]
         #[case("athena.auth.access_key.secret_access_key")]
         #[case("athena.auth.access_key.session_token")]
-        #[case("athena.auth.profile.name")]
-        fn test_does_not_return_a_credential_option(#[case] key: &str) {
+        fn test_does_not_return_a_sensitive_option(#[case] key: &str) {
             let mut db = AthenaDatabase::default();
             db.set_option(
                 OptionDatabase::Other(key.to_string()),
@@ -595,10 +634,7 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::NotFound)),
-                    field!(
-                        Error.message,
-                        eq(&format!("[athena] unknown option Other(\"{key}\")"))
-                    ),
+                    field!(Error.message, contains_substring(key)),
                     field!(Error.message, not(contains_substring("SECRETVALUE")))
                 ])
             );

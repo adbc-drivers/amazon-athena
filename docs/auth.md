@@ -25,7 +25,8 @@ lives in `auth/registry.rs`; each entry lives in its own module under
 it adds, its build function and its tests. An entry declares:
 
 - its name (`lookup` ignores ASCII case and maps an empty value to `iam`),
-- the options it accepts, and which of them are required,
+- the options it accepts, which of them are required, and which are
+  sensitive (`get_option` returns the others once they are set),
 - a `configure_base` function, which adjusts the `ConfigLoader` before the
   base config is loaded (`unchanged_base` when there is nothing to adjust),
 - a build function, which runs the auth type's pipeline.
@@ -73,8 +74,7 @@ still builds the default chain; `access_key` does not use it.
 1. Add each stage it needs as its own file under `auth/stages/` and declare
    it in `stages/mod.rs`, or reuse existing ones.
 2. Add a module under `auth/types/`, declared in `types/mod.rs`, with the
-   entry's static `AuthType`: name, options (`athena.auth.*` for new
-   options), a `configure_base` function, and a build function that runs a
+   entry's static `AuthType`: name, options (under `athena.auth.<name>.`), a `configure_base` function, and a build function that runs a
    pipeline of those stages and returns a `SharedCredentialsProvider`. The
    build function receives the loader's profile files as
    `AuthInputs::profile_files`.

@@ -36,6 +36,7 @@ pub(crate) struct AuthType {
 pub(crate) struct OptionSpec {
     pub(in crate::auth) key: &'static str,
     pub(in crate::auth) required: bool,
+    pub(in crate::auth) sensitive: bool,
 }
 
 pub(crate) struct AuthInputs<'a> {
@@ -106,15 +107,18 @@ fn options_error(auth_type: &str, conflicting: &[&str], missing: &[&str]) -> Err
         .to_adbc()
 }
 
-pub(crate) fn is_auth_option(key: &str) -> bool {
-    all_option_keys().any(|k| k == key)
+pub(crate) fn find_option(key: &str) -> Option<&'static OptionSpec> {
+    all_options().find(|spec| spec.key == key)
 }
 
-fn all_option_keys() -> impl Iterator<Item = &'static str> {
-    AUTH_TYPES
-        .iter()
-        .flat_map(|auth_type| auth_type.options)
-        .map(|spec| spec.key)
+fn all_options() -> impl Iterator<Item = &'static OptionSpec> {
+    AUTH_TYPES.iter().flat_map(|auth_type| auth_type.options)
+}
+
+impl OptionSpec {
+    pub(crate) fn is_sensitive(&self) -> bool {
+        self.sensitive
+    }
 }
 
 impl AuthType {
@@ -137,7 +141,8 @@ impl AuthType {
     /// Rejects options that belong to another auth type and options this auth
     /// type requires but that are not set, naming all of them in one error.
     pub(crate) fn validate(&self, options: &AuthOptions) -> Result<()> {
-        let conflicting: BTreeSet<&str> = all_option_keys()
+        let conflicting: BTreeSet<&str> = all_options()
+            .map(|spec| spec.key)
             .filter(|key| options.get(key).is_some() && !self.allows(key))
             .collect();
         let missing: BTreeSet<&str> = self
@@ -265,7 +270,7 @@ mod tests {
         }
     }
 
-    mod is_auth_option_test {
+    mod find_option_test {
         use super::*;
 
         #[rstest]
@@ -273,16 +278,16 @@ mod tests {
         #[case(SECRET_ACCESS_KEY)]
         #[case(SESSION_TOKEN)]
         #[case(PROFILE)]
-        fn test_accepts_a_credential_option(#[case] key: &str) {
-            assert_that!(is_auth_option(key), eq(true));
+        fn test_finds_a_credential_option(#[case] key: &str) {
+            assert_that!(find_option(key).map(|spec| spec.key), some(eq(key)));
         }
 
         #[rstest]
         #[case("athena.auth.type")]
         #[case("athena.aws.region")]
         #[case("athena.aws.athena_endpoint")]
-        fn test_rejects_a_general_option(#[case] key: &str) {
-            assert_that!(is_auth_option(key), eq(false));
+        fn test_does_not_find_a_general_option(#[case] key: &str) {
+            assert_that!(find_option(key).map(|spec| spec.key), none());
         }
     }
 

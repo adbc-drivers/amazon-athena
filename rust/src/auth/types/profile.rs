@@ -27,6 +27,7 @@ pub(in crate::auth) static PROFILE_AUTH: AuthType = AuthType {
     options: &[OptionSpec {
         key: PROFILE,
         required: true,
+        sensitive: false,
     }],
     configure_base: configure_profile_base,
     build: build_profile,
