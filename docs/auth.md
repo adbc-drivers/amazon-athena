@@ -24,7 +24,7 @@ lives in `auth/registry.rs`; each entry lives in its own module under
 `auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`) with any option keys
 it adds, its build function and its tests. An entry declares:
 
-- its name (`lookup` also maps an empty value to `iam`),
+- its name (`lookup` ignores ASCII case and maps an empty value to `iam`),
 - the options it accepts, and which of them are required,
 - a `configure_base` function, which adjusts the `ConfigLoader` before the
   base config is loaded (`unchanged_base` when there is nothing to adjust),

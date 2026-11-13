@@ -561,6 +561,21 @@ mod tests {
             assert_that!(result, ok(eq("iam")));
         }
 
+        #[test]
+        fn test_returns_the_auth_type_name_whatever_case_was_set() {
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other("athena.auth.type".to_string()),
+                OptionValue::String("PROFILE".to_string()),
+            )
+            .unwrap();
+
+            let result =
+                db.get_option_string(OptionDatabase::Other("athena.auth.type".to_string()));
+
+            assert_that!(result, ok(eq("profile")));
+        }
+
         #[rstest]
         #[case("athena.auth.access_key.access_key_id")]
         #[case("athena.auth.access_key.secret_access_key")]

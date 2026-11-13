@@ -175,7 +175,7 @@ dbapi.connect(
 
   How the driver gets AWS credentials: `iam` (the AWS SDK default credential
   chain), `access_key` (the keys in `athena.auth.access_key.*`) or `profile`
-  (the shared-config profile in `athena.auth.profile.name`).
+  (the shared-config profile in `athena.auth.profile.name`). Case-insensitive.
   Each auth type reads only the options under `athena.auth.<type>.`; setting
   an option of another auth type fails the connection.
 

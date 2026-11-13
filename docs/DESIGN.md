@@ -98,7 +98,7 @@ handling for the options shared by database, connection and statement; each
 |---|---|---|
 | `athena.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
-| `athena.auth.type` | database only | Credential resolution: `"iam"` (default), `"access_key"`, or `"profile"` |
+| `athena.auth.type` | database only | Credential resolution: `"iam"` (default), `"access_key"`, or `"profile"`; case-insensitive |
 | `athena.auth.profile.name` | database only | Named credentials profile (required when `athena.auth.type` is `"profile"`) |
 | `athena.auth.access_key.access_key_id` | database only | Explicit access key (required when `athena.auth.type` is `"access_key"`) |
 | `athena.auth.access_key.secret_access_key` | database only | Explicit secret key (required when `athena.auth.type` is `"access_key"`) |

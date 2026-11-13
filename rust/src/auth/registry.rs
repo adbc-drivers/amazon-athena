@@ -68,7 +68,7 @@ pub(crate) fn lookup(value: &str) -> Result<&'static AuthType> {
         _ => AUTH_TYPES
             .iter()
             .copied()
-            .find(|auth_type| auth_type.name == value)
+            .find(|auth_type| auth_type.name.eq_ignore_ascii_case(value))
             .ok_or_else(|| {
                 let mut names: Vec<String> = AUTH_TYPES
                     .iter()
@@ -198,17 +198,13 @@ mod tests {
             assert_that!(result.map(AuthType::name), ok(eq(&"iam")));
         }
 
-        #[test]
-        fn test_is_case_sensitive() {
-            let result = lookup("IAM");
+        #[rstest]
+        #[case("IAM", "iam")]
+        #[case("Access_Key", "access_key")]
+        fn test_ignores_case(#[case] value: &str, #[case] name: &str) {
+            let result = lookup(value);
 
-            assert_that!(
-                result.map(AuthType::name),
-                err(all![
-                    field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, starts_with(UNKNOWN_VALUE_PREFIX))
-                ])
-            );
+            assert_that!(result.map(AuthType::name), ok(eq(&name)));
         }
 
         #[test]
