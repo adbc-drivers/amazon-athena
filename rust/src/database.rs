@@ -980,10 +980,10 @@ mod tests {
             let builder = build_loader()
                 .env(Env::from_slice(&[
                     ("AWS_PROFILE", "dev"),
-                    ("HOME", "/home/u"),
+                    ("AWS_SHARED_CREDENTIALS_FILE", "/fake/credentials"),
                 ]))
                 .fs(Fs::from_slice(&[(
-                    "/home/u/.aws/credentials",
+                    "/fake/credentials",
                     "[default]\naws_access_key_id = AKIDDEFAULT\naws_secret_access_key = secret\n\
                      [dev]\naws_access_key_id = AKIDNAMED\naws_secret_access_key = secret\n",
                 )]))
