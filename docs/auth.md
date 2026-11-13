@@ -18,7 +18,7 @@ Authentication lives in `rust/src/auth/`. Everything there is crate-private.
 
 ## One surface for every auth type
 
-Each `athena.auth_type` value is one entry in the registry. The registry's
+Each `athena.auth.type` value is one entry in the registry. The registry's
 shared machinery (`AuthType`, `AUTH_TYPES`, `lookup`, option validation)
 lives in `auth/registry.rs`; each entry lives in its own module under
 `auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`) with any option keys
@@ -79,7 +79,7 @@ still builds the default chain; `access_key` does not use it.
    build function receives the loader's profile files as
    `AuthInputs::profile_files`.
 3. Add the entry to `AUTH_TYPES` in `auth/registry.rs`. Parsing
-   `athena.auth_type`, its "value must be ..." error, and the option conflict
+   `athena.auth.type`, its "value must be ..." error, and the option conflict
    checks come from the table.
 4. Test its own options and build in its module, and any conflict with
    another auth type's options in `auth/registry.rs`.

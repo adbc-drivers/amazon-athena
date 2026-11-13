@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::auth::options::AuthOptions;
-use crate::auth::registry::{self, AuthInputs, AuthType, is_auth_option};
+use crate::auth::registry::{self, AUTH_TYPE, AuthInputs, AuthType, is_auth_option};
 use crate::connection::AthenaConnection;
 use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
@@ -306,7 +306,7 @@ impl Optionable for AthenaDatabase {
                 self.glue_endpoint = Some(validate_endpoint("Glue", &key, &value)?);
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.auth_type" => {
+            (OptionDatabase::Other(k), _) if k.as_str() == AUTH_TYPE => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.auth_type = registry::lookup(v)?;
                 Ok(())
@@ -356,7 +356,7 @@ impl Optionable for AthenaDatabase {
                     .glue_endpoint
                     .clone()
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
-                "athena.auth_type" => Ok(self.auth_type.name().to_string()),
+                AUTH_TYPE => Ok(self.auth_type.name().to_string()),
                 _ => self
                     .connection_configuration
                     .try_get_option(k)
@@ -421,9 +421,9 @@ mod tests {
         db.profile_files = build_empty_profile_files();
         for (key, value) in [
             ("athena.aws.region", "us-east-1"),
-            ("athena.auth_type", "access_key"),
-            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
-            ("athena.aws.secret_access_key", "secret"),
+            ("athena.auth.type", "access_key"),
+            ("athena.auth.access_key.access_key_id", "AKIDEXAMPLE"),
+            ("athena.auth.access_key.secret_access_key", "secret"),
         ] {
             db.set_option(
                 OptionDatabase::Other(key.to_string()),
@@ -514,7 +514,7 @@ mod tests {
         #[case("athena.work_group", "my_work_group")]
         #[case("athena.catalog", "my_catalog")]
         #[case("athena.schema", "my_schema")]
-        #[case("athena.auth_type", "profile")]
+        #[case("athena.auth.type", "profile")]
         #[case("athena.output_location", "s3://bucket/prefix/")]
         fn test_can_get_a_set_option(#[case] key: &str, #[case] value: &str) {
             let mut db = AthenaDatabase::default();
@@ -536,7 +536,7 @@ mod tests {
         #[rstest]
         #[case("athena.statement.read_batch_rows", "16384")]
         #[case("athena.work_group", "primary")]
-        #[case("athena.auth_type", "iam")]
+        #[case("athena.auth.type", "iam")]
         fn test_returns_the_default(#[case] key: &str, #[case] expected: &str) {
             let db = AthenaDatabase::default();
 
@@ -549,22 +549,22 @@ mod tests {
         fn test_returns_iam_for_an_empty_auth_type() {
             let mut db = AthenaDatabase::default();
             db.set_option(
-                OptionDatabase::Other("athena.auth_type".to_string()),
+                OptionDatabase::Other("athena.auth.type".to_string()),
                 OptionValue::String(String::new()),
             )
             .unwrap();
 
             let result =
-                db.get_option_string(OptionDatabase::Other("athena.auth_type".to_string()));
+                db.get_option_string(OptionDatabase::Other("athena.auth.type".to_string()));
 
             assert_that!(result, ok(eq("iam")));
         }
 
         #[rstest]
-        #[case("athena.aws.access_key_id")]
-        #[case("athena.aws.secret_access_key")]
-        #[case("athena.aws.session_token")]
-        #[case("athena.aws.profile")]
+        #[case("athena.auth.access_key.access_key_id")]
+        #[case("athena.auth.access_key.secret_access_key")]
+        #[case("athena.auth.access_key.session_token")]
+        #[case("athena.auth.profile.name")]
         fn test_does_not_return_a_credential_option(#[case] key: &str) {
             let mut db = AthenaDatabase::default();
             db.set_option(
@@ -1019,8 +1019,8 @@ mod tests {
         fn build_db_with_profile(profile: &str) -> AthenaDatabase {
             let mut db = AthenaDatabase::default();
             for (key, value) in [
-                ("athena.auth_type", "profile"),
-                ("athena.aws.profile", profile),
+                ("athena.auth.type", "profile"),
+                ("athena.auth.profile.name", profile),
             ] {
                 db.set_option(
                     OptionDatabase::Other(key.to_string()),
@@ -1182,7 +1182,7 @@ mod tests {
         fn test_rejects_an_option_of_another_auth_type(mut configured_db: AthenaDatabase) {
             configured_db
                 .set_option(
-                    OptionDatabase::Other("athena.aws.profile".to_string()),
+                    OptionDatabase::Other("athena.auth.profile.name".to_string()),
                     OptionValue::String("dev".to_string()),
                 )
                 .unwrap();
@@ -1199,9 +1199,9 @@ mod tests {
                     field!(
                         Error.message,
                         eq(
-                            "[athena] could not configure credentials: athena.aws.profile \
-                            conflicts with athena.auth_type=\"access_key\"; set \
-                            athena.auth_type to match the credentials you provide, or remove \
+                            "[athena] could not configure credentials: athena.auth.profile.name \
+                            conflicts with athena.auth.type=\"access_key\"; set \
+                            athena.auth.type to match the credentials you provide, or remove \
                             the conflicting option"
                         )
                     )

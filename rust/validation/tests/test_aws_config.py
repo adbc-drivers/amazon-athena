@@ -52,9 +52,9 @@ def test_access_key(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     """Specifying invalid credentials should fail to connect."""
     params = {
         **db_kwargs,
-        "athena.auth_type": "access_key",
-        "athena.aws.access_key_id": "invalid_access_key",
-        "athena.aws.secret_access_key": "invalid_secret_key",
+        "athena.auth.type": "access_key",
+        "athena.auth.access_key.access_key_id": "invalid_access_key",
+        "athena.auth.access_key.secret_access_key": "invalid_secret_key",
         "athena.aws.region": "us-east-1",
     }
     with (
@@ -71,10 +71,10 @@ def test_access_key(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
 
 @pytest.mark.feature(group="Authentication", name="Reject unknown auth type")
 def test_auth_type_invalid(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
-    """An unknown athena.auth_type value should be rejected."""
+    """An unknown athena.auth.type value should be rejected."""
     params = {
         **db_kwargs,
-        "athena.auth_type": "not_a_real_auth_type",
+        "athena.auth.type": "not_a_real_auth_type",
     }
     with (
         pytest.raises(adbc_driver_manager.ProgrammingError),
@@ -92,7 +92,7 @@ def test_auth_type_access_key_missing_credentials(
     """access_key auth without access_key_id/secret_access_key should error."""
     params = {
         **db_kwargs,
-        "athena.auth_type": "access_key",
+        "athena.auth.type": "access_key",
     }
     with (
         pytest.raises(adbc_driver_manager.ProgrammingError, match="access_key_id"),
@@ -106,10 +106,10 @@ def test_auth_type_access_key_missing_credentials(
 def test_auth_type_profile_missing_profile(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """profile auth without athena.aws.profile should error."""
+    """profile auth without athena.auth.profile.name should error."""
     params = {
         **db_kwargs,
-        "athena.auth_type": "profile",
+        "athena.auth.type": "profile",
     }
     with (
         pytest.raises(adbc_driver_manager.ProgrammingError, match="profile"),

@@ -93,6 +93,6 @@ pub(crate) async fn access_key_id(
 
 pub(crate) fn missing_message(key: &str, name: &str) -> String {
     format!(
-        "[athena] could not configure credentials: {key} is required when athena.auth_type is \"{name}\""
+        "[athena] could not configure credentials: {key} is required when athena.auth.type is \"{name}\""
     )
 }

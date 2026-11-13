@@ -170,8 +170,17 @@ dbapi.connect(
 
 ### Options Affecting AWS Authentication
 
-``athena.aws.profile``
-: Type: string. Default: not set. Required when `athena.auth_type` is
+``athena.auth.type``
+: Type: string. Default: `iam`.
+
+  How the driver gets AWS credentials: `iam` (the AWS SDK default credential
+  chain), `access_key` (the keys in `athena.auth.access_key.*`) or `profile`
+  (the shared-config profile in `athena.auth.profile.name`).
+  Each auth type reads only the options under `athena.auth.<type>.`; setting
+  an option of another auth type fails the connection.
+
+``athena.auth.profile.name``
+: Type: string. Default: not set. Required when `athena.auth.type` is
   `profile`, and rejected with the other auth types.
 
   AWS shared-config profile name. Credentials come only from this profile:
@@ -180,24 +189,23 @@ dbapi.connect(
   fails the connection. The profile's region, endpoint and
   retry settings also apply.
 
-``athena.aws.access_key_id``
-: Type: string. Default: not set (uses the AWS SDK default credential chain).
+``athena.auth.access_key.access_key_id``
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `access_key`.
 
-  AWS access key ID, overriding the AWS SDK's default credential resolution.
-  Must be set together with `athena.aws.secret_access_key`.
+  AWS access key ID.
 
-``athena.aws.secret_access_key``
-: Type: string. Default: not set (uses the AWS SDK default credential chain).
+``athena.auth.access_key.secret_access_key``
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `access_key`.
 
-  AWS secret access key, overriding the AWS SDK's default credential
-  resolution. Must be set together with `athena.aws.access_key_id`.
+  AWS secret access key.
 
-``athena.aws.session_token``
+``athena.auth.access_key.session_token``
 : Type: string. Default: not set.
 
-  AWS session token for temporary credentials, overriding the AWS SDK default.
-  Used in conjunction with `athena.aws.access_key_id` and
-  `athena.aws.secret_access_key` when using short-lived credentials.
+  AWS session token, for short-lived credentials. Used when `athena.auth.type`
+  is `access_key`.
 
 ## Compatibility
 

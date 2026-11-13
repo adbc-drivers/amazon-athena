@@ -23,6 +23,8 @@ use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use driverbase::error::ErrorHelper as _;
 
+pub(crate) const AUTH_TYPE: &str = "athena.auth.type";
+
 pub(crate) struct AuthType {
     pub(in crate::auth) name: &'static str,
     pub(in crate::auth) options: &'static [OptionSpec],
@@ -58,7 +60,7 @@ pub(in crate::auth) fn required<'a>(
         ErrorHelper::invalid_argument()
             .context("configure credentials")
             .message(format!(
-                "{key} is required when athena.auth_type is {auth_type:?}"
+                "{key} is required when athena.auth.type is {auth_type:?}"
             ))
             .to_adbc()
     })
@@ -73,7 +75,7 @@ pub(crate) fn lookup(value: &str) -> Result<&'static AuthType> {
             .find(|auth_type| auth_type.name == value)
             .ok_or_else(|| {
                 ErrorHelper::invalid_argument()
-                    .context("set athena.auth_type")
+                    .context("set athena.auth.type")
                     .message(format!("value must be {}", quoted_names()))
                     .to_adbc()
             }),
@@ -128,8 +130,8 @@ impl AuthType {
             return Err(ErrorHelper::invalid_argument()
                 .context("configure credentials")
                 .message(format!(
-                    "{key} conflicts with athena.auth_type={:?}; set \
-                     athena.auth_type to match the credentials you provide, or \
+                    "{key} conflicts with athena.auth.type={:?}; set \
+                     athena.auth.type to match the credentials you provide, or \
                      remove the conflicting option",
                     self.name
                 ))
@@ -159,7 +161,7 @@ mod tests {
     fn conflict_message(key: &str, name: &str) -> String {
         format!(
             "[athena] could not configure credentials: {key} conflicts with \
-             athena.auth_type=\"{name}\"; set athena.auth_type to match the \
+             athena.auth.type=\"{name}\"; set athena.auth.type to match the \
              credentials you provide, or remove the conflicting option"
         )
     }
@@ -199,7 +201,7 @@ mod tests {
                     field!(
                         Error.message,
                         eq(
-                            "[athena] could not set athena.auth_type: value must be \"iam\", \
+                            "[athena] could not set athena.auth.type: value must be \"iam\", \
                             \"access_key\", or \"profile\""
                         )
                     )
@@ -218,7 +220,7 @@ mod tests {
                     field!(
                         Error.message,
                         eq(
-                            "[athena] could not set athena.auth_type: value must be \"iam\", \
+                            "[athena] could not set athena.auth.type: value must be \"iam\", \
                             \"access_key\", or \"profile\""
                         )
                     )
@@ -243,22 +245,34 @@ mod tests {
                 );
             }
         }
+
+        #[gtest]
+        fn test_scopes_every_option_key_to_its_auth_type() {
+            for auth_type in AUTH_TYPES.iter().copied() {
+                for spec in auth_type.options {
+                    expect_that!(
+                        spec.key,
+                        starts_with(format!("athena.auth.{}.", auth_type.name))
+                    );
+                }
+            }
+        }
     }
 
     mod is_auth_option_test {
         use super::*;
 
         #[rstest]
-        #[case("athena.aws.access_key_id")]
-        #[case("athena.aws.secret_access_key")]
-        #[case("athena.aws.session_token")]
-        #[case("athena.aws.profile")]
+        #[case("athena.auth.access_key.access_key_id")]
+        #[case("athena.auth.access_key.secret_access_key")]
+        #[case("athena.auth.access_key.session_token")]
+        #[case("athena.auth.profile.name")]
         fn test_accepts_a_credential_option(#[case] key: &str) {
             assert_that!(is_auth_option(key), eq(true));
         }
 
         #[rstest]
-        #[case("athena.auth_type")]
+        #[case("athena.auth.type")]
         #[case("athena.aws.region")]
         #[case("athena.aws.athena_endpoint")]
         fn test_rejects_a_general_option(#[case] key: &str) {
@@ -273,9 +287,9 @@ mod tests {
             use super::*;
 
             #[rstest]
-            #[case("athena.aws.access_key_id", "AKIA")]
-            #[case("athena.aws.secret_access_key", "secret")]
-            #[case("athena.aws.session_token", "token")]
+            #[case("athena.auth.access_key.access_key_id", "AKIA")]
+            #[case("athena.auth.access_key.secret_access_key", "secret")]
+            #[case("athena.auth.access_key.session_token", "token")]
             fn test_does_not_accept_access_keys(#[case] key: &str, #[case] value: &str) {
                 let result = auth_type("iam").validate(&build_options(&[(key, value)]));
 
@@ -356,9 +370,9 @@ mod tests {
             use super::*;
 
             #[rstest]
-            #[case("athena.aws.access_key_id", "AKIA")]
-            #[case("athena.aws.secret_access_key", "secret")]
-            #[case("athena.aws.session_token", "token")]
+            #[case("athena.auth.access_key.access_key_id", "AKIA")]
+            #[case("athena.auth.access_key.secret_access_key", "secret")]
+            #[case("athena.auth.access_key.session_token", "token")]
             fn test_does_not_accept_access_keys(#[case] key: &str, #[case] value: &str) {
                 let result = auth_type("profile")
                     .validate(&build_options(&[(key, value), (PROFILE, "dev")]));

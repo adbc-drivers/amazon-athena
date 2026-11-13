@@ -18,9 +18,9 @@ use crate::auth::stages::static_keys::StaticKeys;
 use adbc_core::error::Result;
 use aws_credential_types::provider::SharedCredentialsProvider;
 
-pub(in crate::auth) const ACCESS_KEY_ID: &str = "athena.aws.access_key_id";
-pub(in crate::auth) const SECRET_ACCESS_KEY: &str = "athena.aws.secret_access_key";
-pub(in crate::auth) const SESSION_TOKEN: &str = "athena.aws.session_token";
+pub(in crate::auth) const ACCESS_KEY_ID: &str = "athena.auth.access_key.access_key_id";
+pub(in crate::auth) const SECRET_ACCESS_KEY: &str = "athena.auth.access_key.secret_access_key";
+pub(in crate::auth) const SESSION_TOKEN: &str = "athena.auth.access_key.session_token";
 
 pub(in crate::auth) static ACCESS_KEY: AuthType = AuthType {
     name: "access_key",

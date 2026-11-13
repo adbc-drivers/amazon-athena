@@ -20,7 +20,7 @@ use adbc_core::error::Result;
 use aws_config::ConfigLoader;
 use aws_credential_types::provider::SharedCredentialsProvider;
 
-pub(crate) const PROFILE: &str = "athena.aws.profile";
+pub(crate) const PROFILE: &str = "athena.auth.profile.name";
 
 pub(in crate::auth) static PROFILE_AUTH: AuthType = AuthType {
     name: "profile",
