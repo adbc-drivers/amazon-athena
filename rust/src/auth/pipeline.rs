@@ -23,9 +23,9 @@ pub(crate) trait AuthStage<In> {
 
     fn run(&self, input: In) -> Result<Self::Out>;
 
-    // `then` and `ChainedAuthStages` have no production caller until the first multi-stage
-    // auth type. Once one exists, these `expect`s stop compiling clean, so they
-    // are removed then.
+    // `then` and `ChainedAuthStages` have no production caller until the first
+    // multi-stage auth type. Once one exists, these `expect`s stop compiling
+    // clean, so they are removed then.
     #[cfg_attr(not(test), expect(dead_code))]
     fn then<B: AuthStage<Self::Out>>(self, next: B) -> ChainedAuthStages<Self, B>
     where

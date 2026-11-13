@@ -102,7 +102,7 @@ handling for the options shared by database, connection and statement; each
 | `athena.auth.profile.name` | database only | Named credentials profile (required when `athena.auth.type` is `"profile"`) |
 | `athena.auth.access_key.access_key_id` | database only | Explicit access key (required when `athena.auth.type` is `"access_key"`) |
 | `athena.auth.access_key.secret_access_key` | database only | Explicit secret key (required when `athena.auth.type` is `"access_key"`) |
-| `athena.auth.access_key.session_token` | database only | Session token |
+| `athena.auth.access_key.session_token` | database only | Session token (optional; used when `athena.auth.type` is `"access_key"`) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
@@ -247,7 +247,7 @@ ADBC connection options expose:
 - `athena.aws.region` — AWS region (also reads `AWS_DEFAULT_REGION`)
 - `athena.auth.type` — credential resolution mode: `"iam"` (default, uses the standard provider chain), `"access_key"` (explicit static credentials), or `"profile"` (named shared-config profile)
 - `athena.auth.profile.name` — Named profile to use (required when `athena.auth.type` is `"profile"`)
-- `athena.auth.access_key.access_key_id` / `athena.auth.access_key.secret_access_key` / `athena.auth.access_key.session_token` — Explicit credentials (the key id and secret are required when `athena.auth.type` is `"access_key"`; the session token is optional; not recommended for production)
+- `athena.auth.access_key.access_key_id` / `athena.auth.access_key.secret_access_key` / `athena.auth.access_key.session_token` — Explicit credentials, not recommended for production (the key id and secret are required when `athena.auth.type` is `"access_key"`; the session token is optional)
 
 Required IAM permissions:
 - `athena:StartQueryExecution`
@@ -552,9 +552,9 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
 | `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, or `profile` |
 | `athena.auth.profile.name` | string | — | AWS credentials profile (required when `athena.auth.type` is `profile`; credentials come only from this profile) |
-| `athena.auth.access_key.access_key_id` | string | — | Explicit AWS access key ID (used when `athena.auth.type` is `access_key`) |
-| `athena.auth.access_key.secret_access_key` | string | — | Explicit AWS secret access key (used when `athena.auth.type` is `access_key`) |
-| `athena.auth.access_key.session_token` | string | — | Explicit session token |
+| `athena.auth.access_key.access_key_id` | string | — | Explicit AWS access key ID (required when `athena.auth.type` is `access_key`) |
+| `athena.auth.access_key.secret_access_key` | string | — | Explicit AWS secret access key (required when `athena.auth.type` is `access_key`) |
+| `athena.auth.access_key.session_token` | string | — | Explicit session token (optional; used when `athena.auth.type` is `access_key`) |
 | `athena.work_group` | string | `primary` | Athena workgroup |
 | `athena.catalog` | string | `AwsDataCatalog` | Default data catalog (query execution context) |
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |
