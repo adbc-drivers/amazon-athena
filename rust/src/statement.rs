@@ -16,7 +16,7 @@ use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
 use crate::parquet_reader::{AthenaParquetReader, UnloadCleanupScope};
 use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
-use crate::results::{ResultFetcher, select_fetcher};
+use crate::results::{GetQueryResults, ResultFetcher, select_fetcher};
 use crate::sql_text::{is_select_query, schema_only_statement, unload_statement};
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::{Result, Status};
@@ -248,7 +248,7 @@ impl AthenaStatement {
         &mut self,
         query: &str,
         reuse_results: bool,
-    ) -> Result<(QueryResult, ResultFetcher)> {
+    ) -> Result<(QueryResult, &'static dyn ResultFetcher)> {
         self.last_execution_mode = None;
         let result = self.run_query(query, reuse_results)?;
         let fetcher = select_fetcher(&self.state, result.output_location.as_deref());
@@ -673,7 +673,7 @@ impl AthenaStatement {
                 .message("managed query results have no result file to partition")
                 .to_adbc()
         })?;
-        let schema = ResultFetcher::GetQueryResults
+        let schema = GetQueryResults
             .schema(&self.state, &result.query_id, self.cancel_token.clone())?
             .as_ref()
             .clone();
