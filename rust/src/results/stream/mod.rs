@@ -61,9 +61,9 @@ pub(super) fn open_result_stream(
     cancel_token: CancellationToken,
 ) -> Result<impl RecordBatchReader + Send + 'static> {
     let client = state.result_stream.as_ref().ok_or_else(|| {
-        ErrorHelper::unauthenticated()
+        ErrorHelper::internal(driverbase::location!())
             .context("open query result stream")
-            .message("no AWS credentials provider is configured")
+            .message("the result stream client was not built for this connection")
             .to_adbc()
     })?;
     ipc_reader::IpcReader::connect(
