@@ -1063,7 +1063,7 @@ mod tests {
             (result, sent.lock().unwrap().clone())
         }
 
-        // profile is the vehicle: an undefined profile fails when credentials are built.
+        // profile is the vehicle: an undefined profile fails when credentials are first resolved.
         #[test]
         fn test_fails_connect_when_the_auth_type_cannot_build_credentials() {
             let (result, requests) = connect_with_profile("missing", build_dev_profile_files());
