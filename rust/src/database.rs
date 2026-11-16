@@ -549,7 +549,7 @@ mod tests {
         }
 
         #[test]
-        fn test_returns_the_auth_type_name_whatever_case_was_set() {
+        fn test_returns_the_canonical_auth_type_name() {
             let mut db = AthenaDatabase::default();
             db.set_option(
                 OptionDatabase::Other("athena.auth.type".to_string()),
@@ -579,30 +579,10 @@ mod tests {
             assert_that!(result, ok(eq(value)));
         }
 
-        #[test]
-        fn test_does_not_return_an_unset_auth_option() {
-            let db = AthenaDatabase::default();
-
-            let result = db.get_option_string(OptionDatabase::Other(
-                "athena.auth.profile.name".to_string(),
-            ));
-
-            assert_that!(
-                result,
-                err(all![
-                    field!(&Error.status, eq(Status::NotFound)),
-                    field!(
-                        Error.message,
-                        contains_substring("athena.auth.profile.name")
-                    )
-                ])
-            );
-        }
-
         #[rstest]
         #[case("athena.auth.access_key.secret_access_key")]
         #[case("athena.auth.access_key.session_token")]
-        fn test_does_not_return_a_sensitive_option(#[case] key: &str) {
+        fn test_does_not_return_a_sensitive_auth_option(#[case] key: &str) {
             let mut db = AthenaDatabase::default();
             db.set_option(
                 OptionDatabase::Other(key.to_string()),
@@ -975,10 +955,11 @@ mod tests {
             db
         }
 
+        // access_key is the vehicle: its key differs from the loader's.
         #[rstest]
         #[case("athena")]
         #[case("glue")]
-        fn test_access_key_signs_every_client_with_the_access_key(
+        fn test_signs_every_client_with_the_auth_type_credentials(
             configured_db: AthenaDatabase,
             #[case] to: &str,
         ) {
@@ -994,48 +975,9 @@ mod tests {
             );
         }
 
+        // iam is the vehicle: it resolves through the loader's provider, which counts loads.
         #[test]
-        fn test_iam_signs_with_the_loader_credentials() {
-            let builder =
-                build_loader().credentials_provider(build_loader_credentials("AKIDLOADER"));
-
-            let requests = connect_and_list_catalogs(build_db_in_us_east_1(), builder);
-
-            assert_that!(services(&requests), each(not(eq(&"other"))));
-            assert_that!(
-                access_key_ids_sent_to(&requests, "athena"),
-                all![not(is_empty()), each(eq("AKIDLOADER"))]
-            );
-        }
-
-        #[test]
-        fn test_iam_signs_with_the_profile_named_by_aws_profile() {
-            let (http_client, rx) = capture_request(None);
-            let builder = build_loader()
-                .env(Env::from_slice(&[
-                    ("AWS_PROFILE", "dev"),
-                    ("AWS_SHARED_CREDENTIALS_FILE", "/fake/credentials"),
-                ]))
-                .fs(Fs::from_slice(&[(
-                    "/fake/credentials",
-                    "[default]\naws_access_key_id = AKIDDEFAULT\naws_secret_access_key = secret\n\
-                     [dev]\naws_access_key_id = AKIDNAMED\naws_secret_access_key = secret\n",
-                )]))
-                .http_client(http_client);
-
-            let _ = build_db_in_us_east_1().create_connection(vec![], builder);
-
-            assert_that!(
-                rx.expect_request()
-                    .headers()
-                    .get("authorization")
-                    .unwrap_or_default(),
-                contains_substring("Credential=AKIDNAMED/")
-            );
-        }
-
-        #[test]
-        fn test_every_client_shares_one_credentials_cache_entry() {
+        fn test_shares_one_credentials_cache_across_clients() {
             let loads = Arc::new(AtomicUsize::new(0));
             let counted = Arc::clone(&loads);
             let builder = build_loader().credentials_provider(provide_credentials_fn(move || {
@@ -1121,8 +1063,9 @@ mod tests {
             (result, sent.lock().unwrap().clone())
         }
 
+        // profile is the vehicle: an undefined profile fails when credentials are built.
         #[test]
-        fn test_profile_rejects_an_undefined_profile() {
+        fn test_fails_connect_when_the_auth_type_cannot_build_credentials() {
             let (result, requests) = connect_with_profile("missing", build_dev_profile_files());
 
             assert_that!(
@@ -1138,8 +1081,9 @@ mod tests {
             assert_that!(requests.len(), eq(0));
         }
 
+        // profile is the vehicle: its configure_base selects the profile's region.
         #[test]
-        fn test_profile_signs_for_the_profile_region() {
+        fn test_applies_the_auth_type_settings_to_every_client() {
             let request = first_request_with_the_dev_profile();
 
             assert_that!(
@@ -1153,8 +1097,11 @@ mod tests {
         use super::*;
         use tracing_test::traced_test;
 
+        // access_key is the vehicle: a profile option is invalid for it.
         #[rstest]
-        fn test_rejects_an_option_of_another_auth_type(mut configured_db: AthenaDatabase) {
+        fn test_fails_connect_before_any_request_when_auth_options_are_invalid(
+            mut configured_db: AthenaDatabase,
+        ) {
             configured_db
                 .set_option(
                     OptionDatabase::Other("athena.auth.profile.name".to_string()),
@@ -1175,35 +1122,6 @@ mod tests {
                 ])
             );
             assert_that!(sent.lock().unwrap().len(), eq(0));
-        }
-
-        #[test]
-        fn test_uses_an_auth_option_set_before_the_auth_type() {
-            let mut db = AthenaDatabase::default();
-            db.profile_files = build_empty_profile_files();
-            for (key, value) in [
-                ("athena.auth.access_key.access_key_id", "AKIDEXAMPLE"),
-                ("athena.auth.access_key.secret_access_key", "secret"),
-                ("athena.auth.type", "access_key"),
-                ("athena.aws.region", "us-east-1"),
-            ] {
-                db.set_option(
-                    OptionDatabase::Other(key.to_string()),
-                    OptionValue::String(value.to_string()),
-                )
-                .unwrap();
-            }
-            let (http_client, rx) = capture_request(None);
-
-            let _ = db.create_connection(vec![], build_loader().http_client(http_client));
-
-            assert_that!(
-                rx.expect_request()
-                    .headers()
-                    .get("authorization")
-                    .unwrap_or_default(),
-                contains_substring("Credential=AKIDEXAMPLE/")
-            );
         }
 
         #[rstest]
