@@ -17,19 +17,15 @@ use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
 use crate::results::stream::ResultStreamClient;
 use crate::state::{
-    AthenaState, AuthType, ConnectionConfiguration, ExecutionMode, parse_auth_type,
-    validate_execution_mode,
+    AthenaState, AuthType, ConnectionConfiguration, parse_auth_type, validate_execution_mode,
 };
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use aws_config::ConfigLoader;
-use aws_config::SdkConfig;
 use aws_credential_types::provider::SharedCredentialsProvider;
-use aws_sdk_athena::config::endpoint::{DefaultResolver, Params, ResolveEndpoint};
 use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
 use aws_sdk_s3::config::IdentityCache;
-use aws_types::service_config::ServiceConfigKey;
 use driverbase::error::ErrorHelper as _;
 use iref::Uri;
 use std::sync::{Arc, Mutex};
@@ -147,42 +143,6 @@ fn validate_auth_options(
         }
     }
     Ok(())
-}
-
-async fn stream_endpoint(option: Option<&str>, config: &SdkConfig) -> Result<String> {
-    let service_endpoint = ServiceConfigKey::builder()
-        .service_id("Athena")
-        .env("AWS_ENDPOINT_URL")
-        .profile("endpoint_url")
-        .build()
-        .ok()
-        .and_then(|key| config.service_config()?.load_config(key));
-    if let Some(url) = option
-        .map(str::to_string)
-        .or(service_endpoint)
-        .or_else(|| config.endpoint_url().map(str::to_string))
-    {
-        return Ok(url);
-    }
-    let resolve = async {
-        let params = Params::builder()
-            .set_region(config.region().map(|r| r.to_string()))
-            .set_use_fips(config.use_fips())
-            .set_use_dual_stack(config.use_dual_stack())
-            .build()
-            .map_err(|e| e.to_string())?;
-        DefaultResolver::new()
-            .resolve_endpoint(&params)
-            .await
-            .map(|endpoint| endpoint.url().to_string())
-            .map_err(|e| e.to_string())
-    };
-    resolve.await.map_err(|message| {
-        ErrorHelper::invalid_argument()
-            .context("resolve the Athena endpoint")
-            .message(message)
-            .to_adbc()
-    })
 }
 
 impl AthenaDatabase {
@@ -336,20 +296,13 @@ impl AthenaDatabase {
         );
         validate_execution_mode(&self.connection_configuration, engine)?;
 
-        let result_stream = match &credentials_provider {
-            Some(credentials)
-                if engine
-                    .result_routing()
-                    .supports(ExecutionMode::GetQueryResultStream) =>
-            {
-                Some(ResultStreamClient::new(
-                    &rt.block_on(stream_endpoint(athena_endpoint.as_deref(), &config))?,
-                    athena_client.config(),
-                    credentials.clone(),
-                )?)
-            }
-            _ => None,
-        };
+        let result_stream = rt.block_on(ResultStreamClient::for_connection(
+            engine,
+            athena_endpoint.as_deref(),
+            &config,
+            athena_client.config(),
+            credentials_provider.clone(),
+        ))?;
 
         let state = AthenaState {
             rt,
@@ -612,79 +565,6 @@ mod tests {
             .unwrap();
         }
         db
-    }
-
-    mod stream_endpoint {
-        use super::*;
-        use aws_sdk_athena::config::Region;
-        use aws_types::service_config::LoadServiceConfig;
-
-        fn resolve(option: Option<&str>, config: SdkConfig) -> Result<String> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
-            rt.block_on(stream_endpoint(option, &config))
-        }
-
-        fn us_east_1() -> aws_types::sdk_config::Builder {
-            SdkConfig::builder().region(Region::new("us-east-1"))
-        }
-
-        #[derive(Debug)]
-        struct OfflineServiceConfig(&'static str);
-
-        impl LoadServiceConfig for OfflineServiceConfig {
-            fn load_config(&self, key: ServiceConfigKey<'_>) -> Option<String> {
-                assert_eq!(key.service_id(), "Athena");
-                assert_eq!(key.env(), "AWS_ENDPOINT_URL");
-                assert_eq!(key.profile(), "endpoint_url");
-                Some(self.0.to_string())
-            }
-        }
-
-        #[rstest]
-        #[case::regional(None, us_east_1(), "https://athena.us-east-1.amazonaws.com")]
-        #[case::global_endpoint_url(
-            None,
-            us_east_1().endpoint_url("https://aws.example.test"),
-            "https://aws.example.test"
-        )]
-        #[case::service_over_global(
-            None,
-            us_east_1()
-                .endpoint_url("https://aws.example.test")
-                .service_config(OfflineServiceConfig("https://athena-service.example.test")),
-            "https://athena-service.example.test"
-        )]
-        #[case::option_over_global(
-            Some("https://athena.example.test/"),
-            us_east_1().endpoint_url("https://aws.example.test"),
-            "https://athena.example.test/"
-        )]
-        fn test_resolves_the_stream_endpoint_by_precedence(
-            #[case] option: Option<&str>,
-            #[case] config: aws_types::sdk_config::Builder,
-            #[case] expected: &str,
-        ) {
-            assert_that!(resolve(option, config.build()), ok(eq(expected)));
-        }
-
-        #[test]
-        fn test_fails_without_a_region() {
-            let result = resolve(None, SdkConfig::builder().build());
-
-            assert_that!(
-                result,
-                err(all![
-                    field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(
-                        Error.message,
-                        starts_with("[athena] could not resolve the Athena endpoint: ")
-                    )
-                ])
-            );
-        }
     }
 
     mod set_option {

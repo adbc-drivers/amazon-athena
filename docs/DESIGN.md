@@ -34,7 +34,7 @@
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
 | `results/mod.rs` | `ResultFetcher`: the two ways to read a finished query's results (`GetQueryResults`, `GetQueryResultStream`), their selection from the execution mode, the engine and the query's result storage |
-| `results/stream/mod.rs` | `ResultStreamClient`, the `GetQueryResultStream` call, built at connect; `open_result_stream`, the entry point the fetcher calls |
+| `results/stream/mod.rs` | `ResultStreamClient`, the `GetQueryResultStream` call, with the endpoint resolution it needs, built at connect; `open_result_stream`, the entry point the fetcher calls. Everything the public SDK lacks for the stream lives here |
 | `results/stream/ipc_reader.rs` | `IpcReader`, the Arrow IPC stream reader that forwards the schema and batches as served, over `StreamBody`, the blocking `Read` adapter on the response body |
 | `sql_text.rs` | SQL text handling: `is_select_query` (UNLOAD routing), `unload_statement`, `schema_only_statement` |
 

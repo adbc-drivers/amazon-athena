@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::engine::EngineProfile;
 use crate::error::{ErrorHelper, format_service_error};
-use crate::state::AthenaState;
+use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::Result;
 use arrow_array::RecordBatchReader;
+use aws_config::SdkConfig;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::auth::SigV4OperationSigningConfig;
 use aws_runtime::auth::sigv4::{SCHEME_ID, SigV4AuthScheme};
@@ -24,6 +26,7 @@ use aws_runtime::request_info::RequestInfoInterceptor;
 use aws_runtime::retries::classifiers::AwsErrorCodeClassifier;
 use aws_runtime::service_clock_skew::ServiceClockSkewInterceptor;
 use aws_runtime::user_agent::{ApiMetadata, UserAgentInterceptor};
+use aws_sdk_athena::config::endpoint::{DefaultResolver, Params, ResolveEndpoint};
 use aws_smithy_runtime::client::orchestrator::operation::Operation;
 use aws_smithy_runtime::client::retries::classifiers::{
     HttpStatusCodeClassifier, TransientErrorClassifier,
@@ -45,6 +48,7 @@ use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::ByteStream;
 use aws_smithy_types::config_bag::{ConfigBag, Layer};
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
+use aws_types::service_config::ServiceConfigKey;
 use driverbase::error::ErrorHelper as _;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -75,12 +79,68 @@ pub(super) fn open_result_stream(
     )
 }
 
+async fn stream_endpoint(option: Option<&str>, config: &SdkConfig) -> Result<String> {
+    let service_endpoint = ServiceConfigKey::builder()
+        .service_id("Athena")
+        .env("AWS_ENDPOINT_URL")
+        .profile("endpoint_url")
+        .build()
+        .ok()
+        .and_then(|key| config.service_config()?.load_config(key));
+    if let Some(url) = option
+        .map(str::to_string)
+        .or(service_endpoint)
+        .or_else(|| config.endpoint_url().map(str::to_string))
+    {
+        return Ok(url);
+    }
+    let resolve = async {
+        let params = Params::builder()
+            .set_region(config.region().map(|r| r.to_string()))
+            .set_use_fips(config.use_fips())
+            .set_use_dual_stack(config.use_dual_stack())
+            .build()
+            .map_err(|e| e.to_string())?;
+        DefaultResolver::new()
+            .resolve_endpoint(&params)
+            .await
+            .map(|endpoint| endpoint.url().to_string())
+            .map_err(|e| e.to_string())
+    };
+    resolve.await.map_err(|message| {
+        ErrorHelper::invalid_argument()
+            .context("resolve the Athena endpoint")
+            .message(message)
+            .to_adbc()
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct ResultStreamClient {
     operation: Operation<String, SdkBody, ResultStreamError>,
 }
 
 impl ResultStreamClient {
+    pub(crate) async fn for_connection(
+        engine: &EngineProfile,
+        athena_endpoint: Option<&str>,
+        config: &SdkConfig,
+        athena: &aws_sdk_athena::Config,
+        credentials: Option<SharedCredentialsProvider>,
+    ) -> Result<Option<Self>> {
+        let Some(credentials) = credentials else {
+            return Ok(None);
+        };
+        if !engine
+            .result_routing()
+            .supports(ExecutionMode::GetQueryResultStream)
+        {
+            return Ok(None);
+        }
+        let endpoint = stream_endpoint(athena_endpoint, config).await?;
+        Self::new(&endpoint, athena, credentials).map(Some)
+    }
+
     pub(crate) fn new(
         endpoint: &str,
         sdk: &aws_sdk_athena::Config,
@@ -725,6 +785,83 @@ mod get_query_result_stream {
             err(all![
                 field!(&Error.status, eq(Status::NotImplemented)),
                 field!(&Error.sqlstate, eq(b"0A000".map(|b| b as std::ffi::c_char)))
+            ])
+        );
+    }
+}
+
+#[cfg(test)]
+mod stream_endpoint {
+    use super::*;
+    use adbc_core::error::{Error, Result, Status};
+    use aws_sdk_athena::config::Region;
+    use aws_types::service_config::LoadServiceConfig;
+    use googletest::prelude::*;
+    use rstest::*;
+
+    fn resolve(option: Option<&str>, config: SdkConfig) -> Result<String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
+        rt.block_on(stream_endpoint(option, &config))
+    }
+
+    fn us_east_1() -> aws_types::sdk_config::Builder {
+        SdkConfig::builder().region(Region::new("us-east-1"))
+    }
+
+    #[derive(Debug)]
+    struct OfflineServiceConfig(&'static str);
+
+    impl LoadServiceConfig for OfflineServiceConfig {
+        fn load_config(&self, key: ServiceConfigKey<'_>) -> Option<String> {
+            assert_eq!(key.service_id(), "Athena");
+            assert_eq!(key.env(), "AWS_ENDPOINT_URL");
+            assert_eq!(key.profile(), "endpoint_url");
+            Some(self.0.to_string())
+        }
+    }
+
+    #[rstest]
+    #[case::regional(None, us_east_1(), "https://athena.us-east-1.amazonaws.com")]
+    #[case::global_endpoint_url(
+        None,
+        us_east_1().endpoint_url("https://aws.example.test"),
+        "https://aws.example.test"
+    )]
+    #[case::service_over_global(
+        None,
+        us_east_1()
+            .endpoint_url("https://aws.example.test")
+            .service_config(OfflineServiceConfig("https://athena-service.example.test")),
+        "https://athena-service.example.test"
+    )]
+    #[case::option_over_global(
+        Some("https://athena.example.test/"),
+        us_east_1().endpoint_url("https://aws.example.test"),
+        "https://athena.example.test/"
+    )]
+    fn test_resolves_the_stream_endpoint_by_precedence(
+        #[case] option: Option<&str>,
+        #[case] config: aws_types::sdk_config::Builder,
+        #[case] expected: &str,
+    ) {
+        assert_that!(resolve(option, config.build()), ok(eq(expected)));
+    }
+
+    #[test]
+    fn test_fails_without_a_region() {
+        let result = resolve(None, SdkConfig::builder().build());
+
+        assert_that!(
+            result,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidArguments)),
+                field!(
+                    Error.message,
+                    starts_with("[athena] could not resolve the Athena endpoint: ")
+                )
             ])
         );
     }
