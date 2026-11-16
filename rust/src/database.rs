@@ -1340,7 +1340,7 @@ mod tests {
             configured_db
                 .set_option(
                     OptionDatabase::Other("athena.statement.execution_mode".to_string()),
-                    OptionValue::String("getqueryresultstream".to_string()),
+                    OptionValue::String("GetQueryResultStream".to_string()),
                 )
                 .unwrap_or_else(|e| panic!("set_option failed: {e}"));
             let http_client = infallible_client_fn(|req| {
@@ -1372,7 +1372,7 @@ mod tests {
 
             let result = connection.set_option(
                 option.clone(),
-                OptionValue::String("getqueryresultstream".to_string()),
+                OptionValue::String("GetQueryResultStream".to_string()),
             );
 
             assert_that!(
@@ -1397,13 +1397,13 @@ mod tests {
             connection
                 .set_option(
                     option.clone(),
-                    OptionValue::String("getqueryresultstream".to_string()),
+                    OptionValue::String("GetQueryResultStream".to_string()),
                 )
                 .unwrap_or_else(|e| panic!("set_option failed: {e}"));
 
             assert_that!(
                 connection.get_option_string(option),
-                ok(eq("getqueryresultstream"))
+                ok(eq("GetQueryResultStream"))
             );
         }
 

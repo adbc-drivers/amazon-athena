@@ -1340,7 +1340,7 @@ mod tests {
     fn pin_stream(statement: &mut AthenaStatement) -> Result<()> {
         statement.set_option(
             OptionStatement::Other("athena.statement.execution_mode".to_string()),
-            OptionValue::String("getqueryresultstream".to_string()),
+            OptionValue::String("GetQueryResultStream".to_string()),
         )
     }
 
@@ -1348,15 +1348,15 @@ mod tests {
         use super::*;
 
         #[rstest]
-        #[case::athena_duckdb_managed_results(athena_duckdb(), None, 2, "getqueryresultstream", 1)]
+        #[case::athena_duckdb_managed_results(athena_duckdb(), None, 2, "GetQueryResultStream", 1)]
         #[case::athena_duckdb_customer_bucket(
             athena_duckdb(),
             Some("s3://bucket/results/query-1.csv"),
             1,
-            "getqueryresults",
+            "GetQueryResults",
             0
         )]
-        #[case::engine_v3(engine_v3(), None, 1, "getqueryresults", 0)]
+        #[case::engine_v3(engine_v3(), None, 1, "GetQueryResults", 0)]
         fn test_reads_results_through_the_fetcher_auto_selects(
             #[case] engine: &'static EngineProfile,
             #[case] output_location: Option<&str>,
@@ -1524,7 +1524,7 @@ mod tests {
                 );
                 assert_that!(
                     last_execution_mode(&statement),
-                    ok(eq("getqueryresultstream"))
+                    ok(eq("GetQueryResultStream"))
                 );
                 assert_that!(request_count(&requests), eq(1));
                 assert_that!(text_results_one_row.num_calls(), eq(0));
@@ -1655,7 +1655,7 @@ mod tests {
                 let last_execution_mode = statement.get_option_string(OptionStatement::Other(
                     "athena.statement.last_execution_mode".to_string(),
                 ));
-                assert_that!(last_execution_mode, ok(eq("getqueryresults")));
+                assert_that!(last_execution_mode, ok(eq("GetQueryResults")));
                 Ok(())
             }
         }
@@ -1671,7 +1671,7 @@ mod tests {
 
             let result = statement.set_option(
                 option.clone(),
-                OptionValue::String("getqueryresultstream".to_string()),
+                OptionValue::String("GetQueryResultStream".to_string()),
             );
 
             assert_that!(
@@ -1679,10 +1679,10 @@ mod tests {
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
                     displays_as(contains_substring(
-                        "\"getqueryresultstream\" is not supported by Athena engine version 3"
+                        "\"GetQueryResultStream\" is not supported by Athena engine version 3"
                     )),
                     displays_as(contains_substring(
-                        "supported values are \"auto\", \"getqueryresults\", \"unload_parquet\""
+                        "supported values are \"auto\", \"GetQueryResults\", \"unload_parquet\""
                     ))
                 ])
             );

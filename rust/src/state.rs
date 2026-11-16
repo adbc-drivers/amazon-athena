@@ -84,8 +84,8 @@ impl std::fmt::Display for ExecutionMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             ExecutionMode::Auto => "auto",
-            ExecutionMode::GetQueryResults => "getqueryresults",
-            ExecutionMode::GetQueryResultStream => "getqueryresultstream",
+            ExecutionMode::GetQueryResults => "GetQueryResults",
+            ExecutionMode::GetQueryResultStream => "GetQueryResultStream",
             ExecutionMode::UnloadParquet => "unload_parquet",
         })
     }
@@ -95,10 +95,9 @@ impl std::str::FromStr for ExecutionMode {
     type Err = adbc_core::error::Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        let value = value.to_lowercase();
         ExecutionMode::ALL
             .into_iter()
-            .find(|mode| mode.to_string() == value)
+            .find(|mode| mode.to_string().eq_ignore_ascii_case(value))
             .ok_or_else(|| {
                 ErrorHelper::invalid_argument()
                     .context("set athena.statement.execution_mode")

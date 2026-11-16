@@ -100,7 +100,7 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.aws.access_key_id` | database only | Explicit access key (required when `athena.auth_type` is `"access_key"`) |
 | `athena.aws.secret_access_key` | database only | Explicit secret key (required when `athena.auth_type` is `"access_key"`) |
 | `athena.aws.session_token` | database only | Session token |
-| `athena.statement.execution_mode` | database, connection, statement | `"auto"` (default), `"getqueryresults"`, `"getqueryresultstream"` or `"unload_parquet"`; case-insensitive |
+| `athena.statement.execution_mode` | database, connection, statement | `"auto"` (default), `"GetQueryResults"`, `"GetQueryResultStream"` or `"unload_parquet"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
 | `athena.schema` | database, connection (as `CurrentSchema`) | Glue database (schema) for the query execution context; default `"default"` |
@@ -110,7 +110,7 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.statement.unload_reader.datafusion.target_partitions` | statement | DataFusion `target_partitions` for the UNLOAD/Parquet path; default `2` |
 | `athena.query.reuse_results` | database, connection, statement | Enable query result reuse (`"true"`/`"false"`); default `"false"` |
 | `athena.query.reuse_results.max_age_minutes` | database, connection, statement | Max age in minutes of a cached result to reuse; valid range 1–10080; default unset (AWS uses 60) |
-| `athena.statement.last_execution_mode` | statement (read only) | The mode the last statement used: `getqueryresults`, `getqueryresultstream` or `unload_parquet` |
+| `athena.statement.last_execution_mode` | statement (read only) | The mode the last statement used: `GetQueryResults`, `GetQueryResultStream` or `unload_parquet` |
 
 ### Validation tests (`rust/validation/`)
 
@@ -238,7 +238,7 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 | Athena DuckDB, managed query results | Method C |
 | Athena DuckDB, customer-managed bucket | Method A |
 
-`getqueryresultstream` is rejected on engine version 3. `unload_parquet` wraps `SELECT` statements in UNLOAD (Method B) and reads every other statement through Method A. `execute_update` reports no row count. `athena.statement.last_execution_mode` reports the fetcher the last statement selected.
+`GetQueryResultStream` is rejected on engine version 3. `unload_parquet` wraps `SELECT` statements in UNLOAD (Method B) and reads every other statement through Method A. `execute_update` reports no row count. `athena.statement.last_execution_mode` reports the fetcher the last statement selected.
 
 ---
 
@@ -574,8 +574,8 @@ Athena Workgroups control query execution settings (results S3 location, data us
 
 | Execution mode | Partition count | File type |
 |---|---|---|
-| `getqueryresults` and `auto` | 1 | CSV (none for managed query results) |
-| `getqueryresultstream` | none | |
+| `GetQueryResults` and `auto` | 1 | CSV (none for managed query results) |
+| `GetQueryResultStream` | none | |
 | `unload_parquet` | N (one per file in the UNLOAD manifest) | Parquet |
 
 #### Partition descriptor format
@@ -679,7 +679,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.output_location` | string | — | S3 URI for query results (e.g. `s3://bucket/prefix/`) |
 | `athena.ingest.location` | string | — | Target table S3 location for bulk ingestion |
 | `athena.ingest.staging_location` | string | — | Staging S3 URI for bulk ingestion |
-| `athena.statement.execution_mode` | string | `auto` | `auto`, `getqueryresults`, `getqueryresultstream` or `unload_parquet`: controls result retrieval method |
+| `athena.statement.execution_mode` | string | `auto` | `auto`, `GetQueryResults`, `GetQueryResultStream` or `unload_parquet`: controls result retrieval method |
 
 ---
 

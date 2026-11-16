@@ -187,13 +187,13 @@ def test_ingest_staging_location_validation(
     "level,mode",
     [
         ("database", "auto"),
-        ("database", "getqueryresults"),
+        ("database", "GetQueryResults"),
         ("database", "unload_parquet"),
         ("connection", "auto"),
-        ("connection", "getqueryresults"),
+        ("connection", "GetQueryResults"),
         ("connection", "unload_parquet"),
         ("statement", "auto"),
-        ("statement", "getqueryresults"),
+        ("statement", "GetQueryResults"),
         ("statement", "unload_parquet"),
     ],
 )
@@ -224,10 +224,16 @@ def test_execution_mode(
 
 
 @pytest.mark.parametrize(
-    "mode", ["AUTO", "GETQUERYRESULTS", "UNLOAD_PARQUET", "GetQueryResults"]
+    "mode,canonical",
+    [
+        ("AUTO", "auto"),
+        ("GETQUERYRESULTS", "GetQueryResults"),
+        ("getqueryresults", "GetQueryResults"),
+        ("UNLOAD_PARQUET", "unload_parquet"),
+    ],
 )
 def test_execution_mode_case_insensitive(
-    db_kwargs: dict[str, typing.Any], driver_path: str, mode: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, mode: str, canonical: str
 ) -> None:
     """athena.statement.execution_mode values should be accepted case-insensitively."""
     option = "athena.statement.execution_mode"
@@ -237,8 +243,7 @@ def test_execution_mode_case_insensitive(
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
         stmt.set_options(**{option: mode})
-        got = stmt.get_option(option)
-        assert got == mode.lower()
+        assert stmt.get_option(option) == canonical
 
 
 def test_execution_mode_invalid(
@@ -270,15 +275,15 @@ def test_execution_mode_default(
 def test_execution_mode_stream_accepted_on_athena_duckdb(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """getqueryresultstream is accepted on the Athena DuckDB engine."""
+    """GetQueryResultStream is accepted on the Athena DuckDB engine."""
     option = "athena.statement.execution_mode"
     with adbc_driver_manager.dbapi.connect(
         driver=driver_path, db_kwargs=db_kwargs, autocommit=True
     ) as conn:
         if conn.adbc_get_info()["vendor_version"] == "Athena engine version 3":
             pytest.skip("the stream mode exists only on the Athena DuckDB engine")
-        conn.adbc_connection.set_options(**{option: "getqueryresultstream"})
-        assert conn.adbc_connection.get_option(option) == "getqueryresultstream"
+        conn.adbc_connection.set_options(**{option: "GetQueryResultStream"})
+        assert conn.adbc_connection.get_option(option) == "GetQueryResultStream"
 
 
 def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
@@ -286,7 +291,7 @@ def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
 ) -> None:
     """Under auto a managed-results work group reads through the stream and a
     customer-bucket work group through GetQueryResults; a pinned
-    getqueryresultstream reads the former and is refused on the latter."""
+    GetQueryResultStream reads the former and is refused on the latter."""
     option = "athena.statement.last_execution_mode"
     with adbc_driver_manager.dbapi.connect(
         driver=driver_path, db_kwargs=db_kwargs, autocommit=True
@@ -297,10 +302,10 @@ def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
             cur.execute("SELECT 1 AS n")
             assert len(cur.fetchall()) == 1
             managed_results = (
-                cur.adbc_statement.get_option(option) == "getqueryresultstream"
+                cur.adbc_statement.get_option(option) == "GetQueryResultStream"
             )
         conn.adbc_connection.set_options(
-            **{"athena.statement.execution_mode": "getqueryresultstream"}
+            **{"athena.statement.execution_mode": "GetQueryResultStream"}
         )
         with conn.cursor() as cur:
             if not managed_results:
@@ -311,7 +316,7 @@ def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
                 return
             cur.execute("SELECT 1 AS n")
             assert cur.fetchall() == [(1,)]
-            assert cur.adbc_statement.get_option(option) == "getqueryresultstream"
+            assert cur.adbc_statement.get_option(option) == "GetQueryResultStream"
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +560,7 @@ def test_execute_partitions_csv(
     """execute_partitions in GetQueryResults mode returns one CSV partition."""
     with conn.cursor() as cur:
         cur.adbc_statement.set_options(
-            **{"athena.statement.execution_mode": "getqueryresults"}
+            **{"athena.statement.execution_mode": "GetQueryResults"}
         )
         partitions, _schema = cur.adbc_execute_partitions(
             "SELECT * FROM TABLE(sequence(start => 1, stop => 100))"
@@ -761,7 +766,7 @@ def test_reuse_results_same_location(
 ) -> None:
     """Running the same query twice with reuse_results=true should return the same S3 location."""
     opts = {
-        "athena.statement.execution_mode": "getqueryresults",
+        "athena.statement.execution_mode": "GetQueryResults",
         "athena.query.reuse_results": "true",
     }
     query = f'SELECT * FROM "{partitions_table}"'

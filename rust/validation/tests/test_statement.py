@@ -45,7 +45,7 @@ class TestStatement(statement_tests.TestStatement):
             )
 
             for query, mode in (
-                ("DROP TABLE IF EXISTS test_last_execution_mode", "getqueryresults"),
+                ("DROP TABLE IF EXISTS test_last_execution_mode", "GetQueryResults"),
                 ("WITH cte AS (SELECT 1 AS n) SELECT n FROM cte", "unload_parquet"),
             ):
                 with subtests.test(query=query, expected_mode=mode):

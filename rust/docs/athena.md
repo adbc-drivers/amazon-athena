@@ -130,11 +130,11 @@ dbapi.connect(
   throughput when result sets are spread across many files.
 
 ``athena.statement.execution_mode``
-: Type: string (`"auto"`, `"getqueryresults"`, `"getqueryresultstream"` or
+: Type: string (`"auto"`, `"GetQueryResults"`, `"GetQueryResultStream"` or
   `"unload_parquet"`). Default: `"auto"`.
 
-  Controls how query results are retrieved. `getqueryresults` uses the
-  standard paginated `GetQueryResults` API. `getqueryresultstream` reads the
+  Controls how query results are retrieved. `GetQueryResults` uses the
+  standard paginated `GetQueryResults` API. `GetQueryResultStream` reads the
   result as an Arrow stream through `GetQueryResultStream`; available on
   Athena DuckDB with managed query results, and requires
   `athena:GetQueryResultStream`. `auto` uses the stream where it is available
@@ -142,7 +142,7 @@ dbapi.connect(
   `UNLOAD` statement, writing results as Parquet files to S3 and reading them
   back. Values are case-insensitive.
 
-  `getqueryresultstream` is rejected on engine version 3. A stream the service
+  `GetQueryResultStream` is rejected on engine version 3. A stream the service
   refuses fails the statement; there is no fallback. On Athena DuckDB,
   `GetQueryResults` returns every column as a string and the stream returns
   the engine's Arrow types.
@@ -154,7 +154,7 @@ dbapi.connect(
   wrong. Additionally, certain types (TIME, TIMESTAMP WITH TIME ZONE) are not
   properly supported by Athena and UNLOAD.
 
-  `getqueryresults` tends to be very slow and is not recommended for more than
+  `GetQueryResults` tends to be very slow and is not recommended for more than
   a few thousand rows of data. It cannot query nested types, however it does
   properly handle TIME and TIMESTAMP WITH TIME ZONE.
 
