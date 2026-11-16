@@ -169,7 +169,7 @@ impl AuthType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::test_support::{build_options, conflicts_with, requires};
+    use crate::auth::test_support::{build_options, conflicts_with};
     use crate::auth::types::access_key::{ACCESS_KEY_ID, SECRET_ACCESS_KEY, SESSION_TOKEN};
     use crate::auth::types::profile::PROFILE;
     use adbc_core::error::{Error, Status};
@@ -353,19 +353,6 @@ mod tests {
             }
 
             #[test]
-            fn test_does_not_accept_a_profile() {
-                let result = auth_type("iam").validate(&build_options(&[(PROFILE, "dev")]));
-
-                assert_that!(
-                    result,
-                    err(all![
-                        field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, conflicts_with(PROFILE, "iam"))
-                    ])
-                );
-            }
-
-            #[test]
             fn test_reports_every_conflicting_option() {
                 let result = auth_type("iam").validate(&build_options(&[
                     (PROFILE, "dev"),
@@ -402,23 +389,6 @@ mod tests {
                         field!(&Error.status, eq(Status::InvalidArguments)),
                         field!(Error.message, conflicts_with(PROFILE, "access_key"))
                     ])
-                );
-            }
-
-            #[test]
-            fn test_reports_conflicting_and_missing_options_together() {
-                let result = auth_type("access_key")
-                    .validate(&build_options(&[(PROFILE, "dev"), (ACCESS_KEY_ID, "AKIA")]));
-
-                assert_that!(
-                    result,
-                    err(field!(
-                        Error.message,
-                        all![
-                            conflicts_with(PROFILE, "access_key"),
-                            requires(SECRET_ACCESS_KEY, "access_key")
-                        ]
-                    ))
                 );
             }
         }

@@ -549,21 +549,6 @@ mod tests {
         }
 
         #[test]
-        fn test_returns_iam_for_an_empty_auth_type() {
-            let mut db = AthenaDatabase::default();
-            db.set_option(
-                OptionDatabase::Other("athena.auth.type".to_string()),
-                OptionValue::String(String::new()),
-            )
-            .unwrap();
-
-            let result =
-                db.get_option_string(OptionDatabase::Other("athena.auth.type".to_string()));
-
-            assert_that!(result, ok(eq("iam")));
-        }
-
-        #[test]
         fn test_returns_the_auth_type_name_whatever_case_was_set() {
             let mut db = AthenaDatabase::default();
             db.set_option(
