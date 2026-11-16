@@ -47,8 +47,8 @@ pub(in crate::auth) static ACCESS_KEY: AuthType = AuthType {
 
 fn build_access_key(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
     StaticKeys {
-        access_key_id: required(inputs.options, ACCESS_KEY_ID, ACCESS_KEY.name)?,
-        secret_access_key: required(inputs.options, SECRET_ACCESS_KEY, ACCESS_KEY.name)?,
+        access_key_id: required(inputs.options, ACCESS_KEY_ID)?,
+        secret_access_key: required(inputs.options, SECRET_ACCESS_KEY)?,
         session_token: inputs.options.get(SESSION_TOKEN),
     }
     .run(())
@@ -136,7 +136,7 @@ mod tests {
         }
 
         #[test]
-        fn test_reports_a_missing_key() {
+        fn test_reports_a_missing_key_as_an_internal_error_when_not_validated() {
             let base = build_base_with_credentials("AKIDBASE");
 
             let result = ACCESS_KEY.build(AuthInputs {
@@ -148,8 +148,13 @@ mod tests {
             assert_that!(
                 result.map(|_| ()),
                 err(all![
-                    field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, requires(ACCESS_KEY_ID, "access_key"))
+                    field!(&Error.status, eq(Status::Internal)),
+                    field!(
+                        Error.message,
+                        contains_substring(
+                            "could not configure credentials: athena.auth.access_key.access_key_id is not set; validate should have rejected it"
+                        )
+                    )
                 ])
             );
         }

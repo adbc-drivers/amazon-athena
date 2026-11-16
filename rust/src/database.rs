@@ -1065,7 +1065,7 @@ mod tests {
 
         // profile is the vehicle: an undefined profile fails when credentials are first resolved.
         #[test]
-        fn test_fails_connect_when_the_auth_type_cannot_build_credentials() {
+        fn test_fails_connect_when_the_auth_type_credentials_cannot_be_resolved() {
             let (result, requests) = connect_with_profile("missing", build_dev_profile_files());
 
             assert_that!(
@@ -1083,7 +1083,7 @@ mod tests {
 
         // profile is the vehicle: its configure_base selects the profile's region.
         #[test]
-        fn test_applies_the_auth_type_settings_to_every_client() {
+        fn test_applies_the_auth_type_settings_to_the_athena_client() {
             let request = first_request_with_the_dev_profile();
 
             assert_that!(

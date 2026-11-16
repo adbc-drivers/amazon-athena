@@ -17,12 +17,11 @@ use super::types::access_key::ACCESS_KEY;
 use super::types::iam::IAM;
 use super::types::profile::PROFILE_AUTH;
 use crate::error::ErrorHelper;
-use adbc_core::error::{Error, Result};
+use adbc_core::error::Result;
 use aws_config::{ConfigLoader, SdkConfig};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use driverbase::error::ErrorHelper as _;
-use std::collections::BTreeSet;
 
 pub(crate) const AUTH_TYPE: &str = "athena.auth.type";
 
@@ -53,14 +52,15 @@ pub(in crate::auth) fn unchanged_base(builder: ConfigLoader, _: &AuthOptions) ->
     builder
 }
 
-pub(in crate::auth) fn required<'a>(
-    options: &'a AuthOptions,
-    key: &str,
-    auth_type: &str,
-) -> Result<&'a str> {
-    options
-        .get(key)
-        .ok_or_else(|| options_error(auth_type, &[], &[key]))
+pub(in crate::auth) fn required<'a>(options: &'a AuthOptions, key: &str) -> Result<&'a str> {
+    options.get(key).ok_or_else(|| {
+        ErrorHelper::internal(driverbase::location!())
+            .context("configure credentials")
+            .message(format!(
+                "{key} is not set; validate should have rejected it"
+            ))
+            .to_adbc()
+    })
 }
 
 pub(crate) fn lookup(value: &str) -> Result<&'static AuthType> {
@@ -71,40 +71,24 @@ pub(crate) fn lookup(value: &str) -> Result<&'static AuthType> {
             .copied()
             .find(|auth_type| auth_type.name.eq_ignore_ascii_case(value))
             .ok_or_else(|| {
-                let mut names: Vec<String> = AUTH_TYPES
-                    .iter()
-                    .map(|auth_type| format!("{:?}", auth_type.name))
-                    .collect();
-                names.sort();
                 ErrorHelper::invalid_argument()
                     .context(format!("set {AUTH_TYPE}"))
-                    .message(format!("value must be one of: {}", names.join(", ")))
+                    .message(format!(
+                        "value must be one of: {}",
+                        sorted_auth_type_names().join(", ")
+                    ))
                     .to_adbc()
             }),
     }
 }
 
-fn options_error(auth_type: &str, conflicting: &[&str], missing: &[&str]) -> Error {
-    let mut problems = Vec::new();
-    if !conflicting.is_empty() {
-        problems.push(format!("does not use: {}", conflicting.join(", ")));
-    }
-    if !missing.is_empty() {
-        problems.push(format!("requires: {}", missing.join(", ")));
-    }
-    let mut message = format!(
-        "{AUTH_TYPE} is {auth_type:?}, which {}",
-        problems.join("; and ")
-    );
-    if !conflicting.is_empty() {
-        message.push_str(&format!(
-            "; set {AUTH_TYPE} to match the credentials you provide, or remove the options it does not use"
-        ));
-    }
-    ErrorHelper::invalid_argument()
-        .context("configure credentials")
-        .message(message)
-        .to_adbc()
+fn sorted_auth_type_names() -> Vec<String> {
+    let mut names: Vec<String> = AUTH_TYPES
+        .iter()
+        .map(|auth_type| format!("{:?}", auth_type.name))
+        .collect();
+    names.sort();
+    names
 }
 
 pub(crate) fn find_option(key: &str) -> Option<&'static OptionSpec> {
@@ -141,24 +125,44 @@ impl AuthType {
     /// Rejects options that belong to another auth type and options this auth
     /// type requires but that are not set, naming all of them in one error.
     pub(crate) fn validate(&self, options: &AuthOptions) -> Result<()> {
-        let conflicting: BTreeSet<&str> = all_options()
+        let is_set = |key: &str| options.get(key).is_some();
+        let mut conflicting: Vec<&str> = all_options()
             .map(|spec| spec.key)
-            .filter(|key| options.get(key).is_some() && !self.allows(key))
+            .filter(|key| is_set(key) && !self.allows(key))
             .collect();
-        let missing: BTreeSet<&str> = self
+        let mut missing: Vec<&str> = self
             .options
             .iter()
-            .filter(|spec| spec.required && options.get(spec.key).is_none())
+            .filter(|spec| spec.required && !is_set(spec.key))
             .map(|spec| spec.key)
             .collect();
         if conflicting.is_empty() && missing.is_empty() {
             return Ok(());
         }
-        Err(options_error(
+        conflicting.sort_unstable();
+        missing.sort_unstable();
+
+        let mut problems = Vec::new();
+        if !conflicting.is_empty() {
+            problems.push(format!("does not use: {}", conflicting.join(", ")));
+        }
+        if !missing.is_empty() {
+            problems.push(format!("requires: {}", missing.join(", ")));
+        }
+        let mut message = format!(
+            "{AUTH_TYPE} is {:?}, which {}",
             self.name,
-            &Vec::from_iter(conflicting),
-            &Vec::from_iter(missing),
-        ))
+            problems.join("; and ")
+        );
+        if !conflicting.is_empty() {
+            message.push_str(&format!(
+                "; set {AUTH_TYPE} to match the credentials you provide, or remove the options it does not use"
+            ));
+        }
+        Err(ErrorHelper::invalid_argument()
+            .context("configure credentials")
+            .message(message)
+            .to_adbc())
     }
 
     fn allows(&self, key: &str) -> bool {

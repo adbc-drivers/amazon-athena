@@ -45,7 +45,7 @@ fn configure_profile_base(builder: ConfigLoader, options: &AuthOptions) -> Confi
 
 fn build_profile(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
     ProfileChain {
-        profile: required(inputs.options, PROFILE, PROFILE_AUTH.name)?,
+        profile: required(inputs.options, PROFILE)?,
         base: inputs.base,
         profile_files: inputs.profile_files,
     }
