@@ -18,7 +18,7 @@ use crate::error::ErrorHelper;
 use crate::results::stream::ResultStreamClient;
 use crate::state::{
     AthenaState, AuthType, ConnectionConfiguration, ExecutionMode, parse_auth_type,
-    reject_unsupported_execution_mode,
+    validate_execution_mode,
 };
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
@@ -334,7 +334,7 @@ impl AthenaDatabase {
             engine_version = engine.version_string(),
             "connected"
         );
-        reject_unsupported_execution_mode(&self.connection_configuration, engine)?;
+        validate_execution_mode(&self.connection_configuration, engine)?;
 
         let result_stream = match &credentials_provider {
             Some(credentials)
