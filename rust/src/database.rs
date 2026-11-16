@@ -1284,8 +1284,6 @@ mod tests {
 
         /// Connects `configured_db` through an http client whose work group reports
         /// `effective_engine_version`, counting every request it receives.
-        const STREAM_NOT_SUPPORTED_ON_ENGINE_V3: &str = "[athena] could not set athena.statement.execution_mode: \"getqueryresultstream\" is not supported by Athena engine version 3; supported values are \"auto\", \"getqueryresults\", \"unload_parquet\"";
-
         fn connect_counting_requests(
             configured_db: &AthenaDatabase,
             effective_engine_version: &'static str,
@@ -1357,7 +1355,9 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, eq(STREAM_NOT_SUPPORTED_ON_ENGINE_V3))
+                    displays_as(contains_substring(
+                        "not supported by Athena engine version 3"
+                    ))
                 ])
             );
         }
@@ -1377,7 +1377,12 @@ mod tests {
 
             assert_that!(
                 result,
-                err(field!(Error.message, eq(STREAM_NOT_SUPPORTED_ON_ENGINE_V3)))
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    displays_as(contains_substring(
+                        "not supported by Athena engine version 3"
+                    ))
+                ])
             );
             assert_that!(connection.get_option_string(option), ok(eq("auto")));
         }

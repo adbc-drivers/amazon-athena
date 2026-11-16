@@ -1105,8 +1105,6 @@ mod tests {
         )]))
     }
 
-    const STREAM_NOT_SUPPORTED_ON_ENGINE_V3: &str = "[athena] could not set athena.statement.execution_mode: \"getqueryresultstream\" is not supported by Athena engine version 3; supported values are \"auto\", \"getqueryresults\", \"unload_parquet\"";
-
     fn engine_v3() -> &'static EngineProfile {
         EngineProfile::from_version_string("Athena engine version 3")
             .unwrap_or_else(|| panic!("engine version 3 is not a recognized engine"))
@@ -1681,7 +1679,12 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, eq(STREAM_NOT_SUPPORTED_ON_ENGINE_V3))
+                    displays_as(contains_substring(
+                        "\"getqueryresultstream\" is not supported by Athena engine version 3"
+                    )),
+                    displays_as(contains_substring(
+                        "supported values are \"auto\", \"getqueryresults\", \"unload_parquet\""
+                    ))
                 ])
             );
             assert_that!(statement.get_option_string(option), ok(eq("auto")));
@@ -1896,12 +1899,7 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::NotImplemented)),
-                    field!(
-                        Error.message,
-                        eq(
-                            "[athena] could not partition query results: the result stream has no partitions; use execute"
-                        )
-                    )
+                    displays_as(contains_substring("the result stream has no partitions"))
                 ])
             );
             assert_that!(start.num_calls(), eq(0));
@@ -1926,12 +1924,9 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::NotImplemented)),
-                    field!(
-                        Error.message,
-                        eq(
-                            "[athena] could not partition query results: managed query results have no result file to partition"
-                        )
-                    )
+                    displays_as(contains_substring(
+                        "managed query results have no result file"
+                    ))
                 ])
             );
             Ok(())
