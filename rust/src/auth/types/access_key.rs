@@ -58,8 +58,7 @@ fn build_access_key(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider>
 mod tests {
     use super::*;
     use crate::auth::test_support::{
-        access_key_id, build_base_with_credentials, build_empty_profile_files, build_options,
-        requires, resolve_auth_type,
+        access_key_id, build_base_with_credentials, build_options, requires, resolve_auth_type,
     };
     use adbc_core::error::{Error, Status};
     use googletest::prelude::*;
@@ -133,30 +132,6 @@ mod tests {
 
             assert_that!(creds.secret_access_key(), eq("SECRETSTATIC"));
             assert_that!(creds.session_token(), some(eq("TOKENSTATIC")));
-        }
-
-        #[test]
-        fn test_reports_a_missing_key_as_an_internal_error_when_not_validated() {
-            let base = build_base_with_credentials("AKIDBASE");
-
-            let result = ACCESS_KEY.build(AuthInputs {
-                options: &build_options(&[]),
-                base: &base,
-                profile_files: &build_empty_profile_files(),
-            });
-
-            assert_that!(
-                result.map(|_| ()),
-                err(all![
-                    field!(&Error.status, eq(Status::Internal)),
-                    field!(
-                        Error.message,
-                        contains_substring(
-                            "could not configure credentials: athena.auth.access_key.access_key_id is not set; validate should have rejected it"
-                        )
-                    )
-                ])
-            );
         }
     }
 }

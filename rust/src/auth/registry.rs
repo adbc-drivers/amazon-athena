@@ -295,6 +295,30 @@ mod tests {
         }
     }
 
+    mod required_test {
+        use super::*;
+
+        #[test]
+        fn test_reports_a_missing_required_option_as_an_internal_error() {
+            let options = build_options(&[]);
+
+            let result = required(&options, "athena.auth.x.y");
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::Internal)),
+                    field!(
+                        Error.message,
+                        contains_substring(
+                            "could not configure credentials: athena.auth.x.y is not set; validate should have rejected it"
+                        )
+                    )
+                ])
+            );
+        }
+    }
+
     mod validate_test {
         use super::*;
 
