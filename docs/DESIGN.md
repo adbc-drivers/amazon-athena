@@ -30,7 +30,7 @@
 | `auth/registry.rs` | `AuthType` registry: the table of auth types, `lookup`, option validation (see [auth.md](auth.md)) |
 | `auth/types/` | One module per auth type: `iam.rs`, `access_key.rs`, `profile.rs`, each with its entry, any option keys it adds, and its build function |
 | `auth/options.rs` | `AuthOptions`, the auth option values set on the database |
-| `auth/pipeline.rs` | `AuthStage`, the trait every auth stage implements, and `ChainedAuthStages`, which chains two stages into a pipeline |
+| `auth/pipeline.rs` | `AuthStage`, the trait every auth stage implements, and `AuthStageChain`, which chains two stages into a pipeline |
 | `auth/stages/` | One file per stage: `default_chain.rs` (`DefaultChain`), `profile_chain.rs` (`ProfileChain`), `static_keys.rs` (`StaticKeys`) |
 | `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
 | `engine/dialect.rs` | `SqlDialect`, an engine's SQL quoting and schema-only query; `TrinoDialect`, `DuckDbDialect` |

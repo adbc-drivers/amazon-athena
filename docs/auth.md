@@ -94,7 +94,7 @@ credential. It is a struct that implements `AuthStage<In>`
 pub(crate) trait AuthStage<In> {
     type Out;
     fn run(&self, input: In) -> Result<Self::Out>;
-    fn then<B: AuthStage<Self::Out>>(self, next: B) -> ChainedAuthStages<Self, B>
+    fn then<B: AuthStage<Self::Out>>(self, next: B) -> AuthStageChain<Self, B>
     where
         Self: Sized;
 }
@@ -104,8 +104,8 @@ A stage holds its own configuration, filled from the auth options when the
 pipeline is built; reading options is not a stage. Its input is only the
 previous stage's output, or `()` for a first stage.
 
-A pipeline is a chain of stages built with `then`: `a.then(b)` is a
-`ChainedAuthStages` that runs `a` and hands its output to `b`. The bound on
+A pipeline is a chain of stages built with `then`: `a.then(b)` is an
+`AuthStageChain` that runs `a` and hands its output to `b`. The bound on
 `then` makes the compiler reject a stage whose input type does not match the
 previous stage's output, and the first failing stage ends the chain with its
 error. A chain is itself a stage, so chains nest. Each auth type's build
