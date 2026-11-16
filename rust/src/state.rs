@@ -367,3 +367,56 @@ impl AthenaState {
         Ok(Arc::new(store))
     }
 }
+
+#[cfg(test)]
+pub(crate) mod shared_examples {
+    use adbc_core::Optionable;
+    use adbc_core::error::{Error, Status};
+    use adbc_core::options::OptionValue;
+    use googletest::prelude::*;
+
+    pub(crate) fn rejects_the_stream_execution_mode_on_engine_v3<T: Optionable>(
+        target: &mut T,
+        key: T::Option,
+    ) where
+        T::Option: Clone,
+    {
+        let result = target.set_option(
+            key.clone(),
+            OptionValue::String("GetQueryResultStream".to_string()),
+        );
+
+        assert_that!(
+            result,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidArguments)),
+                displays_as(contains_substring(
+                    "\"GetQueryResultStream\" is not supported by Athena engine version 3"
+                )),
+                displays_as(contains_substring(
+                    "supported values are \"auto\", \"GetQueryResults\", \"unload_parquet\""
+                ))
+            ])
+        );
+        assert_that!(target.get_option_string(key), ok(eq("auto")));
+    }
+
+    pub(crate) fn accepts_the_stream_execution_mode_on_athena_duckdb<T: Optionable>(
+        target: &mut T,
+        key: T::Option,
+    ) where
+        T::Option: Clone,
+    {
+        target
+            .set_option(
+                key.clone(),
+                OptionValue::String("GetQueryResultStream".to_string()),
+            )
+            .unwrap_or_else(|e| panic!("set_option failed: {e}"));
+
+        assert_that!(
+            target.get_option_string(key),
+            ok(eq("GetQueryResultStream"))
+        );
+    }
+}

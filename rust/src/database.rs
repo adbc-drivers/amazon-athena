@@ -517,6 +517,10 @@ impl Optionable for AthenaDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::shared_examples::{
+        accepts_the_stream_execution_mode_on_athena_duckdb,
+        rejects_the_stream_execution_mode_on_engine_v3,
+    };
     use adbc_core::error::{Error, Result};
     use adbc_core::options::InfoCode;
     use adbc_core::{
@@ -1248,23 +1252,11 @@ mod tests {
         ) {
             let (mut connection, _) =
                 connect_counting_requests(&configured_db, "Athena engine version 3");
-            let option = OptionConnection::Other("athena.statement.execution_mode".to_string());
 
-            let result = connection.set_option(
-                option.clone(),
-                OptionValue::String("GetQueryResultStream".to_string()),
+            rejects_the_stream_execution_mode_on_engine_v3(
+                &mut connection,
+                OptionConnection::Other("athena.statement.execution_mode".to_string()),
             );
-
-            assert_that!(
-                result,
-                err(all![
-                    field!(&Error.status, eq(Status::InvalidArguments)),
-                    displays_as(contains_substring(
-                        "not supported by Athena engine version 3"
-                    ))
-                ])
-            );
-            assert_that!(connection.get_option_string(option), ok(eq("auto")));
         }
 
         #[rstest]
@@ -1272,18 +1264,10 @@ mod tests {
             configured_db: AthenaDatabase,
         ) {
             let (mut connection, _) = connect_counting_requests(&configured_db, "Athena DuckDB");
-            let option = OptionConnection::Other("athena.statement.execution_mode".to_string());
 
-            connection
-                .set_option(
-                    option.clone(),
-                    OptionValue::String("GetQueryResultStream".to_string()),
-                )
-                .unwrap_or_else(|e| panic!("set_option failed: {e}"));
-
-            assert_that!(
-                connection.get_option_string(option),
-                ok(eq("GetQueryResultStream"))
+            accepts_the_stream_execution_mode_on_athena_duckdb(
+                &mut connection,
+                OptionConnection::Other("athena.statement.execution_mode".to_string()),
             );
         }
 

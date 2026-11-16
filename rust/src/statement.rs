@@ -902,6 +902,10 @@ mod tests {
     use crate::engine::EngineProfile;
     use crate::results::stream::MANAGED_RESULTS_REFUSAL;
     use crate::results::stream::ResultStreamClient;
+    use crate::state::shared_examples::{
+        accepts_the_stream_execution_mode_on_athena_duckdb,
+        rejects_the_stream_execution_mode_on_engine_v3,
+    };
     use adbc_core::error::{Error, Result};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_ipc::writer::StreamWriter;
@@ -1667,26 +1671,27 @@ mod tests {
         #[rstest]
         fn test_rejects_the_stream_execution_mode_on_engine_v3() {
             let mut statement = offline_statement(&[]);
-            let option = OptionStatement::Other("athena.statement.execution_mode".to_string());
 
-            let result = statement.set_option(
-                option.clone(),
-                OptionValue::String("GetQueryResultStream".to_string()),
+            rejects_the_stream_execution_mode_on_engine_v3(
+                &mut statement,
+                OptionStatement::Other("athena.statement.execution_mode".to_string()),
             );
+        }
 
-            assert_that!(
-                result,
-                err(all![
-                    field!(&Error.status, eq(Status::InvalidArguments)),
-                    displays_as(contains_substring(
-                        "\"GetQueryResultStream\" is not supported by Athena engine version 3"
-                    )),
-                    displays_as(contains_substring(
-                        "supported values are \"auto\", \"GetQueryResults\", \"unload_parquet\""
-                    ))
-                ])
+        #[rstest]
+        fn test_accepts_the_stream_execution_mode_on_athena_duckdb() {
+            let mut statement = AthenaStatement::new(offline_state(
+                RuleMode::Sequential,
+                &[],
+                athena_duckdb(),
+                &offline_stream_stub(vec![]),
+                &Arc::default(),
+            ));
+
+            accepts_the_stream_execution_mode_on_athena_duckdb(
+                &mut statement,
+                OptionStatement::Other("athena.statement.execution_mode".to_string()),
             );
-            assert_that!(statement.get_option_string(option), ok(eq("auto")));
         }
     }
 
