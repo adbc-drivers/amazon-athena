@@ -900,6 +900,7 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::engine::EngineProfile;
+    use crate::results::stream::MANAGED_RESULTS_REFUSAL;
     use crate::results::stream::ResultStreamClient;
     use adbc_core::error::{Error, Result};
     use arrow_array::{Int32Array, RecordBatch};
@@ -937,8 +938,6 @@ mod tests {
     use rstest::*;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const MANAGED_RESULTS_REFUSAL: &str = r#"{"AthenaErrorCode":"INVALID_INPUT","Message":"GetQueryResultStream is supported only for queries that run on Athena DuckDB in a workgroup with managed query results enabled. Use GetQueryResults instead."}"#;
 
     type Response = http::Response<SdkBody>;
 
