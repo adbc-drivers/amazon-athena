@@ -30,7 +30,7 @@
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
 | `engine/dialect.rs` | `SqlDialect`, an engine's SQL quoting and schema-only query; `TrinoDialect`, `DuckDbDialect` |
-| `engine/routing.rs` | `ResultRouting`, the execution modes an engine accepts and the fetcher `auto` selects on it; `TrinoRouting`, `DuckDbRouting` |
+| `engine/routing.rs` | `ResultRouting`, the result fetchers an engine accepts and the one `auto` selects on it; `TrinoRouting`, `DuckDbRouting` |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
 | `results/mod.rs` | `ResultFetcher`: the two ways to read a finished query's results (`GetQueryResults`, `GetQueryResultStream`), their selection from the execution mode, the engine and the query's result storage |
@@ -100,7 +100,7 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.aws.access_key_id` | database only | Explicit access key (required when `athena.auth_type` is `"access_key"`) |
 | `athena.aws.secret_access_key` | database only | Explicit secret key (required when `athena.auth_type` is `"access_key"`) |
 | `athena.aws.session_token` | database only | Session token |
-| `athena.statement.execution_mode` | database, connection, statement | `"auto"` (default), `"GetQueryResults"`, `"GetQueryResultStream"` or `"unload_parquet"`; case-insensitive |
+| `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"`, `"GetQueryResultStream"` or `"unload_parquet"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
 | `athena.schema` | database, connection (as `CurrentSchema`) | Glue database (schema) for the query execution context; default `"default"` |
@@ -110,7 +110,7 @@ delegates to `validate_s3_location` from `state.rs` for S3 URI validation.
 | `athena.statement.unload_reader.datafusion.target_partitions` | statement | DataFusion `target_partitions` for the UNLOAD/Parquet path; default `2` |
 | `athena.query.reuse_results` | database, connection, statement | Enable query result reuse (`"true"`/`"false"`); default `"false"` |
 | `athena.query.reuse_results.max_age_minutes` | database, connection, statement | Max age in minutes of a cached result to reuse; valid range 1–10080; default unset (AWS uses 60) |
-| `athena.statement.last_execution_mode` | statement (read only) | The mode the last statement used: `GetQueryResults`, `GetQueryResultStream` or `unload_parquet` |
+| `athena.statement.last_result_fetcher` | statement (read only) | The mode the last statement used: `GetQueryResults`, `GetQueryResultStream` or `unload_parquet` |
 
 ### Validation tests (`rust/validation/`)
 
@@ -120,7 +120,7 @@ Key files:
 - `tests/conftest.py` — pytest fixtures and collection hooks
 - `tests/athena.py` — `AthenaQuirks` (driver-specific overrides, S3 locations)
 - `tests/test_aws_config.py` — authentication / credential tests
-- `tests/test_athena.py` — Athena-specific option tests (output_location, ingest locations, execution_mode)
+- `tests/test_athena.py` — Athena-specific option tests (output_location, ingest locations, result_fetcher)
 - `queries/` — `.txtcase` files with SQL + expected Arrow output
 
 ---
@@ -228,7 +228,7 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 
 ### Recommended Strategy
 
-`athena.statement.execution_mode` selects the fetcher. The default `auto` picks by engine and by where the finished query's results live: `GetQueryExecution` reports an output location for a customer-managed bucket and none for managed query results.
+`athena.statement.result_fetcher` selects the fetcher. The default `auto` picks by engine and by where the finished query's results live: `GetQueryExecution` reports an output location for a customer-managed bucket and none for managed query results.
 
 | Engine and result storage | `auto` |
 |---|---|
@@ -236,7 +236,7 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 | Athena DuckDB, managed query results | Method C |
 | Athena DuckDB, customer-managed bucket | Method A |
 
-`GetQueryResultStream` is rejected on engine version 3. `unload_parquet` wraps `SELECT` statements in UNLOAD (Method B) and reads every other statement through Method A. `execute_update` reports no row count. `athena.statement.last_execution_mode` reports the fetcher the last statement selected.
+`GetQueryResultStream` is rejected on engine version 3. `unload_parquet` wraps `SELECT` statements in UNLOAD (Method B) and reads every other statement through Method A. `execute_update` reports no row count. `athena.statement.last_result_fetcher` reports the fetcher the last statement selected.
 
 ---
 
@@ -519,7 +519,7 @@ SELECT * FROM (<user_query>) AS _adbc_schema_only LIMIT 0
 
 This returns an empty result set with full column metadata. Used for `AdbcStatementExecuteSchema`.
 
-`execute_schema` runs a query (quotas and billing apply) and reads the schema through the fetcher the execution mode selects. It never uses result reuse.
+`execute_schema` runs a query (quotas and billing apply) and reads the schema through the fetcher `athena.statement.result_fetcher` selects. It never uses result reuse.
 
 Handling by statement type (`schema_only_statement` in `sql_text.rs`, keyed on the first keyword after comments and parentheses):
 - `SELECT`, `WITH`, `VALUES`, `TABLE`, `USING`: wrapped as above
@@ -568,9 +568,9 @@ Athena Workgroups control query execution settings (results S3 location, data us
 
 `Statement::execute_partitions` and `Connection::read_partition` allow callers to distribute result reading across workers without streaming all data through a single connection.
 
-#### Execution modes and partition counts
+#### Result fetchers and partition counts
 
-| Execution mode | Partition count | File type |
+| Result fetcher | Partition count | File type |
 |---|---|---|
 | `GetQueryResults` and `auto` | 1 | CSV (none for managed query results) |
 | `GetQueryResultStream` | none | |
@@ -588,7 +588,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | Field | Values | Notes |
 |---|---|---|
 | `location` | S3 URI | Path to the individual result file |
-| `file_type` | `"parquet"` or `"csv"` | Determined by the active execution mode |
+| `file_type` | `"parquet"` or `"csv"` | Determined by the active result fetcher |
 | `query_id` | Athena `QueryExecutionId` | Used by `read_partition` for CSV result paging |
 
 #### Lifecycle and cleanup
@@ -677,7 +677,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.output_location` | string | — | S3 URI for query results (e.g. `s3://bucket/prefix/`) |
 | `athena.ingest.location` | string | — | Target table S3 location for bulk ingestion |
 | `athena.ingest.staging_location` | string | — | Staging S3 URI for bulk ingestion |
-| `athena.statement.execution_mode` | string | `auto` | `auto`, `GetQueryResults`, `GetQueryResultStream` or `unload_parquet`: controls result retrieval method |
+| `athena.statement.result_fetcher` | string | `auto` | `auto`, `GetQueryResults`, `GetQueryResultStream` or `unload_parquet`: controls result retrieval method |
 
 ---
 

@@ -91,7 +91,7 @@ class AthenaQuirks(model.DriverQuirks):
             if name.endswith("_unload_parquet"):
                 continue
             statement = query.metadata().setup.statement
-            if statement and "athena.statement.execution_mode" in statement.options:
+            if statement and "athena.statement.result_fetcher" in statement.options:
                 continue
 
             new_name = f"{name}_unload_parquet"
@@ -105,7 +105,7 @@ class AthenaQuirks(model.DriverQuirks):
                     "setup": {
                         "statement": {
                             "options": {
-                                "athena.statement.execution_mode": {
+                                "athena.statement.result_fetcher": {
                                     "apply": "unload_parquet",
                                     "revert": "auto",
                                 }

@@ -1223,7 +1223,7 @@ mod tests {
         ) {
             configured_db
                 .set_option(
-                    OptionDatabase::Other("athena.statement.execution_mode".to_string()),
+                    OptionDatabase::Other("athena.statement.result_fetcher".to_string()),
                     OptionValue::String("GetQueryResultStream".to_string()),
                 )
                 .unwrap_or_else(|e| panic!("set_option failed: {e}"));
@@ -1255,7 +1255,7 @@ mod tests {
 
             rejects_the_stream_execution_mode_on_engine_v3(
                 &mut connection,
-                OptionConnection::Other("athena.statement.execution_mode".to_string()),
+                OptionConnection::Other("athena.statement.result_fetcher".to_string()),
             );
         }
 
@@ -1267,7 +1267,7 @@ mod tests {
 
             accepts_the_stream_execution_mode_on_athena_duckdb(
                 &mut connection,
-                OptionConnection::Other("athena.statement.execution_mode".to_string()),
+                OptionConnection::Other("athena.statement.result_fetcher".to_string()),
             );
         }
 

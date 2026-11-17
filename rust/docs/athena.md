@@ -79,7 +79,7 @@ Examples:
 - `athena://my-work-group` (connects using `my-work-group`)
 
 The URI sets the work group. All other connection options (AWS credentials,
-S3 locations, execution mode, etc.) must be supplied as separate driver
+S3 locations, result fetcher, etc.) must be supplied as separate driver
 options. Options provided alongside the URI take precedence over values
 derived from it — for example, setting both `athena://my-work-group` and
 `athena.work_group` will use the value from `athena.work_group`.
@@ -126,10 +126,10 @@ dbapi.connect(
 : Type: integer. Default: `2`.
 
   Number of parallel worker tasks used to download and decode Parquet files
-  from S3 when using `unload_parquet` execution mode. Increase this to improve
+  from S3 when using the `unload_parquet` result fetcher. Increase this to improve
   throughput when result sets are spread across many files.
 
-``athena.statement.execution_mode``
+``athena.statement.result_fetcher``
 : Type: string (`"auto"`, `"GetQueryResults"`, `"GetQueryResultStream"` or
   `"unload_parquet"`). Default: `"auto"`.
 

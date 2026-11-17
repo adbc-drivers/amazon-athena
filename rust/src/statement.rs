@@ -275,7 +275,7 @@ impl AthenaStatement {
                 .as_ref()
                 .ok_or_else(|| {
                     ErrorHelper::invalid_state()
-                .message("athena.output_location must be set to use unload_parquet execution mode")
+                .message("athena.output_location must be set to use the unload_parquet result fetcher")
                 .to_adbc()
                 })?;
 
@@ -564,7 +564,7 @@ impl AthenaStatement {
                 .as_ref()
                 .ok_or_else(|| {
                     ErrorHelper::invalid_state()
-                .message("athena.output_location must be set to use unload_parquet execution mode")
+                .message("athena.output_location must be set to use the unload_parquet result fetcher")
                 .to_adbc()
                 })?;
 
@@ -832,7 +832,7 @@ impl Optionable for AthenaStatement {
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
         match &key {
-            OptionStatement::Other(k) if k.as_str() == "athena.statement.last_execution_mode" => {
+            OptionStatement::Other(k) if k.as_str() == "athena.statement.last_result_fetcher" => {
                 match &self.last_execution_mode {
                     Some(mode) => Ok(mode.to_string()),
                     None => Err(ErrorHelper::invalid_state()
@@ -1340,13 +1340,13 @@ mod tests {
 
     fn last_execution_mode(statement: &AthenaStatement) -> Result<String> {
         statement.get_option_string(OptionStatement::Other(
-            "athena.statement.last_execution_mode".to_string(),
+            "athena.statement.last_result_fetcher".to_string(),
         ))
     }
 
     fn set_stream_execution_mode(statement: &mut AthenaStatement) -> Result<()> {
         statement.set_option(
-            OptionStatement::Other("athena.statement.execution_mode".to_string()),
+            OptionStatement::Other("athena.statement.result_fetcher".to_string()),
             OptionValue::String("GetQueryResultStream".to_string()),
         )
     }
@@ -1648,7 +1648,7 @@ mod tests {
             ) -> Result<()> {
                 let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
                 statement.set_option(
-                    OptionStatement::Other("athena.statement.execution_mode".to_string()),
+                    OptionStatement::Other("athena.statement.result_fetcher".to_string()),
                     OptionValue::String("unload_parquet".to_string()),
                 )?;
                 statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
@@ -1656,7 +1656,7 @@ mod tests {
                 statement.execute_schema()?;
 
                 let last_execution_mode = statement.get_option_string(OptionStatement::Other(
-                    "athena.statement.last_execution_mode".to_string(),
+                    "athena.statement.last_result_fetcher".to_string(),
                 ));
                 assert_that!(last_execution_mode, ok(eq("GetQueryResults")));
                 Ok(())
@@ -1673,7 +1673,7 @@ mod tests {
 
             rejects_the_stream_execution_mode_on_engine_v3(
                 &mut statement,
-                OptionStatement::Other("athena.statement.execution_mode".to_string()),
+                OptionStatement::Other("athena.statement.result_fetcher".to_string()),
             );
         }
 
@@ -1689,7 +1689,7 @@ mod tests {
 
             accepts_the_stream_execution_mode_on_athena_duckdb(
                 &mut statement,
-                OptionStatement::Other("athena.statement.execution_mode".to_string()),
+                OptionStatement::Other("athena.statement.result_fetcher".to_string()),
             );
         }
     }

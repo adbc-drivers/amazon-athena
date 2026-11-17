@@ -100,7 +100,7 @@ impl std::str::FromStr for ExecutionMode {
             .find(|mode| mode.to_string().eq_ignore_ascii_case(value))
             .ok_or_else(|| {
                 ErrorHelper::invalid_argument()
-                    .context("set athena.statement.execution_mode")
+                    .context("set athena.statement.result_fetcher")
                     .message(format!(
                         "value must be one of {}",
                         quoted_mode_names(&ExecutionMode::ALL)
@@ -187,7 +187,7 @@ pub(crate) fn validate_execution_mode(
         return Ok(());
     }
     Err(ErrorHelper::invalid_argument()
-        .context("set athena.statement.execution_mode")
+        .context("set athena.statement.result_fetcher")
         .message(format!(
             "\"{}\" is not supported by {}; supported values are {}",
             configuration.execution_mode,
@@ -213,7 +213,7 @@ pub(crate) fn validate_output_location(value: &str) -> Result<()> {
     validate_s3_location("athena.output_location", value)
 }
 
-/// Parse `athena.statement.execution_mode` from a string value.
+/// Parse `athena.statement.result_fetcher` from a string value.
 fn quoted_mode_names(modes: &[ExecutionMode]) -> String {
     modes
         .iter()
@@ -260,7 +260,7 @@ impl ConnectionConfiguration {
                 self.ingest_staging_location = Some(v.to_string());
                 Ok(true)
             }
-            "athena.statement.execution_mode" => {
+            "athena.statement.result_fetcher" => {
                 let v = ErrorHelper::option_as_string(&key, value)?;
                 self.execution_mode = v.parse()?;
                 Ok(true)
@@ -314,7 +314,7 @@ impl ConnectionConfiguration {
             "athena.output_location" => self.output_location.clone().map(Ok),
             "athena.ingest.location" => self.ingest_location.clone().map(Ok),
             "athena.ingest.staging_location" => self.ingest_staging_location.clone().map(Ok),
-            "athena.statement.execution_mode" => Some(Ok(self.execution_mode.to_string())),
+            "athena.statement.result_fetcher" => Some(Ok(self.execution_mode.to_string())),
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),
