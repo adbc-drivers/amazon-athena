@@ -188,13 +188,13 @@ There are three practical result retrieval strategies:
 
 [API Reference](https://docs.aws.amazon.com/athena/latest/APIReference/API_GetQueryResults.html)
 
-Results are stored as a CSV file in S3 and then paged back through the `GetQueryResults` API. The API returns rows where **all values are encoded as strings** (`VarCharValue`). The driver must convert these strings into the appropriate Arrow types.
+Results are stored as a CSV file in S3 and then paged back through the `GetQueryResults` API. The API returns rows where **all values are encoded as strings** (`VarCharValue`). The driver must convert these strings into the appropriate Arrow types. This is the default path.
 
 - Maximum 1000 rows per API call; pagination required for larger result sets
 - Does **not** require any user-managed S3 staging bucket
 - Schema is available via `ResultSetMetadata` → `ColumnInfo` (includes type name, precision, scale, nullable)
 
-**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration.
+**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration. On Athena DuckDB this path maps every column to `Utf8`.
 
 #### Method B: UNLOAD to Parquet (Opt-In)
 
@@ -216,7 +216,7 @@ Results are written as Parquet files to S3, then downloaded and read using the `
 - Maximum 100 partitions per `UNLOAD` operation
 - Orphaned data is not cleaned up on failure automatically; the driver should attempt best-effort cleanup
 
-**Caveats:** Only works for `SELECT` queries. The driver wraps a statement in `UNLOAD` only when its first keyword after comments and parentheses is `SELECT`, or `WITH` followed by a `SELECT` (`is_select_query`); every other statement is read through Method A.
+**Caveats:** Only works for `SELECT` queries: the driver wraps a statement in `UNLOAD` only when its first keyword after comments and parentheses is `SELECT`, or `WITH` followed by a `SELECT` (`is_select_query`).
 
 #### Method C: `GetQueryResultStream` (Athena DuckDB, the `auto` default)
 
@@ -225,8 +225,6 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 - Available for managed query results only; needs `athena:GetQueryResultStream`. Engine version 3 is never asked.
 - No fallback: a refused stream fails the statement.
 - Types and `ATHENA:` field metadata are forwarded as the engine serves them; the driver decodes nothing.
-
-**Caveats:** On Athena DuckDB the `GetQueryResults` path (Method A) maps every column to `Utf8`.
 
 ### Recommended Strategy
 
