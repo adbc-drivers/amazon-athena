@@ -336,7 +336,9 @@ impl AthenaState {
     pub(crate) fn try_set_option(&mut self, key: &str, value: &OptionValue) -> Result<bool> {
         let previous_mode = self.connection_configuration.execution_mode;
         let handled = self.connection_configuration.try_set_option(key, value)?;
-        if let Err(e) = validate_execution_mode(&self.connection_configuration, self.engine) {
+        if self.connection_configuration.execution_mode != previous_mode
+            && let Err(e) = validate_execution_mode(&self.connection_configuration, self.engine)
+        {
             self.connection_configuration.execution_mode = previous_mode;
             return Err(e);
         }
