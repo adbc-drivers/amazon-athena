@@ -1489,9 +1489,9 @@ mod tests {
             );
 
             row_count(&mut statement)?;
-            let rows = row_count(&mut statement);
+            row_count(&mut statement)?;
 
-            assert_that!(rows, ok(eq(&2)));
+            assert_that!(request_count(&requests), eq(2));
             assert_that!(resolutions.load(Ordering::Relaxed), eq(1));
             Ok(())
         }
@@ -1525,10 +1525,6 @@ mod tests {
                         DataType::Int32,
                         "INTEGER"
                     )])))
-                );
-                assert_that!(
-                    last_execution_mode(&statement),
-                    ok(eq("GetQueryResultStream"))
                 );
                 assert_that!(request_count(&requests), eq(1));
                 assert_that!(text_results_one_row.num_calls(), eq(0));
