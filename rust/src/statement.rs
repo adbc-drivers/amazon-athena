@@ -1420,7 +1420,7 @@ mod tests {
         }
 
         #[rstest]
-        fn test_asks_the_stream_again_after_a_refusal(
+        fn test_does_not_remember_a_refusal_between_executions(
             query_succeeds: [Rule; 2],
             text_results_one_row: Rule,
         ) -> Result<()> {
