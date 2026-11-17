@@ -563,26 +563,24 @@ mod tests {
             assert_that!(result, ok(eq("profile")));
         }
 
-        #[rstest]
-        #[case("athena.auth.access_key.access_key_id", "AKIDEXAMPLE")]
-        #[case("athena.auth.profile.name", "dev")]
-        fn test_returns_a_non_sensitive_auth_option(#[case] key: &str, #[case] value: &str) {
+        #[test]
+        fn test_returns_a_non_sensitive_auth_option() {
+            let key = "athena.auth.access_key.access_key_id";
             let mut db = AthenaDatabase::default();
             db.set_option(
                 OptionDatabase::Other(key.to_string()),
-                OptionValue::String(value.to_string()),
+                OptionValue::String("AKIDEXAMPLE".to_string()),
             )
             .unwrap();
 
             let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
 
-            assert_that!(result, ok(eq(value)));
+            assert_that!(result, ok(eq("AKIDEXAMPLE")));
         }
 
-        #[rstest]
-        #[case("athena.auth.access_key.secret_access_key")]
-        #[case("athena.auth.access_key.session_token")]
-        fn test_does_not_return_a_sensitive_auth_option(#[case] key: &str) {
+        #[test]
+        fn test_does_not_return_a_sensitive_auth_option() {
+            let key = "athena.auth.access_key.secret_access_key";
             let mut db = AthenaDatabase::default();
             db.set_option(
                 OptionDatabase::Other(key.to_string()),

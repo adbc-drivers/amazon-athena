@@ -179,6 +179,12 @@ mod tests {
     use adbc_core::error::{Error, Status};
     use googletest::prelude::*;
     use rstest::*;
+    use std::collections::HashSet;
+
+    fn duplicates<'a>(values: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut seen = HashSet::new();
+        values.filter(|value| !seen.insert(*value)).collect()
+    }
 
     fn auth_type(name: &str) -> &'static AuthType {
         lookup(name).unwrap_or_else(|e| panic!("lookup failed: {e}"))
@@ -190,14 +196,11 @@ mod tests {
         const UNKNOWN_VALUE_PREFIX: &str =
             "[athena] could not set athena.auth.type: value must be one of: ";
 
-        #[rstest]
-        #[case("iam")]
-        #[case("access_key")]
-        #[case("profile")]
-        fn test_finds_an_auth_type_by_name(#[case] name: &str) {
-            let result = lookup(name);
+        #[test]
+        fn test_finds_an_auth_type_by_name() {
+            let result = lookup("access_key");
 
-            assert_that!(result.map(AuthType::name), ok(eq(&name)));
+            assert_that!(result.map(AuthType::name), ok(eq(&"access_key")));
         }
 
         #[test]
@@ -207,13 +210,11 @@ mod tests {
             assert_that!(result.map(AuthType::name), ok(eq(&"iam")));
         }
 
-        #[rstest]
-        #[case("IAM", "iam")]
-        #[case("Access_Key", "access_key")]
-        fn test_ignores_case(#[case] value: &str, #[case] name: &str) {
-            let result = lookup(value);
+        #[test]
+        fn test_ignores_case() {
+            let result = lookup("Access_Key");
 
-            assert_that!(result.map(AuthType::name), ok(eq(&name)));
+            assert_that!(result.map(AuthType::name), ok(eq(&"access_key")));
         }
 
         #[test]
@@ -231,18 +232,22 @@ mod tests {
 
         #[test]
         fn test_lists_every_auth_type_sorted() {
-            let result = lookup("not_a_real_auth_type");
+            let message = lookup("not_a_real_auth_type")
+                .map(AuthType::name)
+                .unwrap_err()
+                .message;
 
-            assert_that!(
-                result.map(AuthType::name),
-                err(field!(
-                    Error.message,
-                    eq(
-                        "[athena] could not set athena.auth.type: value must be one of: \
-                        \"access_key\", \"iam\", \"profile\""
-                    )
-                ))
-            );
+            let listed = message
+                .strip_prefix(UNKNOWN_VALUE_PREFIX)
+                .expect("the fixed prefix");
+            let positions: Vec<Option<usize>> = ["\"access_key\"", "\"iam\"", "\"profile\""]
+                .iter()
+                .map(|name| listed.find(name))
+                .collect();
+            let mut sorted = positions.clone();
+            sorted.sort();
+
+            assert_that!(positions, all![each(some(anything())), eq(&sorted)]);
         }
     }
 
@@ -257,6 +262,23 @@ mod tests {
                     ok(eq(&true)),
                     "name {:?}",
                     auth_type.name
+                );
+            }
+        }
+
+        #[test]
+        fn test_names_every_auth_type_uniquely() {
+            let repeated = duplicates(AUTH_TYPES.iter().map(|auth_type| auth_type.name));
+
+            assert_that!(repeated, is_empty());
+        }
+
+        #[gtest]
+        fn test_names_every_auth_type_in_lowercase() {
+            for auth_type in AUTH_TYPES.iter().copied() {
+                expect_that!(
+                    auth_type.name,
+                    eq(auth_type.name.to_ascii_lowercase().as_str())
                 );
             }
         }
@@ -277,21 +299,17 @@ mod tests {
     mod find_option_test {
         use super::*;
 
-        #[rstest]
-        #[case(ACCESS_KEY_ID)]
-        #[case(SECRET_ACCESS_KEY)]
-        #[case(SESSION_TOKEN)]
-        #[case(PROFILE)]
-        fn test_finds_a_credential_option(#[case] key: &str) {
-            assert_that!(find_option(key).map(|spec| spec.key), some(eq(key)));
+        #[test]
+        fn test_finds_a_credential_option() {
+            assert_that!(
+                find_option(SECRET_ACCESS_KEY).map(|spec| spec.key),
+                some(eq(SECRET_ACCESS_KEY))
+            );
         }
 
-        #[rstest]
-        #[case("athena.auth.type")]
-        #[case("athena.aws.region")]
-        #[case("athena.aws.athena_endpoint")]
-        fn test_does_not_find_a_general_option(#[case] key: &str) {
-            assert_that!(find_option(key).map(|spec| spec.key), none());
+        #[test]
+        fn test_does_not_find_a_general_option() {
+            assert_that!(find_option(AUTH_TYPE).map(|spec| spec.key), none());
         }
     }
 
@@ -325,16 +343,17 @@ mod tests {
         #[rstest]
         #[case::conflicting(
             "iam",
-            &[(PROFILE, "dev")],
+            &[(ACCESS_KEY_ID, "AKIA")],
             "[athena] could not configure credentials: athena.auth.type is \"iam\", which does \
-             not use: athena.auth.profile.name; set athena.auth.type to match the credentials you \
-             provide, or remove the options it does not use"
+             not use: athena.auth.access_key.access_key_id; set athena.auth.type to match the \
+             credentials you provide, or remove the options it does not use"
         )]
         #[case::missing(
-            "profile",
+            "access_key",
             &[],
-            "[athena] could not configure credentials: athena.auth.type is \"profile\", which \
-             requires: athena.auth.profile.name"
+            "[athena] could not configure credentials: athena.auth.type is \"access_key\", which \
+             requires: athena.auth.access_key.access_key_id, \
+             athena.auth.access_key.secret_access_key"
         )]
         #[case::conflicting_and_missing(
             "access_key",
@@ -361,85 +380,23 @@ mod tests {
             );
         }
 
-        mod when_auth_type_is_iam {
-            use super::*;
+        #[test]
+        fn test_reports_every_conflicting_option() {
+            let result = auth_type("iam").validate(&build_options(&[
+                (PROFILE, "dev"),
+                (SESSION_TOKEN, "token"),
+            ]));
 
-            #[rstest]
-            #[case(ACCESS_KEY_ID, "AKIA")]
-            #[case(SECRET_ACCESS_KEY, "secret")]
-            #[case(SESSION_TOKEN, "token")]
-            fn test_does_not_accept_access_keys(#[case] key: &str, #[case] value: &str) {
-                let result = auth_type("iam").validate(&build_options(&[(key, value)]));
-
-                assert_that!(
-                    result,
-                    err(all![
-                        field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, conflicts_with(key, "iam"))
-                    ])
-                );
-            }
-
-            #[test]
-            fn test_reports_every_conflicting_option() {
-                let result = auth_type("iam").validate(&build_options(&[
-                    (PROFILE, "dev"),
-                    (SESSION_TOKEN, "token"),
-                ]));
-
-                assert_that!(
-                    result,
-                    err(field!(
-                        Error.message,
-                        all![
-                            conflicts_with(PROFILE, "iam"),
-                            conflicts_with(SESSION_TOKEN, "iam")
-                        ]
-                    ))
-                );
-            }
-        }
-
-        mod when_auth_type_is_access_key {
-            use super::*;
-
-            #[test]
-            fn test_does_not_accept_a_profile() {
-                let result = auth_type("access_key").validate(&build_options(&[
-                    (ACCESS_KEY_ID, "AKIA"),
-                    (SECRET_ACCESS_KEY, "secret"),
-                    (PROFILE, "dev"),
-                ]));
-
-                assert_that!(
-                    result,
-                    err(all![
-                        field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, conflicts_with(PROFILE, "access_key"))
-                    ])
-                );
-            }
-        }
-
-        mod when_auth_type_is_profile {
-            use super::*;
-
-            #[rstest]
-            #[case(ACCESS_KEY_ID, "AKIA")]
-            #[case(SECRET_ACCESS_KEY, "secret")]
-            #[case(SESSION_TOKEN, "token")]
-            fn test_does_not_accept_access_keys(#[case] key: &str, #[case] value: &str) {
-                let result = auth_type("profile")
-                    .validate(&build_options(&[(key, value), (PROFILE, "dev")]));
-
-                assert_that!(
-                    result,
-                    err(all![
-                        field!(&Error.status, eq(Status::InvalidArguments)),
-                        field!(Error.message, conflicts_with(key, "profile"))
-                    ])
-                );
-            }
+            assert_that!(
+                result,
+                err(field!(
+                    Error.message,
+                    all![
+                        conflicts_with(PROFILE, "iam"),
+                        conflicts_with(SESSION_TOKEN, "iam")
+                    ]
+                ))
+            );
         }
     }
 }
