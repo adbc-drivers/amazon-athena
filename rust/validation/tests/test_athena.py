@@ -290,8 +290,8 @@ def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """Under auto a managed-results work group reads through the stream and a
-    customer-bucket work group through GetQueryResults; a pinned
-    GetQueryResultStream reads the former and is refused on the latter."""
+    customer-bucket work group through GetQueryResults; an explicit
+    GetQueryResultStream mode reads the former and is refused on the latter."""
     option = "athena.statement.last_execution_mode"
     with adbc_driver_manager.dbapi.connect(
         driver=driver_path, db_kwargs=db_kwargs, autocommit=True

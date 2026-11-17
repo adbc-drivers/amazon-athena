@@ -1341,7 +1341,7 @@ mod tests {
         ))
     }
 
-    fn pin_stream(statement: &mut AthenaStatement) -> Result<()> {
+    fn set_stream_execution_mode(statement: &mut AthenaStatement) -> Result<()> {
         statement.set_option(
             OptionStatement::Other("athena.statement.execution_mode".to_string()),
             OptionValue::String("GetQueryResultStream".to_string()),
@@ -1433,7 +1433,7 @@ mod tests {
                 &[&start, &poll, &text_results_one_row],
                 &requests,
             );
-            pin_stream(&mut statement)?;
+            set_stream_execution_mode(&mut statement)?;
 
             let first = statement.execute().map(|_| ());
             let second = statement.execute().map(|_| ());
@@ -1446,7 +1446,7 @@ mod tests {
         }
 
         #[rstest]
-        fn test_asks_the_pinned_stream_for_a_customer_bucket_result(
+        fn test_asks_the_stream_for_a_customer_bucket_result_in_stream_mode(
             text_results_one_row: Rule,
         ) -> Result<()> {
             let [start, poll] =
@@ -1457,7 +1457,7 @@ mod tests {
                 &[&start, &poll, &text_results_one_row],
                 &requests,
             );
-            pin_stream(&mut statement)?;
+            set_stream_execution_mode(&mut statement)?;
 
             let result = statement.execute().map(|_| ());
 
@@ -1886,7 +1886,7 @@ mod tests {
         use super::*;
 
         #[rstest]
-        fn test_fails_as_not_supported_when_the_stream_is_pinned(
+        fn test_fails_as_not_supported_in_stream_execution_mode(
             query_succeeds: [Rule; 2],
         ) -> Result<()> {
             let [start, poll] = query_succeeds;
@@ -1895,7 +1895,7 @@ mod tests {
                 &[&start, &poll],
                 &offline_stream_stub(vec![]),
             );
-            pin_stream(&mut statement)?;
+            set_stream_execution_mode(&mut statement)?;
 
             let result = statement.execute_partitions().map(|_| ());
 
