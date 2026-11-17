@@ -375,9 +375,6 @@ impl std::fmt::Display for ResultStreamError {
 impl std::error::Error for ResultStreamError {}
 
 #[cfg(test)]
-pub(crate) use get_query_result_stream::MANAGED_RESULTS_REFUSAL;
-
-#[cfg(test)]
 mod get_query_result_stream {
     use super::*;
     use adbc_core::error::{Error, Result, Status};
@@ -392,7 +389,7 @@ mod get_query_result_stream {
     use rstest::rstest;
 
     const ARROW_STREAM: &[u8] = b"opaque arrow bytes";
-    pub(crate) const MANAGED_RESULTS_REFUSAL: &str = r#"{"AthenaErrorCode":"INVALID_INPUT","Message":"GetQueryResultStream is supported only for queries that run on Athena DuckDB in a workgroup with managed query results enabled. Use GetQueryResults instead."}"#;
+    const MANAGED_RESULTS_REFUSAL: &str = r#"{"AthenaErrorCode":"INVALID_INPUT","Message":"GetQueryResultStream is supported only for queries that run on Athena DuckDB in a workgroup with managed query results enabled. Use GetQueryResults instead."}"#;
     const REQUEST_ID: &str = "11111111-2222-3333-4444-555555555555";
 
     #[derive(Debug)]
