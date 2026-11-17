@@ -670,7 +670,7 @@ impl AthenaStatement {
         let csv_location = result.output_location.ok_or_else(|| {
             ErrorHelper::not_supported()
                 .context("partition query results")
-                .message("managed query results have no result file to partition")
+                .message("partitioned reads are currently not supported when using managed query results")
                 .to_adbc()
         })?;
         let schema = GetQueryResults
@@ -760,7 +760,9 @@ impl Statement for AthenaStatement {
         {
             return Err(ErrorHelper::not_supported()
                 .context("partition query results")
-                .message("the result stream has no partitions; use execute")
+                .message(
+                    "partitioned reads are currently not supported when using GetQueryResultStream",
+                )
                 .to_adbc());
         }
         self.execute_partitions_csv(&query)
@@ -1900,7 +1902,9 @@ mod tests {
                 result,
                 err(all![
                     field!(&Error.status, eq(Status::NotImplemented)),
-                    displays_as(contains_substring("the result stream has no partitions"))
+                    displays_as(contains_substring(
+                        "not supported when using GetQueryResultStream"
+                    ))
                 ])
             );
             assert_that!(start.num_calls(), eq(0));
@@ -1926,7 +1930,7 @@ mod tests {
                 err(all![
                     field!(&Error.status, eq(Status::NotImplemented)),
                     displays_as(contains_substring(
-                        "managed query results have no result file"
+                        "not supported when using managed query results"
                     ))
                 ])
             );
