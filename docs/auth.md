@@ -81,8 +81,8 @@ still builds the default chain; `access_key` does not use it.
 3. Add the entry to `AUTH_TYPES` in `auth/registry.rs`. Parsing
    `athena.auth.type`, its "value must be one of: ..." error, and the option
    checks come from the table.
-4. Test its own options and build in its module, and any conflict with
-   another auth type's options in `auth/registry.rs`.
+4. Test its own options and build in its module; the shared tests in
+   `auth/registry.rs` and `database.rs` need no new cases.
 
 ## Stages and pipelines
 
@@ -100,9 +100,9 @@ pub(crate) trait AuthStage<In> {
 }
 ```
 
-A stage holds its own configuration, filled from the auth options when the
-pipeline is built; reading options is not a stage. Its input is only the
-previous stage's output, or `()` for a first stage.
+A stage holds its own configuration, filled when the pipeline is built;
+reading options is not a stage. Its input is only the previous stage's
+output, or `()` for a first stage.
 
 A pipeline is a chain of stages built with `then`: `a.then(b)` is an
 `AuthStageChain` that runs `a` and hands its output to `b`. The bound on
@@ -122,50 +122,4 @@ under `auth/stages/` (`default_chain.rs`, `profile_chain.rs`,
 | `access_key` | `StaticKeys` | access key id, secret access key, session token |
 | `profile` | `ProfileChain` | the profile name, the base config and the loader's profile files |
 
-Stages are synchronous and run when the connection is built. The other
-stages are planned for the federated auth types (IAM Identity Center and
-trusted identity propagation, SAML, OIDC/JWT, DataZone), along with an
-instance profile stage; those chain several stages.
-
-```mermaid
-flowchart LR
-    SJWT[static_jwt]
-    BOIDC[browser_oidc_login]
-    IDC[idc_browser_login]
-    SAMLIN[SAML logins<br/>okta / adfs / ping /<br/>azure_ad / browser_saml]
-    NAT[native credentials<br/>default / profile /<br/>static]
-
-    TIP[tip_workflow]
-    WID[web_identity]
-    SSO[sso_role_credentials]
-    RED[redeem_token]
-    SAMLR[saml_role]
-    DZ[datazone_vending]
-
-    P[Credentials provider]
-
-    SJWT -- JWT --> TIP
-    SJWT -- JWT --> WID
-    BOIDC -- JWT --> TIP
-    IDC -- SsoToken --> SSO
-    IDC -- SsoToken --> RED
-    SAMLIN -- SamlToken --> SAMLR
-    RED -- creds --> DZ
-    NAT -- creds --> DZ
-
-    TIP --> P
-    WID --> P
-    SSO --> P
-    SAMLR --> P
-    DZ --> P
-    NAT --> P
-
-    classDef added fill:#14532d,stroke:#86efac,color:#fff
-    classDef subject fill:#1e3a5f,stroke:#93c5fd,color:#fff
-    class NAT added
-    class P subject
-```
-
-The green node is implemented; the unstyled nodes are planned. Each arrow is
-what one stage hands to the next, and each auth type is one pipeline to the
-provider.
+Stages are synchronous and run when the connection is built.

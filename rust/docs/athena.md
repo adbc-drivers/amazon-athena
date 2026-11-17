@@ -193,7 +193,7 @@ dbapi.connect(
 : Type: string. Default: not set. Required when `athena.auth.type` is
   `access_key`.
 
-  AWS access key ID.
+  AWS access key ID. Not recommended for production.
 
 ``athena.auth.access_key.secret_access_key``
 : Type: string. Default: not set. Required when `athena.auth.type` is
