@@ -15,7 +15,10 @@
 use crate::connection::AthenaConnection;
 use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
-use crate::state::{AthenaState, AuthType, ConnectionConfiguration, parse_auth_type};
+use crate::results::stream::ResultStreamClient;
+use crate::state::{
+    AthenaState, AuthType, ConnectionConfiguration, parse_auth_type, validate_execution_mode,
+};
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
@@ -187,8 +190,8 @@ impl AthenaDatabase {
             aws_profile.as_deref(),
         )?;
 
-        let (athena_client, s3_client, glue_client, credentials_provider, aws_region) = rt
-            .block_on(async {
+        let (athena_client, s3_client, glue_client, credentials_provider, config) =
+            rt.block_on(async {
                 builder = builder.framework_metadata(
                     aws_config::FrameworkMetadata::new(
                         "AthenaADBC",
@@ -262,9 +265,8 @@ impl AthenaDatabase {
                 let config = builder.load().await;
                 let credentials_provider: Option<SharedCredentialsProvider> =
                     config.credentials_provider();
-                let resolved_region: Option<String> = config.region().map(|r| r.to_string());
                 let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
-                if let Some(endpoint_url) = athena_endpoint {
+                if let Some(endpoint_url) = &athena_endpoint {
                     athena_config = athena_config.endpoint_url(endpoint_url);
                 }
                 let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
@@ -280,9 +282,10 @@ impl AthenaDatabase {
                     s3_client,
                     glue_client,
                     credentials_provider,
-                    resolved_region,
+                    config,
                 ))
             })?;
+        let aws_region: Option<String> = config.region().map(|r| r.to_string());
 
         let engine =
             rt.block_on(self.load_engine(&athena_client, &connection_configuration.work_group))?;
@@ -291,6 +294,15 @@ impl AthenaDatabase {
             engine_version = engine.version_string(),
             "connected"
         );
+        validate_execution_mode(&self.connection_configuration, engine)?;
+
+        let result_stream = rt.block_on(ResultStreamClient::for_connection(
+            engine,
+            athena_endpoint.as_deref(),
+            &config,
+            athena_client.config(),
+            credentials_provider.clone(),
+        ))?;
 
         let state = AthenaState {
             rt,
@@ -303,6 +315,7 @@ impl AthenaDatabase {
                 ..self.connection_configuration.clone()
             },
             engine,
+            result_stream,
         };
         Ok(AthenaConnection::new(state))
     }
@@ -504,6 +517,10 @@ impl Optionable for AthenaDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::shared_examples::{
+        accepts_the_stream_execution_mode_on_athena_duckdb,
+        rejects_the_stream_execution_mode_on_engine_v3,
+    };
     use adbc_core::error::{Error, Result};
     use adbc_core::options::InfoCode;
     use adbc_core::{
@@ -1198,6 +1215,60 @@ mod tests {
                 connect_counting_requests(&configured_db, effective_engine_version);
 
             assert_that!(vendor_version(&connection), eq(effective_engine_version));
+        }
+
+        #[rstest]
+        fn test_rejects_the_stream_execution_mode_on_an_engine_v3_work_group(
+            mut configured_db: AthenaDatabase,
+        ) {
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.statement.result_fetcher".to_string()),
+                    OptionValue::String("GetQueryResultStream".to_string()),
+                )
+                .unwrap_or_else(|e| panic!("set_option failed: {e}"));
+            let http_client = infallible_client_fn(|req| {
+                valid_work_group_response(&req, "Athena engine version 3")
+            });
+            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(http_client);
+
+            let result = configured_db.create_connection(vec![], builder).map(|_| ());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    displays_as(contains_substring(
+                        "not supported by Athena engine version 3"
+                    ))
+                ])
+            );
+        }
+
+        #[rstest]
+        fn test_rejects_the_stream_execution_mode_on_an_engine_v3_connection(
+            configured_db: AthenaDatabase,
+        ) {
+            let (mut connection, _) =
+                connect_counting_requests(&configured_db, "Athena engine version 3");
+
+            rejects_the_stream_execution_mode_on_engine_v3(
+                &mut connection,
+                OptionConnection::Other("athena.statement.result_fetcher".to_string()),
+            );
+        }
+
+        #[rstest]
+        fn test_accepts_the_stream_execution_mode_on_an_athena_duckdb_connection(
+            configured_db: AthenaDatabase,
+        ) {
+            let (mut connection, _) = connect_counting_requests(&configured_db, "Athena DuckDB");
+
+            accepts_the_stream_execution_mode_on_athena_duckdb(
+                &mut connection,
+                OptionConnection::Other("athena.statement.result_fetcher".to_string()),
+            );
         }
 
         #[rstest]

@@ -13,17 +13,17 @@
 // limitations under the License.
 
 use crate::backoff::Backoff;
-use crate::batch_reader::{AthenaBatchReader, fetch_result_set_schema};
 use crate::error::ErrorHelper;
 use crate::parquet_reader::{AthenaParquetReader, UnloadCleanupScope};
 use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
+use crate::results::{GetQueryResults, ResultFetcher, select_fetcher};
 use crate::sql_text::{is_select_query, schema_only_statement, unload_statement};
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::{Result, Status};
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
-use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, Schema, SchemaRef};
+use arrow_array::RecordBatchReader;
+use arrow_schema::Schema;
 use aws_sdk_athena::Client;
 use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
@@ -230,32 +230,6 @@ async fn submit_and_wait(
     }
 }
 
-/// Wrapper so that `execute()` can return either reader type.
-enum ExecuteResult {
-    Api(AthenaBatchReader),
-    Parquet(AthenaParquetReader),
-}
-
-impl Iterator for ExecuteResult {
-    type Item = std::result::Result<RecordBatch, ArrowError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Api(r) => r.next(),
-            Self::Parquet(r) => r.next(),
-        }
-    }
-}
-
-impl RecordBatchReader for ExecuteResult {
-    fn schema(&self) -> SchemaRef {
-        match self {
-            Self::Api(r) => r.schema(),
-            Self::Parquet(r) => r.schema(),
-        }
-    }
-}
-
 impl AthenaStatement {
     fn require_query(&self) -> Result<String> {
         self.query.clone().ok_or_else(|| {
@@ -263,6 +237,23 @@ impl AthenaStatement {
                 .message("No SQL query set")
                 .to_adbc()
         })
+    }
+
+    fn unloads(&self, query: &str) -> bool {
+        self.state.connection_configuration.execution_mode == ExecutionMode::UnloadParquet
+            && is_select_query(query)
+    }
+
+    fn run_query_and_select_fetcher(
+        &mut self,
+        query: &str,
+        reuse_results: bool,
+    ) -> Result<(QueryResult, &'static dyn ResultFetcher)> {
+        self.last_execution_mode = None;
+        let result = self.run_query(query, reuse_results)?;
+        let fetcher = select_fetcher(&self.state, result.output_location.as_deref());
+        self.last_execution_mode = Some(fetcher.execution_mode());
+        Ok((result, fetcher))
     }
 
     fn run_query(&self, query: &str, reuse_results: bool) -> Result<QueryResult> {
@@ -276,19 +267,6 @@ impl AthenaStatement {
         ))
     }
 
-    fn run_query_and_fetch_schema(
-        &self,
-        query: &str,
-        reuse_results: bool,
-    ) -> Result<(QueryResult, Schema)> {
-        let result = self.run_query(query, reuse_results)?;
-        let schema = self.state.rt.handle().block_on(fetch_result_set_schema(
-            &self.state.client,
-            &result.query_id,
-        ))?;
-        Ok((result, schema.as_ref().clone()))
-    }
-
     fn execute_unload(&self, query: &str) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let output_location =
             self.state
@@ -297,7 +275,7 @@ impl AthenaStatement {
                 .as_ref()
                 .ok_or_else(|| {
                     ErrorHelper::invalid_state()
-                .message("athena.output_location must be set to use unload_parquet execution mode")
+                .message("athena.output_location must be set to use the unload_parquet result fetcher")
                 .to_adbc()
                 })?;
 
@@ -341,7 +319,7 @@ impl AthenaStatement {
             self.cancel_token.clone(),
         )?;
 
-        Ok(Box::new(ExecuteResult::Parquet(reader)))
+        Ok(Box::new(reader))
     }
 
     fn execute_bulk_ingest(&mut self) -> Result<Option<i64>> {
@@ -586,7 +564,7 @@ impl AthenaStatement {
                 .as_ref()
                 .ok_or_else(|| {
                     ErrorHelper::invalid_state()
-                .message("athena.output_location must be set to use unload_parquet execution mode")
+                .message("athena.output_location must be set to use the unload_parquet result fetcher")
                 .to_adbc()
                 })?;
 
@@ -688,15 +666,17 @@ impl AthenaStatement {
     }
 
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
-        let (result, schema) = self
-            .run_query_and_fetch_schema(query, self.state.connection_configuration.reuse_results)?;
-
+        let result = self.run_query(query, self.state.connection_configuration.reuse_results)?;
         let csv_location = result.output_location.ok_or_else(|| {
-            ErrorHelper::internal(driverbase::location!())
-                .context("get query output location")
-                .message("no output_location in query result")
+            ErrorHelper::not_supported()
+                .context("partition query results")
+                .message("partitioned reads are currently not supported when using managed query results")
                 .to_adbc()
         })?;
+        let schema = GetQueryResults
+            .schema(&self.state, &result.query_id, self.cancel_token.clone())?
+            .as_ref()
+            .clone();
         let query_id = result.query_id;
 
         let partition = PartitionDescriptor {
@@ -729,32 +709,16 @@ impl Statement for AthenaStatement {
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         self.reset_cancel_state();
         let query = self.require_query()?;
-
-        let should_unload = self.state.connection_configuration.execution_mode
-            == ExecutionMode::UnloadParquet
-            && is_select_query(&query);
-
-        self.last_execution_mode = Some(if should_unload {
-            ExecutionMode::UnloadParquet
-        } else {
-            ExecutionMode::GetQueryResults
-        });
-
-        if should_unload {
-            self.execute_unload(&query)
-        } else {
-            let result =
-                self.run_query(&query, self.state.connection_configuration.reuse_results)?;
-            let query_id = result.query_id;
-
-            Ok(Box::new(ExecuteResult::Api(AthenaBatchReader::try_new(
-                self.state.client.clone(),
-                query_id,
-                self.state.rt.handle().clone(),
-                self.state.connection_configuration.read_batch_rows,
-                self.cancel_token.clone(),
-            )?)))
+        if self.unloads(&query) {
+            self.last_execution_mode = Some(ExecutionMode::UnloadParquet);
+            return self.execute_unload(&query);
         }
+
+        let (result, fetcher) = self.run_query_and_select_fetcher(
+            &query,
+            self.state.connection_configuration.reuse_results,
+        )?;
+        fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone())
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
@@ -764,8 +728,10 @@ impl Statement for AthenaStatement {
         }
 
         let query = self.require_query()?;
-
-        self.run_query(&query, self.state.connection_configuration.reuse_results)?;
+        self.run_query_and_select_fetcher(
+            &query,
+            self.state.connection_configuration.reuse_results,
+        )?;
         Ok(None)
     }
 
@@ -774,8 +740,10 @@ impl Statement for AthenaStatement {
         let query = self.require_query()?;
         match schema_only_statement(self.state.engine.sql_dialect(), &query)? {
             Some(schema_only) => {
-                self.last_execution_mode = Some(ExecutionMode::GetQueryResults);
-                Ok(self.run_query_and_fetch_schema(&schema_only, false)?.1)
+                let (result, fetcher) = self.run_query_and_select_fetcher(&schema_only, false)?;
+                let schema =
+                    fetcher.schema(&self.state, &result.query_id, self.cancel_token.clone())?;
+                Ok(schema.as_ref().clone())
             }
             None => Ok(Schema::empty()),
         }
@@ -785,15 +753,19 @@ impl Statement for AthenaStatement {
         self.reset_cancel_state();
         let query = self.require_query()?;
 
-        let should_unload = self.state.connection_configuration.execution_mode
-            == ExecutionMode::UnloadParquet
-            && is_select_query(&query);
-
-        if should_unload {
-            self.execute_partitions_unload(&query)
-        } else {
-            self.execute_partitions_csv(&query)
+        if self.unloads(&query) {
+            return self.execute_partitions_unload(&query);
         }
+        if self.state.connection_configuration.execution_mode == ExecutionMode::GetQueryResultStream
+        {
+            return Err(ErrorHelper::not_supported()
+                .context("partition query results")
+                .message(
+                    "partitioned reads are currently not supported when using GetQueryResultStream",
+                )
+                .to_adbc());
+        }
+        self.execute_partitions_csv(&query)
     }
 
     fn get_parameter_schema(&self) -> Result<Schema> {
@@ -842,10 +814,7 @@ impl Optionable for AthenaStatement {
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
         if let OptionStatement::Other(k) = &key
-            && self
-                .state
-                .connection_configuration
-                .try_set_option(k.as_str(), &value)?
+            && self.state.try_set_option(k.as_str(), &value)?
         {
             return Ok(());
         }
@@ -863,10 +832,9 @@ impl Optionable for AthenaStatement {
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
         match &key {
-            OptionStatement::Other(k) if k.as_str() == "athena.statement.last_execution_mode" => {
+            OptionStatement::Other(k) if k.as_str() == "athena.statement.last_result_fetcher" => {
                 match &self.last_execution_mode {
-                    Some(ExecutionMode::GetQueryResults) => Ok("getqueryresults".to_string()),
-                    Some(ExecutionMode::UnloadParquet) => Ok("unload_parquet".to_string()),
+                    Some(mode) => Ok(mode.to_string()),
                     None => Err(ErrorHelper::invalid_state()
                         .message("no query has been executed yet")
                         .to_adbc()),
@@ -934,8 +902,20 @@ fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::engine::EngineProfile;
+    use crate::results::stream::ResultStreamClient;
+    use crate::state::shared_examples::{
+        accepts_the_stream_execution_mode_on_athena_duckdb,
+        rejects_the_stream_execution_mode_on_engine_v3,
+    };
     use adbc_core::error::{Error, Result};
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_ipc::writer::StreamWriter;
+    use arrow_schema::Schema;
     use arrow_schema::{DataType, Field};
+    use aws_credential_types::Credentials;
+    use aws_credential_types::provider::SharedCredentialsProvider;
+    use aws_credential_types::provider::{ProvideCredentials, future};
+    use aws_sdk_athena::config::IdentityCache;
     use aws_sdk_athena::operation::get_query_execution::GetQueryExecutionOutput;
     use aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput;
     use aws_sdk_athena::operation::start_query_execution::{
@@ -943,14 +923,162 @@ mod tests {
     };
     use aws_sdk_athena::types::error::InternalServerException;
     use aws_sdk_athena::types::{
-        ColumnInfo, QueryExecution, QueryExecutionState, QueryExecutionStatus, ResultSet,
-        ResultSetMetadata,
+        ColumnInfo, Datum, QueryExecution, QueryExecutionState, QueryExecutionStatus,
+        ResultConfiguration, ResultSet, ResultSetMetadata, Row,
     };
-    use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
+    use aws_smithy_http_client::test_util::ReplayEvent;
+    use aws_smithy_http_client::test_util::StaticReplayClient;
+    use aws_smithy_mocks::{MockResponseInterceptor, Rule, RuleMode, mock, mock_client};
+    use aws_smithy_runtime_api::client::http::{
+        HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+    use aws_smithy_runtime_api::client::result::ConnectorError;
+    use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+    use aws_smithy_runtime_api::http::StatusCode;
+    use aws_smithy_types::body::SdkBody;
     use aws_smithy_types::error::ErrorMetadata;
+    use bytes::Bytes;
     use googletest::prelude::*;
     use rstest::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MANAGED_RESULTS_REFUSAL: &str = r#"{"AthenaErrorCode":"INVALID_INPUT","Message":"GetQueryResultStream is supported only for queries that run on Athena DuckDB in a workgroup with managed query results enabled. Use GetQueryResults instead."}"#;
+
+    type Response = http::Response<SdkBody>;
+
+    fn response(status: u16, headers: &[(&str, &str)], body: Bytes) -> Response {
+        let mut builder = http::Response::builder()
+            .status(status)
+            .header("content-length", body.len().to_string());
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder
+            .body(SdkBody::from(body))
+            .unwrap_or_else(|e| panic!("invalid test response: {e}"))
+    }
+
+    fn arrow_response(body: Bytes) -> Response {
+        response(
+            200,
+            &[("content-type", "application/vnd.apache.arrow.stream")],
+            body,
+        )
+    }
+
+    fn error_response(status: u16, error_type: &str, body: &str) -> Response {
+        response(
+            status,
+            &[
+                ("content-type", "application/json"),
+                ("x-amzn-errortype", error_type),
+            ],
+            Bytes::from(body.to_string()),
+        )
+    }
+
+    fn stream_body(schema: &Schema, batches: &[RecordBatch]) -> Bytes {
+        let mut writer = StreamWriter::try_new(Vec::new(), schema)
+            .unwrap_or_else(|e| panic!("could not start the test stream: {e}"));
+        for batch in batches {
+            writer
+                .write(batch)
+                .unwrap_or_else(|e| panic!("could not write the test batch: {e}"));
+        }
+        writer
+            .finish()
+            .unwrap_or_else(|e| panic!("could not finish the test stream: {e}"));
+        Bytes::from(
+            writer
+                .into_inner()
+                .unwrap_or_else(|e| panic!("could not take the test stream: {e}")),
+        )
+    }
+
+    fn two_row_body() -> Bytes {
+        let schema = Schema::new(vec![
+            Field::new("c_int", DataType::Int32, true).with_metadata(HashMap::from([(
+                "ATHENA:type".to_string(),
+                "INTEGER".to_string(),
+            )])),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Int32Array::from(vec![Some(3), None]))],
+        )
+        .unwrap_or_else(|e| panic!("could not build the test batch: {e}"));
+        stream_body(&schema, &[batch])
+    }
+
+    #[derive(Clone, Debug)]
+    struct OfflineStreamRouter {
+        stream: StaticReplayClient,
+    }
+
+    impl HttpClient for OfflineStreamRouter {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    impl HttpConnector for OfflineStreamRouter {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            if request.uri().contains("/result-stream") {
+                return self.stream.call(request);
+            }
+            HttpConnectorFuture::ready(
+                StatusCode::try_from(418)
+                    .map(|status| HttpResponse::new(status, SdkBody::from("not mocked")))
+                    .map_err(|e| ConnectorError::other(e.into(), None)),
+            )
+        }
+    }
+
+    #[derive(Debug)]
+    struct OfflineCountingCredentials {
+        resolutions: Arc<AtomicUsize>,
+    }
+
+    impl ProvideCredentials for OfflineCountingCredentials {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            self.resolutions.fetch_add(1, Ordering::Relaxed);
+            future::ProvideCredentials::ready(Ok(Credentials::new(
+                "key", "secret", None, None, "test",
+            )))
+        }
+    }
+
+    fn offline_stream_stub(responses: Vec<Response>) -> StaticReplayClient {
+        StaticReplayClient::new(
+            responses
+                .into_iter()
+                .map(|response| {
+                    let request = http::Request::builder()
+                        .uri("https://athena.test/query-executions/q/result-stream")
+                        .body(SdkBody::empty())
+                        .unwrap_or_else(|e| panic!("invalid test request: {e}"));
+                    ReplayEvent::new(request, response)
+                })
+                .collect(),
+        )
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("could not build test runtime: {e}"))
+    }
 
     #[fixture]
     fn refuses_start_query_execution() -> Rule {
@@ -988,23 +1116,60 @@ mod tests {
             .unwrap_or_else(|| panic!("engine version 3 is not a recognized engine"))
     }
 
-    fn offline_statement(athena_responses: &[&Rule]) -> AthenaStatement {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
-        let client = mock_client!(aws_sdk_athena, RuleMode::Sequential, athena_responses);
-        let s3_client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[]);
-        let glue_client = mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]);
-        AthenaStatement::new(AthenaState {
+    fn athena_duckdb() -> &'static EngineProfile {
+        EngineProfile::from_version_string("Athena DuckDB")
+            .unwrap_or_else(|| panic!("Athena DuckDB is not a recognized engine"))
+    }
+
+    fn offline_state(
+        rule_mode: RuleMode,
+        athena_responses: &[&Rule],
+        engine: &'static EngineProfile,
+        stream: &StaticReplayClient,
+        resolutions: &Arc<AtomicUsize>,
+    ) -> AthenaState {
+        let rt = runtime();
+        let mut mocks = MockResponseInterceptor::new().rule_mode(rule_mode);
+        for rule in athena_responses {
+            mocks = mocks.with_rule(rule);
+        }
+        let credentials = SharedCredentialsProvider::new(OfflineCountingCredentials {
+            resolutions: Arc::clone(resolutions),
+        });
+        let router = OfflineStreamRouter {
+            stream: stream.clone(),
+        };
+        let mut config = aws_sdk_athena::Config::builder()
+            .behavior_version(aws_sdk_athena::config::BehaviorVersion::latest())
+            .region(aws_sdk_athena::config::Region::new("us-east-1"))
+            .http_client(router)
+            .identity_cache(IdentityCache::lazy().build())
+            .interceptor(mocks);
+        config.set_credentials_provider(Some(credentials.clone()));
+        let config = config.build();
+        let result_stream =
+            ResultStreamClient::new("https://athena.test", &config, credentials.clone())
+                .unwrap_or_else(|e| panic!("could not build the stream client: {e}"));
+        AthenaState {
             rt: Arc::new(rt),
-            client,
-            s3_client,
-            glue_client,
-            credentials_provider: None,
+            client: Client::from_conf(config),
+            s3_client: mock_client!(aws_sdk_s3, RuleMode::Sequential, &[]),
+            glue_client: mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]),
+            credentials_provider: Some(credentials),
             connection_configuration: ConnectionConfiguration::default(),
-            engine: engine_v3(),
-        })
+            engine,
+            result_stream: Some(result_stream),
+        }
+    }
+
+    fn offline_statement(athena_responses: &[&Rule]) -> AthenaStatement {
+        AthenaStatement::new(offline_state(
+            RuleMode::Sequential,
+            athena_responses,
+            engine_v3(),
+            &offline_stream_stub(vec![]),
+            &Arc::default(),
+        ))
     }
 
     #[fixture]
@@ -1050,8 +1215,325 @@ mod tests {
         [start, poll, results]
     }
 
+    #[fixture]
+    fn query_succeeds() -> [Rule; 2] {
+        query_succeeds_with_results_in(None)
+    }
+
+    fn query_succeeds_with_results_in(output_location: Option<&str>) -> [Rule; 2] {
+        let start = mock!(Client::start_query_execution)
+            .sequence()
+            .output(|| {
+                StartQueryExecutionOutput::builder()
+                    .query_execution_id("query-1")
+                    .build()
+            })
+            .repeatedly()
+            .build();
+        let status = QueryExecutionStatus::builder()
+            .state(QueryExecutionState::Succeeded)
+            .build();
+        let query_execution = QueryExecution::builder()
+            .query_execution_id("query-1")
+            .status(status)
+            .set_result_configuration(output_location.map(|location| {
+                ResultConfiguration::builder()
+                    .output_location(location)
+                    .build()
+            }))
+            .build();
+        let poll = mock!(Client::get_query_execution)
+            .sequence()
+            .output(move || {
+                GetQueryExecutionOutput::builder()
+                    .query_execution(query_execution.clone())
+                    .build()
+            })
+            .repeatedly()
+            .build();
+        [start, poll]
+    }
+
+    #[fixture]
+    fn text_results_one_row() -> Rule {
+        text_result("n", "integer", "1")
+    }
+
+    fn text_result(name: &str, athena_type: &str, value: &str) -> Rule {
+        let metadata = ResultSetMetadata::builder()
+            .column_info(column_info(name, athena_type))
+            .build();
+        let result_set = ResultSet::builder()
+            .result_set_metadata(metadata)
+            .rows(
+                Row::builder()
+                    .data(Datum::builder().var_char_value(name).build())
+                    .build(),
+            )
+            .rows(
+                Row::builder()
+                    .data(Datum::builder().var_char_value(value).build())
+                    .build(),
+            )
+            .build();
+        mock!(Client::get_query_results)
+            .sequence()
+            .output(move || {
+                GetQueryResultsOutput::builder()
+                    .result_set(result_set.clone())
+                    .build()
+            })
+            .repeatedly()
+            .build()
+    }
+
+    fn stream_serves_two_rows() -> StaticReplayClient {
+        offline_stream_stub(vec![arrow_response(two_row_body())])
+    }
+
+    fn stream_refuses(status: u16, error_type: &str, body: &str) -> StaticReplayClient {
+        offline_stream_stub(vec![error_response(status, error_type, body)])
+    }
+
+    fn request_count(stream: &StaticReplayClient) -> usize {
+        stream.actual_requests().count()
+    }
+
+    fn statement(
+        engine: &'static EngineProfile,
+        rules: &[&Rule],
+        stream: &StaticReplayClient,
+    ) -> AthenaStatement {
+        statement_with_counted_resolutions(&Arc::default(), engine, rules, stream)
+    }
+
+    fn statement_with_counted_resolutions(
+        resolutions: &Arc<AtomicUsize>,
+        engine: &'static EngineProfile,
+        rules: &[&Rule],
+        stream: &StaticReplayClient,
+    ) -> AthenaStatement {
+        let mut statement = AthenaStatement::new(offline_state(
+            RuleMode::MatchAny,
+            rules,
+            engine,
+            stream,
+            resolutions,
+        ));
+        statement
+            .set_sql_query("SELECT 1")
+            .unwrap_or_else(|e| panic!("set_sql_query failed: {e}"));
+        statement
+    }
+
+    fn row_count(statement: &mut AthenaStatement) -> Result<usize> {
+        let reader = statement.execute()?;
+        reader
+            .map(|b| b.map(|b| b.num_rows()))
+            .sum::<std::result::Result<usize, arrow_schema::ArrowError>>()
+            .map_err(|e| {
+                ErrorHelper::internal(driverbase::location!())
+                    .message(e.to_string())
+                    .to_adbc()
+            })
+    }
+
+    fn last_execution_mode(statement: &AthenaStatement) -> Result<String> {
+        statement.get_option_string(OptionStatement::Other(
+            "athena.statement.last_result_fetcher".to_string(),
+        ))
+    }
+
+    fn set_stream_execution_mode(statement: &mut AthenaStatement) -> Result<()> {
+        statement.set_option(
+            OptionStatement::Other("athena.statement.result_fetcher".to_string()),
+            OptionValue::String("GetQueryResultStream".to_string()),
+        )
+    }
+
+    mod execute {
+        use super::*;
+
+        #[rstest]
+        #[case::athena_duckdb_managed_results(athena_duckdb(), None, 2, "GetQueryResultStream", 1)]
+        #[case::athena_duckdb_customer_bucket(
+            athena_duckdb(),
+            Some("s3://bucket/results/query-1.csv"),
+            1,
+            "GetQueryResults",
+            0
+        )]
+        #[case::engine_v3(engine_v3(), None, 1, "GetQueryResults", 0)]
+        fn test_reads_results_through_the_fetcher_auto_selects(
+            #[case] engine: &'static EngineProfile,
+            #[case] output_location: Option<&str>,
+            #[case] rows: usize,
+            #[case] mode: &str,
+            #[case] stream_requests: usize,
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds_with_results_in(output_location);
+            let requests = stream_serves_two_rows();
+            let mut statement =
+                statement(engine, &[&start, &poll, &text_results_one_row], &requests);
+
+            let read = row_count(&mut statement);
+
+            assert_that!(read, ok(eq(&rows)));
+            assert_that!(last_execution_mode(&statement), ok(eq(mode)));
+            assert_that!(request_count(&requests), eq(stream_requests));
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::access_denied(
+            403,
+            "AccessDeniedException",
+            r#"{"Message":"denied"}"#,
+            Status::Unauthorized
+        )]
+        #[case::no_managed_results(
+            400,
+            "InvalidRequestException",
+            MANAGED_RESULTS_REFUSAL,
+            Status::NotImplemented
+        )]
+        fn test_surfaces_a_refusal_under_auto(
+            #[case] status: u16,
+            #[case] error_type: &'static str,
+            #[case] body: &'static str,
+            #[case] expected: Status,
+            query_succeeds: [Rule; 2],
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let requests = stream_refuses(status, error_type, body);
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll, &text_results_one_row],
+                &requests,
+            );
+
+            let result = statement.execute().map(|_| ());
+
+            assert_that!(result, err(field!(&Error.status, eq(expected))));
+            assert_that!(request_count(&requests), eq(1));
+            assert_that!(text_results_one_row.num_calls(), eq(0));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_does_not_remember_a_refusal_between_executions(
+            query_succeeds: [Rule; 2],
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let refusal =
+                || error_response(403, "AccessDeniedException", r#"{"Message":"denied"}"#);
+            let requests = offline_stream_stub(vec![refusal(), refusal()]);
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll, &text_results_one_row],
+                &requests,
+            );
+            set_stream_execution_mode(&mut statement)?;
+
+            let first = statement.execute().map(|_| ());
+            let second = statement.execute().map(|_| ());
+
+            assert_that!(first, err(field!(&Error.status, eq(Status::Unauthorized))));
+            assert_that!(second, err(field!(&Error.status, eq(Status::Unauthorized))));
+            assert_that!(request_count(&requests), eq(2));
+            assert_that!(text_results_one_row.num_calls(), eq(0));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_asks_the_stream_for_a_customer_bucket_result_in_stream_mode(
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let [start, poll] =
+                query_succeeds_with_results_in(Some("s3://bucket/results/query-1.csv"));
+            let requests = stream_refuses(400, "InvalidRequestException", MANAGED_RESULTS_REFUSAL);
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll, &text_results_one_row],
+                &requests,
+            );
+            set_stream_execution_mode(&mut statement)?;
+
+            let result = statement.execute().map(|_| ());
+
+            assert_that!(
+                result,
+                err(field!(&Error.status, eq(Status::NotImplemented)))
+            );
+            assert_that!(request_count(&requests), eq(1));
+            assert_that!(text_results_one_row.num_calls(), eq(0));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_resolves_credentials_once_for_the_api_client_and_the_stream(
+            query_succeeds: [Rule; 2],
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let requests = offline_stream_stub(vec![
+                arrow_response(two_row_body()),
+                arrow_response(two_row_body()),
+            ]);
+            let resolutions = Arc::<AtomicUsize>::default();
+            let mut statement = statement_with_counted_resolutions(
+                &resolutions,
+                athena_duckdb(),
+                &[&start, &poll, &text_results_one_row],
+                &requests,
+            );
+
+            row_count(&mut statement)?;
+            row_count(&mut statement)?;
+
+            assert_that!(request_count(&requests), eq(2));
+            assert_that!(resolutions.load(Ordering::Relaxed), eq(1));
+            Ok(())
+        }
+    }
+
     mod execute_schema {
         use super::*;
+
+        mod on_athena_duckdb {
+            use super::*;
+
+            #[rstest]
+            fn test_reads_the_schema_from_the_stream(
+                query_succeeds: [Rule; 2],
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let [start, poll] = query_succeeds;
+                let requests = stream_serves_two_rows();
+                let mut statement = statement(
+                    athena_duckdb(),
+                    &[&start, &poll, &text_results_one_row],
+                    &requests,
+                );
+
+                let schema = statement.execute_schema();
+
+                assert_that!(
+                    schema,
+                    ok(eq(&Schema::new(vec![athena_field(
+                        "c_int",
+                        DataType::Int32,
+                        "INTEGER"
+                    )])))
+                );
+                assert_that!(request_count(&requests), eq(1));
+                assert_that!(text_results_one_row.num_calls(), eq(0));
+                Ok(())
+            }
+        }
 
         mod when_the_statement_returns_an_update_count {
             use super::*;
@@ -1166,7 +1648,7 @@ mod tests {
             ) -> Result<()> {
                 let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
                 statement.set_option(
-                    OptionStatement::Other("athena.statement.execution_mode".to_string()),
+                    OptionStatement::Other("athena.statement.result_fetcher".to_string()),
                     OptionValue::String("unload_parquet".to_string()),
                 )?;
                 statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
@@ -1174,11 +1656,41 @@ mod tests {
                 statement.execute_schema()?;
 
                 let last_execution_mode = statement.get_option_string(OptionStatement::Other(
-                    "athena.statement.last_execution_mode".to_string(),
+                    "athena.statement.last_result_fetcher".to_string(),
                 ));
-                assert_that!(last_execution_mode, ok(eq("getqueryresults")));
+                assert_that!(last_execution_mode, ok(eq("GetQueryResults")));
                 Ok(())
             }
+        }
+    }
+
+    mod set_option {
+        use super::*;
+
+        #[rstest]
+        fn test_rejects_the_stream_execution_mode_on_engine_v3() {
+            let mut statement = offline_statement(&[]);
+
+            rejects_the_stream_execution_mode_on_engine_v3(
+                &mut statement,
+                OptionStatement::Other("athena.statement.result_fetcher".to_string()),
+            );
+        }
+
+        #[rstest]
+        fn test_accepts_the_stream_execution_mode_on_athena_duckdb() {
+            let mut statement = AthenaStatement::new(offline_state(
+                RuleMode::Sequential,
+                &[],
+                athena_duckdb(),
+                &offline_stream_stub(vec![]),
+                &Arc::default(),
+            ));
+
+            accepts_the_stream_execution_mode_on_athena_duckdb(
+                &mut statement,
+                OptionStatement::Other("athena.statement.result_fetcher".to_string()),
+            );
         }
     }
 
@@ -1260,6 +1772,7 @@ mod tests {
                 credentials_provider: None,
                 connection_configuration,
                 engine: engine_v3(),
+                result_stream: None,
             });
             for (key, value) in [
                 (OptionStatement::TargetTable, "target_table".to_string()),
@@ -1365,6 +1878,63 @@ mod tests {
                     )
                 );
             }
+        }
+    }
+
+    mod execute_partitions {
+        use super::*;
+
+        #[rstest]
+        fn test_fails_as_not_supported_in_stream_execution_mode(
+            query_succeeds: [Rule; 2],
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll],
+                &offline_stream_stub(vec![]),
+            );
+            set_stream_execution_mode(&mut statement)?;
+
+            let result = statement.execute_partitions().map(|_| ());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::NotImplemented)),
+                    displays_as(contains_substring(
+                        "not supported when using GetQueryResultStream"
+                    ))
+                ])
+            );
+            assert_that!(start.num_calls(), eq(0));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_fails_as_not_supported_on_managed_query_results(
+            query_succeeds: [Rule; 2],
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds;
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll, &text_results_one_row],
+                &offline_stream_stub(vec![]),
+            );
+
+            let result = statement.execute_partitions().map(|_| ());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::NotImplemented)),
+                    displays_as(contains_substring(
+                        "not supported when using managed query results"
+                    ))
+                ])
+            );
+            Ok(())
         }
     }
 }

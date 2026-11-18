@@ -79,7 +79,7 @@ Examples:
 - `athena://my-work-group` (connects using `my-work-group`)
 
 The URI sets the work group. All other connection options (AWS credentials,
-S3 locations, execution mode, etc.) must be supplied as separate driver
+S3 locations, result fetcher, etc.) must be supplied as separate driver
 options. Options provided alongside the URI take precedence over values
 derived from it — for example, setting both `athena://my-work-group` and
 `athena.work_group` will use the value from `athena.work_group`.
@@ -120,22 +120,32 @@ dbapi.connect(
 
   Number of rows per Arrow record batch when reading Parquet files produced by
   `unload_parquet` mode. Also used as the page size for the `GetQueryResults`
-  API in `getqueryresults` mode (clamped to 1000, Athena's maximum).
+  API (clamped to 1000, Athena's maximum).
 
 ``athena.statement.unload_reader.datafusion.target_partitions``
 : Type: integer. Default: `2`.
 
   Number of parallel worker tasks used to download and decode Parquet files
-  from S3 when using `unload_parquet` execution mode. Increase this to improve
+  from S3 when using the `unload_parquet` result fetcher. Increase this to improve
   throughput when result sets are spread across many files.
 
-``athena.statement.execution_mode``
-: Type: string (`"getqueryresults"` or `"unload_parquet"`). Default: `"getqueryresults"`.
+``athena.statement.result_fetcher``
+: Type: string (`"auto"`, `"GetQueryResults"`, `"GetQueryResultStream"` or
+  `"unload_parquet"`). Default: `"auto"`.
 
-  Controls how SELECT query results are retrieved. `getqueryresults` uses the
-  standard paginated `GetQueryResults` API. `unload_parquet` wraps SELECT
-  queries in an `UNLOAD` statement, writing results as Parquet files to S3 and
-  reading them back. Values are case-insensitive.
+  Controls how query results are retrieved. `GetQueryResults` uses the
+  standard paginated `GetQueryResults` API. `GetQueryResultStream` reads the
+  result as an Arrow stream through `GetQueryResultStream`; available on
+  Athena DuckDB with managed query results, and requires
+  `athena:GetQueryResultStream`. `auto` uses the stream where it is available
+  and `GetQueryResults` otherwise. `unload_parquet` wraps SELECT queries in an
+  `UNLOAD` statement, writing results as Parquet files to S3 and reading them
+  back. Values are case-insensitive.
+
+  `GetQueryResultStream` is rejected on engine version 3. A stream the service
+  refuses fails the statement; there is no fallback. On Athena DuckDB,
+  `GetQueryResults` returns every column as a string and the stream returns
+  the engine's Arrow types.
 
   `unload_parquet` provides better support for nested types (e.g. arrays,
   maps, and structs), but requires `athena.output_location` to be set. It only
@@ -144,7 +154,7 @@ dbapi.connect(
   wrong. Additionally, certain types (TIME, TIMESTAMP WITH TIME ZONE) are not
   properly supported by Athena and UNLOAD.
 
-  `getqueryresults` tends to be very slow and is not recommended for more than
+  `GetQueryResults` tends to be very slow and is not recommended for more than
   a few thousand rows of data. It cannot query nested types, however it does
   properly handle TIME and TIMESTAMP WITH TIME ZONE.
 

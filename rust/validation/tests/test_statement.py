@@ -38,14 +38,14 @@ class TestStatement(statement_tests.TestStatement):
         driver: model.DriverQuirks,
         conn,
     ) -> None:
-        """last_execution_mode reflects the actual execution path taken."""
+        """last_result_fetcher reflects the actual execution path taken."""
         with conn.cursor() as cursor:
             cursor.adbc_statement.set_options(
-                **{"athena.statement.execution_mode": "unload_parquet"}
+                **{"athena.statement.result_fetcher": "unload_parquet"}
             )
 
             for query, mode in (
-                ("DROP TABLE IF EXISTS test_last_execution_mode", "getqueryresults"),
+                ("DROP TABLE IF EXISTS test_last_execution_mode", "GetQueryResults"),
                 ("WITH cte AS (SELECT 1 AS n) SELECT n FROM cte", "unload_parquet"),
             ):
                 with subtests.test(query=query, expected_mode=mode):
@@ -53,6 +53,6 @@ class TestStatement(statement_tests.TestStatement):
                     reader, _ = cursor.adbc_statement.execute_query()
                     reader.release()
                     actual = cursor.adbc_statement.get_option(
-                        "athena.statement.last_execution_mode"
+                        "athena.statement.last_result_fetcher"
                     )
                     assert actual == mode

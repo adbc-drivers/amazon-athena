@@ -14,6 +14,7 @@
 
 use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
+use crate::results::stream::ResultStreamClient;
 use adbc_core::error::Result;
 use adbc_core::options::OptionValue;
 use async_trait::async_trait;
@@ -59,14 +60,54 @@ impl CredentialProvider for SdkCredentialProvider {
     }
 }
 
-/// How SELECT results are fetched from Athena.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// How results are fetched from Athena.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum ExecutionMode {
-    /// Retrieve results page-by-page via `GetQueryResults` (the default).
     #[default]
+    Auto,
     GetQueryResults,
+    GetQueryResultStream,
     /// Wrap SELECT in UNLOAD, write Parquet to S3, read it back.
     UnloadParquet,
+}
+
+impl ExecutionMode {
+    const ALL: [ExecutionMode; 4] = [
+        ExecutionMode::Auto,
+        ExecutionMode::GetQueryResults,
+        ExecutionMode::GetQueryResultStream,
+        ExecutionMode::UnloadParquet,
+    ];
+}
+
+impl std::fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ExecutionMode::Auto => "auto",
+            ExecutionMode::GetQueryResults => "GetQueryResults",
+            ExecutionMode::GetQueryResultStream => "GetQueryResultStream",
+            ExecutionMode::UnloadParquet => "unload_parquet",
+        })
+    }
+}
+
+impl std::str::FromStr for ExecutionMode {
+    type Err = adbc_core::error::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        ExecutionMode::ALL
+            .into_iter()
+            .find(|mode| mode.to_string().eq_ignore_ascii_case(value))
+            .ok_or_else(|| {
+                ErrorHelper::invalid_argument()
+                    .context("set athena.statement.result_fetcher")
+                    .message(format!(
+                        "value must be one of {}",
+                        quoted_mode_names(&ExecutionMode::ALL)
+                    ))
+                    .to_adbc()
+            })
+    }
 }
 
 /// How AWS credentials are resolved for the connection.
@@ -134,6 +175,26 @@ pub(crate) struct AthenaState {
     pub(crate) credentials_provider: Option<SharedCredentialsProvider>,
     pub(crate) connection_configuration: ConnectionConfiguration,
     pub(crate) engine: &'static EngineProfile,
+    pub(crate) result_stream: Option<ResultStreamClient>,
+}
+
+pub(crate) fn validate_execution_mode(
+    configuration: &ConnectionConfiguration,
+    engine: &EngineProfile,
+) -> Result<()> {
+    let routing = engine.result_routing();
+    if routing.supports(configuration.execution_mode) {
+        return Ok(());
+    }
+    Err(ErrorHelper::invalid_argument()
+        .context("set athena.statement.result_fetcher")
+        .message(format!(
+            "\"{}\" is not supported by {}; supported values are {}",
+            configuration.execution_mode,
+            engine.version_string(),
+            quoted_mode_names(routing.supported_modes())
+        ))
+        .to_adbc())
 }
 
 /// Validate an S3 URI for a named option.
@@ -152,16 +213,13 @@ pub(crate) fn validate_output_location(value: &str) -> Result<()> {
     validate_s3_location("athena.output_location", value)
 }
 
-/// Parse `athena.statement.execution_mode` from a string value.
-pub(crate) fn parse_execution_mode(v: &str) -> Result<ExecutionMode> {
-    match v.to_lowercase().as_str() {
-        "getqueryresults" => Ok(ExecutionMode::GetQueryResults),
-        "unload_parquet" => Ok(ExecutionMode::UnloadParquet),
-        _ => Err(ErrorHelper::invalid_argument()
-            .context("set athena.statement.execution_mode")
-            .message("value must be \"getqueryresults\" or \"unload_parquet\"")
-            .to_adbc()),
-    }
+/// Parse `athena.statement.result_fetcher` from a string value.
+fn quoted_mode_names(modes: &[ExecutionMode]) -> String {
+    modes
+        .iter()
+        .map(|mode| format!("\"{mode}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Parse `athena.auth_type` from a string value. An empty value is treated as
@@ -202,9 +260,9 @@ impl ConnectionConfiguration {
                 self.ingest_staging_location = Some(v.to_string());
                 Ok(true)
             }
-            "athena.statement.execution_mode" => {
+            "athena.statement.result_fetcher" => {
                 let v = ErrorHelper::option_as_string(&key, value)?;
-                self.execution_mode = parse_execution_mode(v)?;
+                self.execution_mode = v.parse()?;
                 Ok(true)
             }
             "athena.statement.read_batch_rows" => {
@@ -256,10 +314,7 @@ impl ConnectionConfiguration {
             "athena.output_location" => self.output_location.clone().map(Ok),
             "athena.ingest.location" => self.ingest_location.clone().map(Ok),
             "athena.ingest.staging_location" => self.ingest_staging_location.clone().map(Ok),
-            "athena.statement.execution_mode" => Some(Ok(match self.execution_mode {
-                ExecutionMode::GetQueryResults => "getqueryresults".to_string(),
-                ExecutionMode::UnloadParquet => "unload_parquet".to_string(),
-            })),
+            "athena.statement.result_fetcher" => Some(Ok(self.execution_mode.to_string())),
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),
@@ -278,6 +333,18 @@ impl ConnectionConfiguration {
 }
 
 impl AthenaState {
+    pub(crate) fn try_set_option(&mut self, key: &str, value: &OptionValue) -> Result<bool> {
+        let previous_mode = self.connection_configuration.execution_mode;
+        let handled = self.connection_configuration.try_set_option(key, value)?;
+        if self.connection_configuration.execution_mode != previous_mode
+            && let Err(e) = validate_execution_mode(&self.connection_configuration, self.engine)
+        {
+            self.connection_configuration.execution_mode = previous_mode;
+            return Err(e);
+        }
+        Ok(handled)
+    }
+
     /// Build an ObjectStore for the given S3 bucket, starting from environment
     /// variables and overriding credentials with the resolved AWS SDK provider.
     ///
@@ -300,5 +367,58 @@ impl AthenaState {
                 .to_adbc()
         })?;
         Ok(Arc::new(store))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod shared_examples {
+    use adbc_core::Optionable;
+    use adbc_core::error::{Error, Status};
+    use adbc_core::options::OptionValue;
+    use googletest::prelude::*;
+
+    pub(crate) fn rejects_the_stream_execution_mode_on_engine_v3<T: Optionable>(
+        target: &mut T,
+        key: T::Option,
+    ) where
+        T::Option: Clone,
+    {
+        let result = target.set_option(
+            key.clone(),
+            OptionValue::String("GetQueryResultStream".to_string()),
+        );
+
+        assert_that!(
+            result,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidArguments)),
+                displays_as(contains_substring(
+                    "\"GetQueryResultStream\" is not supported by Athena engine version 3"
+                )),
+                displays_as(contains_substring(
+                    "supported values are \"auto\", \"GetQueryResults\", \"unload_parquet\""
+                ))
+            ])
+        );
+        assert_that!(target.get_option_string(key), ok(eq("auto")));
+    }
+
+    pub(crate) fn accepts_the_stream_execution_mode_on_athena_duckdb<T: Optionable>(
+        target: &mut T,
+        key: T::Option,
+    ) where
+        T::Option: Clone,
+    {
+        target
+            .set_option(
+                key.clone(),
+                OptionValue::String("GetQueryResultStream".to_string()),
+            )
+            .unwrap_or_else(|e| panic!("set_option failed: {e}"));
+
+        assert_that!(
+            target.get_option_string(key),
+            ok(eq("GetQueryResultStream"))
+        );
     }
 }

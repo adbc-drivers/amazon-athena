@@ -22,7 +22,7 @@
 drop = "test_time"
 
 [setup.statement.options]
-"athena.statement.execution_mode" = { apply = "unload_parquet", revert = "getqueryresults" }
+"athena.statement.result_fetcher" = { apply = "unload_parquet", revert = "auto" }
 
 [tags]
 sql-type-name = "TIME"

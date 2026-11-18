@@ -428,14 +428,7 @@ impl Optionable for AthenaConnection {
                 self.state.connection_configuration.schema = schema;
                 Ok(())
             }
-            OptionConnection::Other(k)
-                if self
-                    .state
-                    .connection_configuration
-                    .try_set_option(k.as_str(), &value)? =>
-            {
-                Ok(())
-            }
+            OptionConnection::Other(k) if self.state.try_set_option(k.as_str(), &value)? => Ok(()),
             _ => Err(ErrorHelper::set_unknown_option(&key).to_adbc()),
         }
     }
