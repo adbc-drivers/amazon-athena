@@ -95,7 +95,7 @@ handling for the options shared by database, connection and statement; each
 | `athena.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
 | `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, or `"profile"`; case-insensitive |
-| `athena.auth.profile.name` | database only | Named profile (required for `"profile"`) |
+| `athena.auth.profile.profile_name` | database only | Named profile (required for `"profile"`) |
 | `athena.auth.access_key.access_key_id` | database only | Access key (required for `"access_key"`) |
 | `athena.auth.access_key.secret_access_key` | database only | Secret key (required for `"access_key"`) |
 | `athena.auth.access_key.session_token` | database only | Session token (optional, `"access_key"`) |
@@ -531,7 +531,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 |---|---|---|---|
 | `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
 | `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, or `profile` |
-| `athena.auth.profile.name` | string | — | AWS credentials profile (required for `profile`) |
+| `athena.auth.profile.profile_name` | string | — | AWS credentials profile (required for `profile`) |
 | `athena.auth.access_key.access_key_id` | string | — | AWS access key ID (required for `access_key`) |
 | `athena.auth.access_key.secret_access_key` | string | — | AWS secret access key (required for `access_key`) |
 | `athena.auth.access_key.session_token` | string | — | Session token (optional, `access_key`) |

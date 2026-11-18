@@ -359,7 +359,7 @@ mod tests {
             "access_key",
             &[(PROFILE, "dev")],
             "[athena] could not configure credentials: athena.auth.type is \"access_key\", which \
-             does not use: athena.auth.profile.name; and requires: \
+             does not use: athena.auth.profile.profile_name; and requires: \
              athena.auth.access_key.access_key_id, athena.auth.access_key.secret_access_key; set \
              athena.auth.type to match the credentials you provide, or remove the options it does \
              not use"

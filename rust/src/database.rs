@@ -994,7 +994,7 @@ mod tests {
             let mut db = AthenaDatabase::default();
             for (key, value) in [
                 ("athena.auth.type", "profile"),
-                ("athena.auth.profile.name", profile),
+                ("athena.auth.profile.profile_name", profile),
             ] {
                 db.set_option(
                     OptionDatabase::Other(key.to_string()),
@@ -1102,7 +1102,7 @@ mod tests {
         ) {
             configured_db
                 .set_option(
-                    OptionDatabase::Other("athena.auth.profile.name".to_string()),
+                    OptionDatabase::Other("athena.auth.profile.profile_name".to_string()),
                     OptionValue::String("dev".to_string()),
                 )
                 .unwrap();

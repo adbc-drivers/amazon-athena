@@ -109,14 +109,15 @@ def test_auth_type_access_key_missing_credentials(
 def test_auth_type_profile_missing_profile(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """profile auth without athena.auth.profile.name should error."""
+    """profile auth without athena.auth.profile.profile_name should error."""
     params = {
         **db_kwargs,
         "athena.auth.type": "profile",
     }
     with (
         pytest.raises(
-            adbc_driver_manager.ProgrammingError, match=r"athena\.auth\.profile\.name"
+            adbc_driver_manager.ProgrammingError,
+            match=r"athena\.auth\.profile\.profile_name",
         ),
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
         adbc_driver_manager.AdbcConnection(db),
