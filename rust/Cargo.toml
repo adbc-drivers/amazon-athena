@@ -35,6 +35,10 @@ aws-sdk-glue = { version = "1.185.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
+aws-sdk-sts = { version = "1.120.0", default-features = false, features = [
+    "default-https-client",
+    "rt-tokio",
+] }
 aws-runtime = "1"
 aws-smithy-runtime = { version = "1", features = ["client"] }
 aws-smithy-runtime-api = "1"
