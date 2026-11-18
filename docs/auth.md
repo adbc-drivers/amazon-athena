@@ -21,7 +21,8 @@ Authentication lives in `rust/src/auth/`. Everything there is crate-private.
 Each `athena.auth.type` value is one entry in the registry. The registry's
 shared machinery (`AuthType`, `AUTH_TYPES`, `lookup`, option validation)
 lives in `auth/registry.rs`; each entry lives in its own module under
-`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`, `jwt_role.rs`) with any option keys
+`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`, `jwt_role.rs`,
+`jwt_identity_center.rs`) with any option keys
 it adds, its build function and its tests. An entry declares:
 
 - its name (`lookup` ignores ASCII case and maps an empty value to `iam`),
@@ -78,6 +79,26 @@ still builds the default chain; `access_key` does not use it.
   `AssumeRoleWithWebIdentity` (unsigned) with it, the role ARN, session name
   and optional duration.
 
+`jwt_identity_center` runs `StaticJwt`, then `IdentityCenterExchange`, which
+takes the `Jwt` and:
+
+- runs `WebIdentity` with it for the application role, whose provider signs
+  the two calls below (passed per request with `config_override`; both clients
+  are built once from the base config with no credentials provider and no
+  identity cache of their own, so a lost override fails instead of using the
+  base credentials);
+- gets an identity context with SSO-OIDC `CreateTokenWithIAM` (in
+  `idc_region` if set; skipped while the IdC token below is fresh), then calls
+  STS `AssumeRole` for the access role with that context in `ProvidedContexts`
+  (`arn:<partition of the access role>:iam::aws:contextProvider/IdentityCenter`)
+  on every `provide_credentials`.
+
+The IdC token is kept per `CreateTokenWithIAM` input (JWT, IdC application,
+application role, IdC region) in a process-wide `ExpiringCache`
+(`auth/expiring_cache.rs`) and renewed 180 seconds before it expires, with its
+refresh token when it has one, or with the JWT otherwise. The access role
+ARN is checked when the connection is built.
+
 ## Adding an auth type
 
 1. Add each stage it needs as its own file under `auth/stages/` and declare
@@ -123,8 +144,8 @@ function, in its module under `auth/types/`, constructs its pipeline from the
 options and runs it.
 
 Each stage has its own file under `auth/stages/` (`default_chain.rs`,
-`profile_chain.rs`, `static_keys.rs`, `static_jwt.rs`, `web_identity.rs`),
-and the auth types compose them:
+`identity_center_exchange.rs`, `profile_chain.rs`, `static_keys.rs`,
+`static_jwt.rs`, `web_identity.rs`), and the auth types compose them:
 
 | Auth type | Pipeline | Stage config |
 |---|---|---|
@@ -132,5 +153,6 @@ and the auth types compose them:
 | `access_key` | `StaticKeys` | access key id, secret access key, session token |
 | `profile` | `ProfileChain` | the profile name, the base config and the loader's profile files |
 | `jwt_role` | `StaticJwt`, then `WebIdentity` | the token; the base config, the role ARN, the session name and the duration |
+| `jwt_identity_center` | `StaticJwt`, then `IdentityCenterExchange` (which runs `WebIdentity` for the application role) | the token; the base config, the application role ARN, the IdC application ARN, the access role ARN, the session name and the IdC region |
 
 Stages are synchronous and run when the connection is built.

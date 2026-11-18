@@ -26,6 +26,7 @@ dependencies = [
  "aws-runtime",
  "aws-sdk-athena",
  "aws-sdk-glue",
+ "aws-sdk-ssooidc",
  "aws-sdk-sts",
  "aws-smithy-http-client",
  "aws-smithy-json 0.63.1",

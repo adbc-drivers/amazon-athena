@@ -175,9 +175,12 @@ dbapi.connect(
 
   How the driver gets AWS credentials: `iam` (the AWS SDK default credential
   chain), `access_key` (the keys in `athena.auth.access_key.*`), `profile`
-  (the shared-config profile in `athena.auth.profile.profile_name`) or `jwt_role`
+  (the shared-config profile in `athena.auth.profile.profile_name`), `jwt_role`
   (an IAM role assumed with a JSON Web Token; see
-  [Options Affecting JWT Authentication](#options-affecting-jwt-authentication)).
+  [Options Affecting JWT Authentication](#options-affecting-jwt-authentication))
+  or `jwt_identity_center` (a JSON Web Token exchanged through IAM Identity
+  Center; see
+  [Options Affecting JWT Identity Center Authentication](#options-affecting-jwt-identity-center-authentication)).
   Case-insensitive.
   Each auth type reads only the options under `athena.auth.<type>.`; setting
   an option of another auth type fails the connection.
@@ -238,6 +241,49 @@ Once the token expires, open a new connection with a new token.
 
   How long the role credentials last, in seconds, such as `"3600"`. Must be
   within the range the role allows.
+
+### Options Affecting JWT Identity Center Authentication
+
+With `athena.auth.type` set to `jwt_identity_center`, Athena and Glue requests
+are signed with the credentials of an access role that carries the token's
+identity, for trusted identity propagation. The driver assumes the application
+role with the JSON Web Token, exchanges the token with IAM Identity Center and
+assumes the access role with the result. The application role's trust policy
+must allow the identity provider that issued the token, and the role needs
+`sso-oauth:CreateTokenWithIAM` on the IdC application; the access role's trust
+policy must allow the application role `sts:AssumeRole` and `sts:SetContext`.
+Once the token expires, open a new connection with a new token.
+
+``athena.auth.jwt_identity_center.web_identity_token``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_identity_center`.
+
+  The JWT itself, not a path to a file.
+
+``athena.auth.jwt_identity_center.application_role_arn``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_identity_center`.
+
+  ARN of the IAM role assumed with the JWT, which signs the IAM Identity
+  Center and access role calls.
+
+``athena.auth.jwt_identity_center.role_session_name``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_identity_center`.
+
+  Name of both role sessions, which appears in AWS CloudTrail.
+
+``athena.auth.jwt_identity_center.idc_application_arn``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_identity_center`.
+
+  ARN of the IAM Identity Center application that accepts the JWT.
+
+``athena.auth.jwt_identity_center.access_role_arn``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_identity_center`.
+
+  ARN of the IAM role assumed with the identity context.
+
+``athena.auth.jwt_identity_center.idc_region``
+: Type: string. Default: not set (the connection's region).
+
+  Region of the IAM Identity Center instance.
 
 ## Compatibility
 

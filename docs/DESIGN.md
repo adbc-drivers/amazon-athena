@@ -94,7 +94,7 @@ handling for the options shared by database, connection and statement; each
 |---|---|---|
 | `athena.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
-| `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, `"profile"` or `"jwt_role"`; case-insensitive |
+| `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, `"profile"`, `"jwt_role"` or `"jwt_identity_center"`; case-insensitive |
 | `athena.auth.profile.profile_name` | database only | Named profile (required for `"profile"`) |
 | `athena.auth.access_key.access_key_id` | database only | Access key (required for `"access_key"`) |
 | `athena.auth.access_key.secret_access_key` | database only | Secret key (required for `"access_key"`) |
@@ -103,6 +103,12 @@ handling for the options shared by database, connection and statement; each
 | `athena.auth.jwt_role.role_arn` | database only | Role to assume (required for `"jwt_role"`) |
 | `athena.auth.jwt_role.role_session_name` | database only | Role session name (required for `"jwt_role"`) |
 | `athena.auth.jwt_role.role_session_duration_seconds` | database only | Role session duration in seconds (optional, `"jwt_role"`; STS checks the range) |
+| `athena.auth.jwt_identity_center.web_identity_token` | database only | JWT exchanged through IAM Identity Center (required for `"jwt_identity_center"`; not returned by `get_option`) |
+| `athena.auth.jwt_identity_center.application_role_arn` | database only | Role assumed with the JWT, which signs the Identity Center calls (required for `"jwt_identity_center"`) |
+| `athena.auth.jwt_identity_center.role_session_name` | database only | Session name for both roles (required for `"jwt_identity_center"`) |
+| `athena.auth.jwt_identity_center.idc_application_arn` | database only | IAM Identity Center application (required for `"jwt_identity_center"`) |
+| `athena.auth.jwt_identity_center.access_role_arn` | database only | Role assumed with the identity context (required for `"jwt_identity_center"`) |
+| `athena.auth.jwt_identity_center.idc_region` | database only | Region of the SSO-OIDC calls (optional, `"jwt_identity_center"`; default: the connection's region) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
@@ -247,6 +253,8 @@ Required IAM permissions:
 - S3 read and write access to the configured query result location; none when the work group stores results in managed storage
 
 With `athena.auth.type` `jwt_role`, these permissions belong to the role in `athena.auth.jwt_role.role_arn`.
+
+With `athena.auth.type` `jwt_identity_center`, these permissions belong to the role in `athena.auth.jwt_identity_center.access_role_arn`.
 
 ---
 
@@ -536,7 +544,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
-| `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, `profile` or `jwt_role` |
+| `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, `profile`, `jwt_role` or `jwt_identity_center` |
 | `athena.auth.profile.profile_name` | string | — | AWS credentials profile (required for `profile`) |
 | `athena.auth.access_key.access_key_id` | string | — | AWS access key ID (required for `access_key`) |
 | `athena.auth.access_key.secret_access_key` | string | — | AWS secret access key (required for `access_key`) |
@@ -545,6 +553,12 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.auth.jwt_role.role_arn` | string | — | IAM role to assume (required for `jwt_role`) |
 | `athena.auth.jwt_role.role_session_name` | string | — | Role session name (required for `jwt_role`) |
 | `athena.auth.jwt_role.role_session_duration_seconds` | string | — | Role session duration (optional, `jwt_role`; STS default 3600) |
+| `athena.auth.jwt_identity_center.web_identity_token` | string | — | JWT exchanged through IAM Identity Center (required for `jwt_identity_center`) |
+| `athena.auth.jwt_identity_center.application_role_arn` | string | — | Role assumed with the JWT (required for `jwt_identity_center`) |
+| `athena.auth.jwt_identity_center.role_session_name` | string | — | Session name for both roles (required for `jwt_identity_center`) |
+| `athena.auth.jwt_identity_center.idc_application_arn` | string | — | IAM Identity Center application ARN (required for `jwt_identity_center`) |
+| `athena.auth.jwt_identity_center.access_role_arn` | string | — | Role assumed with the identity context (required for `jwt_identity_center`) |
+| `athena.auth.jwt_identity_center.idc_region` | string | connection region | SSO-OIDC region (optional, `jwt_identity_center`) |
 | `athena.work_group` | string | `primary` | Athena workgroup |
 | `athena.catalog` | string | `AwsDataCatalog` | Default data catalog (query execution context) |
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |

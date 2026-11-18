@@ -15,6 +15,7 @@
 use super::options::AuthOptions;
 use super::types::access_key::ACCESS_KEY;
 use super::types::iam::IAM;
+use super::types::jwt_identity_center::JWT_IDENTITY_CENTER;
 use super::types::jwt_role::JWT_ROLE;
 use super::types::profile::PROFILE_AUTH;
 use crate::error::ErrorHelper;
@@ -47,7 +48,13 @@ pub(crate) struct AuthInputs<'a> {
     pub(crate) profile_files: &'a EnvConfigFiles,
 }
 
-static AUTH_TYPES: &[&AuthType] = &[&IAM, &ACCESS_KEY, &PROFILE_AUTH, &JWT_ROLE];
+static AUTH_TYPES: &[&AuthType] = &[
+    &IAM,
+    &ACCESS_KEY,
+    &PROFILE_AUTH,
+    &JWT_ROLE,
+    &JWT_IDENTITY_CENTER,
+];
 
 pub(crate) static DEFAULT: &AuthType = &IAM;
 
