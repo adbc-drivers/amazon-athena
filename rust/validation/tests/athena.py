@@ -24,6 +24,14 @@ from adbc_drivers_validation import model
 ATHENA_TABLES_LOCATION_ENV_VAR = "ATHENA_TABLES_LOCATION"
 
 
+def create_table_as(table_name: str, select: str) -> str:
+    return (
+        f'CREATE TABLE "{table_name}" WITH ('
+        f"external_location = '{_athena_tables()}/{table_name}_{uuid.uuid4().hex}/'"
+        f") AS {select}"
+    )
+
+
 def _athena_tables() -> str:
     path = os.environ.get(ATHENA_TABLES_LOCATION_ENV_VAR)
     if not path:
@@ -43,7 +51,6 @@ class AthenaQuirks(model.DriverQuirks):
     short_version = "3"
     features = model.DriverFeatures(
         get_objects=True,
-        statement_bulk_ingest=True,
         current_catalog="AwsDataCatalog",
         current_schema="default",
         connection_set_current_catalog=True,
@@ -62,15 +69,7 @@ class AthenaQuirks(model.DriverQuirks):
             "athena.work_group": model.FromEnv("ATHENA_WORK_GROUP", optional=True),
         },
         connection={},
-        statement={
-            # TODO(lidavidm): set this via setup_statement hook instead
-            "athena.ingest.location": model.FromEnv(
-                ATHENA_TABLES_LOCATION_ENV_VAR, template="{}/ingest-location/"
-            ),
-            "athena.ingest.staging_location": model.FromEnv(
-                ATHENA_TABLES_LOCATION_ENV_VAR, template="{}/ingest-staging-location/"
-            ),
-        },
+        statement={},
     )
 
     def is_table_not_found(self, table_name: str, error: Exception) -> bool:
@@ -81,8 +80,6 @@ class AthenaQuirks(model.DriverQuirks):
         return (Path(__file__).parent.parent / "queries",)
 
     def query_override(self, context: str, default: str) -> str:
-        if context == "TestIngest.test_many_columns":
-            return default.replace("COUNT(*)", "COUNT(*) AS count")
         if context == "TestStatement.sample_table":
             return (
                 "CREATE EXTERNAL TABLE `sample_table` (id INT, value VARCHAR(100)) "

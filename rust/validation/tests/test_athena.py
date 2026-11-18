@@ -18,7 +18,6 @@ import typing
 
 import adbc_driver_manager
 import adbc_driver_manager.dbapi
-import pyarrow
 import pytest
 from adbc_drivers_validation import model
 
@@ -91,96 +90,6 @@ def test_output_location_validation(
     params["athena.output_location"] = "not-s3://bucket/"
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
-
-
-@pytest.mark.parametrize(
-    "level,location",
-    [
-        ("database", "s3://example-bucket/ingest-db/"),
-        ("connection", "s3://example-bucket/ingest-conn/"),
-        ("statement", "s3://example-bucket/ingest-stmt/"),
-    ],
-)
-def test_ingest_location(
-    db_kwargs: dict[str, typing.Any], driver_path: str, level: str, location: str
-) -> None:
-    """athena.ingest.location should be settable and retrievable at all levels."""
-    option = "athena.ingest.location"
-    if level == "database":
-        params = {**db_kwargs, option: location}
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            assert db.get_option(option) == location
-    elif level == "connection":
-        with (
-            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
-            adbc_driver_manager.AdbcConnection(db) as conn,
-        ):
-            conn.set_options(**{option: location})
-            assert conn.get_option(option) == location
-    else:
-        with (
-            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
-            adbc_driver_manager.AdbcConnection(db) as conn,
-            adbc_driver_manager.AdbcStatement(conn) as stmt,
-        ):
-            stmt.set_options(**{option: location})
-            assert stmt.get_option(option) == location
-
-
-def test_ingest_location_validation(
-    db_kwargs: dict[str, typing.Any], driver_path: str
-) -> None:
-    """Setting athena.ingest.location to a non-s3:// value should fail."""
-    with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path,
-            **{**db_kwargs, "athena.ingest.location": "not-s3://bucket/"},
-        )
-
-
-@pytest.mark.parametrize(
-    "level,location",
-    [
-        ("database", "s3://example-bucket/staging-db/"),
-        ("connection", "s3://example-bucket/staging-conn/"),
-        ("statement", "s3://example-bucket/staging-stmt/"),
-    ],
-)
-def test_ingest_staging_location(
-    db_kwargs: dict[str, typing.Any], driver_path: str, level: str, location: str
-) -> None:
-    """athena.ingest.staging_location should be settable and retrievable at all levels."""
-    option = "athena.ingest.staging_location"
-    if level == "database":
-        params = {**db_kwargs, option: location}
-        with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-            assert db.get_option(option) == location
-    elif level == "connection":
-        with (
-            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
-            adbc_driver_manager.AdbcConnection(db) as conn,
-        ):
-            conn.set_options(**{option: location})
-            assert conn.get_option(option) == location
-    else:
-        with (
-            adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
-            adbc_driver_manager.AdbcConnection(db) as conn,
-            adbc_driver_manager.AdbcStatement(conn) as stmt,
-        ):
-            stmt.set_options(**{option: location})
-            assert stmt.get_option(option) == location
-
-
-def test_ingest_staging_location_validation(
-    db_kwargs: dict[str, typing.Any], driver_path: str
-) -> None:
-    """Setting athena.ingest.staging_location to a non-s3:// value should fail."""
-    with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
-        adbc_driver_manager.AdbcDatabase(
-            driver=driver_path,
-            **{**db_kwargs, "athena.ingest.staging_location": "not-s3://bucket/"},
-        )
 
 
 @pytest.mark.parametrize(
@@ -672,15 +581,15 @@ def partitions_table(
 ) -> typing.Generator[str, None, None]:
     """Create a 100-row table for execute_partitions tests; drop on teardown."""
     table_name = "test_execute_partitions"
-    data = pyarrow.table(
-        {
-            "id": list(range(100)),
-            "name": [f"name_{i:03d}" for i in range(100)],
-        }
-    )
     with conn.cursor() as cur:
         driver.try_drop_table(cur, table_name=table_name)
-        cur.adbc_ingest(table_name, data, mode="create")
+        cur.execute(
+            athena.create_table_as(
+                table_name,
+                "SELECT CAST(n AS INTEGER) AS id, format('name_%03d', n) AS name "
+                "FROM UNNEST(sequence(0, 99)) AS t(n)",
+            )
+        )
     yield table_name
     with conn.cursor() as cur:
         driver.try_drop_table(cur, table_name=table_name)
@@ -786,10 +695,9 @@ def filter_tables(
     """Create tables named <prefix>_orders, <prefix>_orders_2025 and <prefix>_customers."""
     prefix = f"adbcfilter{secrets.token_hex(4)}"
     names = [f"{prefix}_orders", f"{prefix}_orders_2025", f"{prefix}_customers"]
-    data = pyarrow.table({"id": [1], "value": ["a"]})
     with conn.cursor() as cur:
         for name in names:
-            cur.adbc_ingest(name, data, mode="create")
+            cur.execute(athena.create_table_as(name, "SELECT 1 AS id, 'a' AS value"))
     yield prefix
     with conn.cursor() as cur:
         for name in names:

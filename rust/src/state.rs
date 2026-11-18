@@ -84,8 +84,6 @@ pub(crate) enum AuthType {
 #[derive(Clone)]
 pub(crate) struct ConnectionConfiguration {
     pub(crate) output_location: Option<String>,
-    pub(crate) ingest_location: Option<String>,
-    pub(crate) ingest_staging_location: Option<String>,
     pub(crate) execution_mode: ExecutionMode,
     pub(crate) work_group: String,
     pub(crate) catalog: String,
@@ -100,8 +98,6 @@ impl Default for ConnectionConfiguration {
     fn default() -> Self {
         Self {
             output_location: None,
-            ingest_location: None,
-            ingest_staging_location: None,
             execution_mode: ExecutionMode::default(),
             work_group: "primary".to_string(),
             catalog: "AwsDataCatalog".to_string(),
@@ -123,9 +119,6 @@ impl Default for ConnectionConfiguration {
 pub(crate) struct AthenaState {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) client: aws_sdk_athena::Client,
-    // TODO (Approach C): consolidate all S3 operations onto ObjectStore,
-    // eliminating aws_sdk_s3::Client from AthenaState entirely.
-    pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) glue_client: aws_sdk_glue::Client,
     pub(crate) connection_configuration: ConnectionConfiguration,
     pub(crate) engine: &'static EngineProfile,
@@ -151,20 +144,15 @@ pub(crate) fn validate_execution_mode(
         .to_adbc())
 }
 
-/// Validate an S3 URI for a named option.
-pub(crate) fn validate_s3_location(option_name: &str, value: &str) -> Result<()> {
+/// Validate a value for `athena.output_location`.
+pub(crate) fn validate_output_location(value: &str) -> Result<()> {
     if !value.starts_with("s3://") {
         return Err(ErrorHelper::invalid_argument()
-            .context(format!("set {option_name}"))
+            .context("set athena.output_location")
             .message("value must start with s3://")
             .to_adbc());
     }
     Ok(())
-}
-
-/// Validate a value for `athena.output_location`.
-pub(crate) fn validate_output_location(value: &str) -> Result<()> {
-    validate_s3_location("athena.output_location", value)
 }
 
 /// Parse `athena.statement.result_fetcher` from a string value.
@@ -200,18 +188,6 @@ impl ConnectionConfiguration {
                 let v = ErrorHelper::option_as_string(&key, value)?;
                 validate_output_location(v)?;
                 self.output_location = Some(v.to_string());
-                Ok(true)
-            }
-            "athena.ingest.location" => {
-                let v = ErrorHelper::option_as_string(&key, value)?;
-                validate_s3_location("athena.ingest.location", v)?;
-                self.ingest_location = Some(v.to_string());
-                Ok(true)
-            }
-            "athena.ingest.staging_location" => {
-                let v = ErrorHelper::option_as_string(&key, value)?;
-                validate_s3_location("athena.ingest.staging_location", v)?;
-                self.ingest_staging_location = Some(v.to_string());
                 Ok(true)
             }
             "athena.statement.result_fetcher" => {
@@ -256,8 +232,6 @@ impl ConnectionConfiguration {
         // driverbase so we don't have to stringify here
         match key {
             "athena.output_location" => self.output_location.clone().map(Ok),
-            "athena.ingest.location" => self.ingest_location.clone().map(Ok),
-            "athena.ingest.staging_location" => self.ingest_staging_location.clone().map(Ok),
             "athena.statement.result_fetcher" => Some(Ok(self.execution_mode.to_string())),
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
@@ -284,6 +258,35 @@ impl AthenaState {
             return Err(e);
         }
         Ok(handled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adbc_core::error::{Error, Status};
+    use googletest::prelude::*;
+
+    mod execution_mode {
+        use super::*;
+
+        #[test]
+        fn test_rejects_unload_parquet() {
+            let result = "unload_parquet".parse::<ExecutionMode>();
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        eq(
+                            "[athena] could not set athena.statement.result_fetcher: value must be one of \"auto\", \"GetQueryResults\", \"GetQueryResultStream\""
+                        )
+                    ),
+                ])
+            );
+        }
     }
 }
 

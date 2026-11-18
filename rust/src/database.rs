@@ -24,8 +24,8 @@ use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use aws_config::ConfigLoader;
 use aws_credential_types::provider::SharedCredentialsProvider;
+use aws_sdk_athena::config::IdentityCache;
 use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
-use aws_sdk_s3::config::IdentityCache;
 use driverbase::error::ErrorHelper as _;
 use iref::Uri;
 use std::sync::{Arc, Mutex};
@@ -190,101 +190,89 @@ impl AthenaDatabase {
             aws_profile.as_deref(),
         )?;
 
-        let (athena_client, s3_client, glue_client, credentials_provider, config) =
-            rt.block_on(async {
-                builder = builder.framework_metadata(
-                    aws_config::FrameworkMetadata::new(
-                        "AthenaADBC",
-                        Some(env!("CARGO_PKG_VERSION")),
-                    )
+        let (athena_client, glue_client, credentials_provider, config) = rt.block_on(async {
+            builder = builder.framework_metadata(
+                aws_config::FrameworkMetadata::new("AthenaADBC", Some(env!("CARGO_PKG_VERSION")))
                     .map_err(|e| {
-                        ErrorHelper::internal(driverbase::location!())
-                            .context("set framework metadata")
-                            .message(e.to_string())
+                    ErrorHelper::internal(driverbase::location!())
+                        .context("set framework metadata")
+                        .message(e.to_string())
+                        .to_adbc()
+                })?,
+            );
+            if let Some(region) = connection_configuration.aws_region.as_ref() {
+                builder = builder.region(aws_sdk_athena::config::Region::new(region.to_string()));
+            }
+            // Resolve credentials according to the selected auth type, mirroring
+            // the dbt-labs/athena Go driver. Region is applied above in every
+            // mode; here we only add explicit credentials or a named profile.
+            match auth_type {
+                AuthType::Iam => {}
+                AuthType::AccessKey => {
+                    let key_id = aws_access_key_id.ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .context("configure credentials")
+                            .message(
+                                "athena.aws.access_key_id is required when \
+                                 athena.auth_type is \"access_key\"",
+                            )
                             .to_adbc()
-                    })?,
-                );
-                if let Some(region) = connection_configuration.aws_region.as_ref() {
-                    builder =
-                        builder.region(aws_sdk_athena::config::Region::new(region.to_string()));
+                    })?;
+                    let secret = aws_secret_access_key.ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .context("configure credentials")
+                            .message(
+                                "athena.aws.secret_access_key is required when \
+                                 athena.auth_type is \"access_key\"",
+                            )
+                            .to_adbc()
+                    })?;
+                    let creds = aws_sdk_athena::config::Credentials::new(
+                        key_id,
+                        secret,
+                        aws_session_token,
+                        None,
+                        "explicit",
+                    );
+                    builder = builder.credentials_provider(creds);
                 }
-                // Resolve credentials according to the selected auth type, mirroring
-                // the dbt-labs/athena Go driver. Region is applied above in every
-                // mode; here we only add explicit credentials or a named profile.
-                match auth_type {
-                    AuthType::Iam => {}
-                    AuthType::AccessKey => {
-                        let key_id = aws_access_key_id.ok_or_else(|| {
-                            ErrorHelper::invalid_argument()
-                                .context("configure credentials")
-                                .message(
-                                    "athena.aws.access_key_id is required when \
-                                 athena.auth_type is \"access_key\"",
-                                )
-                                .to_adbc()
-                        })?;
-                        let secret = aws_secret_access_key.ok_or_else(|| {
-                            ErrorHelper::invalid_argument()
-                                .context("configure credentials")
-                                .message(
-                                    "athena.aws.secret_access_key is required when \
-                                 athena.auth_type is \"access_key\"",
-                                )
-                                .to_adbc()
-                        })?;
-                        let creds = aws_sdk_athena::config::Credentials::new(
-                            key_id,
-                            secret,
-                            aws_session_token,
-                            None,
-                            "explicit",
-                        );
-                        builder = builder.credentials_provider(creds);
-                    }
-                    AuthType::Profile => {
-                        let profile = aws_profile.ok_or_else(|| {
-                            ErrorHelper::invalid_argument()
-                                .context("configure credentials")
-                                .message(
-                                    "athena.aws.profile is required when \
+                AuthType::Profile => {
+                    let profile = aws_profile.ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .context("configure credentials")
+                            .message(
+                                "athena.aws.profile is required when \
                                  athena.auth_type is \"profile\"",
-                                )
-                                .to_adbc()
-                        })?;
-                        builder = builder.profile_name(profile);
-                    }
+                            )
+                            .to_adbc()
+                    })?;
+                    builder = builder.profile_name(profile);
                 }
-                // XXX: it seems getting credentials can be very slow, and leads
-                // to confusing errors:
-                // https://github.com/awslabs/aws-sdk-rust/issues/1118
-                builder = builder.identity_cache(
-                    IdentityCache::lazy()
-                        .load_timeout(std::time::Duration::from_secs(30))
-                        .build(),
-                );
-                let config = builder.load().await;
-                let credentials_provider: Option<SharedCredentialsProvider> =
-                    config.credentials_provider();
-                let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
-                if let Some(endpoint_url) = &athena_endpoint {
-                    athena_config = athena_config.endpoint_url(endpoint_url);
-                }
-                let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
-                let s3_client = aws_sdk_s3::Client::new(&config);
-                let mut glue_config = aws_sdk_glue::config::Builder::from(&config);
-                if let Some(endpoint_url) = glue_endpoint {
-                    glue_config = glue_config.endpoint_url(endpoint_url);
-                }
-                let glue_client = aws_sdk_glue::Client::from_conf(glue_config.build());
+            }
+            // XXX: it seems getting credentials can be very slow, and leads
+            // to confusing errors:
+            // https://github.com/awslabs/aws-sdk-rust/issues/1118
+            builder = builder.identity_cache(
+                IdentityCache::lazy()
+                    .load_timeout(std::time::Duration::from_secs(30))
+                    .build(),
+            );
+            let config = builder.load().await;
+            let credentials_provider: Option<SharedCredentialsProvider> =
+                config.credentials_provider();
+            let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
+            if let Some(endpoint_url) = &athena_endpoint {
+                athena_config = athena_config.endpoint_url(endpoint_url);
+            }
+            let athena_client = aws_sdk_athena::Client::from_conf(athena_config.build());
+            let mut glue_config = aws_sdk_glue::config::Builder::from(&config);
+            if let Some(endpoint_url) = glue_endpoint {
+                glue_config = glue_config.endpoint_url(endpoint_url);
+            }
+            let glue_client = aws_sdk_glue::Client::from_conf(glue_config.build());
 
-                Ok::<_, Error>((
-                    athena_client,
-                    s3_client,
-                    glue_client,
-                    credentials_provider,
-                    config,
-                ))
-            })?;
+            Ok::<_, Error>((athena_client, glue_client, credentials_provider, config))
+        })?;
         let aws_region: Option<String> = config.region().map(|r| r.to_string());
 
         let engine =
@@ -307,7 +295,6 @@ impl AthenaDatabase {
         let state = AthenaState {
             rt,
             client: athena_client,
-            s3_client,
             glue_client,
             connection_configuration: ConnectionConfiguration {
                 aws_region,
@@ -522,14 +509,9 @@ mod tests {
     };
     use adbc_core::error::{Error, Result};
     use adbc_core::options::InfoCode;
-    use adbc_core::{
-        Connection, Statement,
-        error::Status,
-        options::{IngestMode, OptionStatement},
-    };
+    use adbc_core::{Connection, error::Status};
+    use arrow_array::UnionArray;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Int32Array, RecordBatch, UnionArray};
-    use arrow_schema::{DataType, Field, Schema};
     use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
     use aws_smithy_types::body::SdkBody;
     use googletest::prelude::*;
@@ -1048,75 +1030,6 @@ mod tests {
                         contains_substring("Athena endpoint cannot be empty")
                     )
                 ])
-            );
-        }
-
-        #[rstest]
-        fn test_athena_endpoint_is_not_used_for_s3(mut configured_db: AthenaDatabase) {
-            let endpoint = "http://localhost:1234";
-            configured_db
-                .set_option(
-                    OptionDatabase::Other("athena.aws.athena_endpoint".to_string()),
-                    OptionValue::String(endpoint.to_string()),
-                )
-                .expect("the athena.aws.athena_endpoint option to be set");
-            configured_db
-                .set_option(
-                    OptionDatabase::Other("athena.ingest.staging_location".to_string()),
-                    OptionValue::String("s3://staging-bucket/staging/".to_string()),
-                )
-                .expect("the athena.ingest.staging_location option to be set");
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let recorded = Arc::clone(&requests);
-            let http_client = infallible_client_fn(move |req| {
-                let target = req
-                    .headers()
-                    .get("x-amz-target")
-                    .and_then(|v| v.to_str().ok());
-                let is_athena_request = target.map_or(false, |v| v.starts_with("AmazonAthena"));
-                let is_work_group_request =
-                    target.map_or(false, |v| v == "AmazonAthena.GetWorkGroup");
-                if !is_athena_request {
-                    recorded.lock().unwrap().push(req.uri().to_string());
-                }
-                if is_work_group_request {
-                    valid_work_group_response(&req, "Athena engine version 3")
-                } else {
-                    http::Response::builder()
-                        .status(200)
-                        .body(String::new())
-                        .unwrap()
-                }
-            });
-
-            // ensure an S3 API call by initiating a bulk ingest
-            let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .http_client(http_client);
-            let mut conn = configured_db.create_connection(vec![], builder).unwrap();
-            let mut stmt = conn.new_statement().unwrap();
-            stmt.set_option(
-                OptionStatement::TargetTable,
-                OptionValue::String("target_table".to_string()),
-            )
-            .unwrap();
-            stmt.set_option(OptionStatement::IngestMode, IngestMode::Create.into())
-                .unwrap();
-            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-            let batch =
-                RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))])
-                    .unwrap();
-            stmt.bind(batch).unwrap();
-            // the statement will fail because of the faked HTTP responses
-            // but that is ok, we are only interested in the S3 calls
-            let _ = stmt.execute_update();
-
-            let requests = requests.lock().unwrap();
-            assert_that!(
-                *requests,
-                all![
-                    not(is_empty()),
-                    each(not(contains_substring("localhost:1234")))
-                ]
             );
         }
     }
