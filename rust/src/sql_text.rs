@@ -17,15 +17,6 @@ use crate::error::ErrorHelper;
 use adbc_core::error::{Error, Result};
 use driverbase::error::ErrorHelper as _;
 
-pub(crate) fn is_select_query(query: &str) -> bool {
-    let (keyword, after_keyword) = split_at_leading_keyword(query);
-    match keyword.as_str() {
-        "SELECT" => true,
-        "WITH" => after_keyword.to_ascii_uppercase().contains("SELECT"),
-        _ => false,
-    }
-}
-
 fn split_at_leading_keyword(sql: &str) -> (String, &str) {
     let mut rest = sql;
     let head = loop {
@@ -46,14 +37,6 @@ fn split_at_leading_keyword(sql: &str) -> (String, &str) {
 fn trim_statement(sql: &str) -> &str {
     sql.trim_start()
         .trim_end_matches(|c: char| c == ';' || c.is_whitespace())
-}
-
-pub(crate) fn unload_statement(query: &str, s3_uri: &str) -> String {
-    format!(
-        "UNLOAD (\n{}\n) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
-        trim_statement(query),
-        s3_uri
-    )
 }
 
 fn not_supported(statement_type: &str, reason: &str) -> Error {
@@ -128,69 +111,6 @@ mod tests {
             *dst = src as c_char;
         }
         sqlstate
-    }
-
-    mod is_select_query {
-        use super::*;
-
-        #[rstest]
-        #[case("SELECT 1")]
-        #[case("  select * from t")]
-        #[case("WITH c AS (SELECT 1 AS x) SELECT x FROM c")]
-        #[case("-- EXECUTE\nSELECT 1")]
-        #[case("/* EXECUTE */ SELECT 1")]
-        #[case("(SELECT 1) UNION (SELECT 2)")]
-        fn test_returns_true_for_select_queries(#[case] query: &str) {
-            let actual = is_select_query(query);
-
-            assert_true!(actual);
-        }
-
-        #[rstest]
-        #[case("INSERT INTO t SELECT 1")]
-        #[case("CREATE TABLE t (x int)")]
-        #[case("-- SELECT\nEXECUTE foo")]
-        #[case("/* SELECT */ EXECUTE foo")]
-        #[case("WITH c AS (VALUES 1) TABLE c")]
-        fn test_returns_false_for_other_statements(#[case] query: &str) {
-            let actual = is_select_query(query);
-
-            assert_false!(actual);
-        }
-    }
-
-    mod unload_statement {
-        use super::*;
-
-        /// Matches a statement that wraps `query` in an `UNLOAD` statement targeting `location`.
-        fn wraps_in_unload_query(query: &str, location: &str) -> impl for<'a> Matcher<&'a String> {
-            all![
-                starts_with("UNLOAD (\n"),
-                ends_with(format!(
-                    "\n) TO '{}' WITH (format = 'PARQUET', compression = 'SNAPPY')",
-                    location
-                )),
-                contains_substring(query.trim()),
-            ]
-        }
-
-        #[test]
-        fn test_ends_trailing_line_comment_before_closing_paren() {
-            let query = "SELECT 1 AS n -- trailing comment";
-            let location = "s3://b/p/";
-            let actual = unload_statement(query, location);
-
-            assert_that!(actual, wraps_in_unload_query(query, location));
-        }
-
-        #[test]
-        fn test_strips_trailing_semicolons_and_whitespace() {
-            let query = "-- header\nSELECT 1 AS n";
-            let location = "s3://b/p/";
-            let actual = unload_statement(&format!("{query};\n"), location);
-
-            assert_that!(actual, wraps_in_unload_query(query, location));
-        }
     }
 
     mod schema_only_statement {

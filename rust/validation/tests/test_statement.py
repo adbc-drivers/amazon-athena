@@ -40,13 +40,9 @@ class TestStatement(statement_tests.TestStatement):
     ) -> None:
         """last_result_fetcher reflects the actual execution path taken."""
         with conn.cursor() as cursor:
-            cursor.adbc_statement.set_options(
-                **{"athena.statement.result_fetcher": "unload_parquet"}
-            )
-
             for query, mode in (
                 ("DROP TABLE IF EXISTS test_last_execution_mode", "GetQueryResults"),
-                ("WITH cte AS (SELECT 1 AS n) SELECT n FROM cte", "unload_parquet"),
+                ("WITH cte AS (SELECT 1 AS n) SELECT n FROM cte", "GetQueryResults"),
             ):
                 with subtests.test(query=query, expected_mode=mode):
                     cursor.adbc_statement.set_sql_query(query)

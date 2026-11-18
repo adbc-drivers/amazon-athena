@@ -24,6 +24,14 @@ from adbc_drivers_validation import model
 ATHENA_TABLES_LOCATION_ENV_VAR = "ATHENA_TABLES_LOCATION"
 
 
+def create_table_as(table_name: str, select: str) -> str:
+    return (
+        f'CREATE TABLE "{table_name}" WITH ('
+        f"external_location = '{_athena_tables()}/{table_name}_{uuid.uuid4().hex}/'"
+        f") AS {select}"
+    )
+
+
 def _athena_tables() -> str:
     path = os.environ.get(ATHENA_TABLES_LOCATION_ENV_VAR)
     if not path:
@@ -43,7 +51,6 @@ class AthenaQuirks(model.DriverQuirks):
     short_version = "3"
     features = model.DriverFeatures(
         get_objects=True,
-        statement_bulk_ingest=True,
         current_catalog="AwsDataCatalog",
         current_schema="default",
         connection_set_current_catalog=True,
@@ -62,15 +69,7 @@ class AthenaQuirks(model.DriverQuirks):
             "athena.work_group": model.FromEnv("ATHENA_WORK_GROUP", optional=True),
         },
         connection={},
-        statement={
-            # TODO(lidavidm): set this via setup_statement hook instead
-            "athena.ingest.location": model.FromEnv(
-                ATHENA_TABLES_LOCATION_ENV_VAR, template="{}/ingest-location/"
-            ),
-            "athena.ingest.staging_location": model.FromEnv(
-                ATHENA_TABLES_LOCATION_ENV_VAR, template="{}/ingest-staging-location/"
-            ),
-        },
+        statement={},
     )
 
     def is_table_not_found(self, table_name: str, error: Exception) -> bool:
@@ -80,56 +79,7 @@ class AthenaQuirks(model.DriverQuirks):
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries",)
 
-    @functools.cached_property
-    def query_set(self) -> model.QuerySet:
-        queries = super().query_set.queries.copy()
-
-        new_queries = {}
-        for name, query in queries.items():
-            if not name.startswith("type/select/"):
-                continue
-            if name.endswith("_unload_parquet"):
-                continue
-            statement = query.metadata().setup.statement
-            if statement and "athena.statement.result_fetcher" in statement.options:
-                continue
-
-            new_name = f"{name}_unload_parquet"
-            if new_name in queries:
-                # A hand-written override for this variant exists (e.g. to xfail
-                # a type UNLOAD can't handle); don't clobber it with a generated
-                # one.
-                continue
-            metadata = [
-                {
-                    "setup": {
-                        "statement": {
-                            "options": {
-                                "athena.statement.result_fetcher": {
-                                    "apply": "unload_parquet",
-                                    "revert": "auto",
-                                }
-                            }
-                        }
-                    },
-                    "tags": {
-                        "variant": "UnloadParquet",
-                    },
-                }
-            ]
-            metadata.extend(query.metadata_paths or [])
-            new_queries[new_name] = model.Query(
-                name=new_name,
-                query=query.query,
-                metadata_paths=metadata,
-            )
-
-        queries.update(new_queries)
-        return model.QuerySet(queries=queries)
-
     def query_override(self, context: str, default: str) -> str:
-        if context == "TestIngest.test_many_columns":
-            return default.replace("COUNT(*)", "COUNT(*) AS count")
         if context == "TestStatement.sample_table":
             return (
                 "CREATE EXTERNAL TABLE `sample_table` (id INT, value VARCHAR(100)) "

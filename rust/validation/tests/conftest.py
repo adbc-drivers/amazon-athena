@@ -36,19 +36,6 @@ def pytest_collection_modifyitems(
 ) -> None:
     _base_pytest_collection_modifyitems(session, config, items)
     for item in items:
-        query = getattr(item, "callspec", None) and item.callspec.params.get("query")
-        if (
-            "test_execute_schema[" in item.nodeid
-            and query is not None
-            and query.name.endswith("_unload_parquet")
-            and query.metadata().tags.broken_vendor
-        ):
-            item.add_marker(
-                pytest.mark.skip(
-                    reason="UNLOAD rejects this type but the GetQueryResults schema "
-                    "probe succeeds, so the strict broken-vendor xfail would XPASS"
-                )
-            )
         # Athena does not support CREATE TABLE ... (id INT) without a LOCATION
         # or Iceberg/managed table format. test_rows_affected uses this pattern
         # and is fundamentally incompatible with Athena.

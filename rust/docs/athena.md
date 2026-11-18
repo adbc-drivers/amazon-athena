@@ -48,7 +48,7 @@ dbc install athena
 
 ## Connecting
 
-No connection string is necessary to use the driver. Instead, make sure you are authenticated with AWS, and provide a path in S3 for where query results should be stored.
+No connection string is necessary to use the driver. Instead, make sure you are authenticated with AWS and, unless the work group already configures where results are stored, provide an S3 path for query results.
 
 ```python
 from adbc_driver_manager import dbapi
@@ -79,7 +79,7 @@ Examples:
 - `athena://my-work-group` (connects using `my-work-group`)
 
 The URI sets the work group. All other connection options (AWS credentials,
-S3 locations, result fetcher, etc.) must be supplied as separate driver
+the result location, result fetcher, etc.) must be supplied as separate driver
 options. Options provided alongside the URI take precedence over values
 derived from it — for example, setting both `athena://my-work-group` and
 `athena.work_group` will use the value from `athena.work_group`.
@@ -112,51 +112,35 @@ dbapi.connect(
 : Type: string. Default: not set.
 
   S3 URI where Athena writes query results (e.g., `s3://my-bucket/prefix/`).
-  Required when using `athena.unload_select` and for all bulk ingest
-  operations. Must start with `s3://`.
+  Must start with `s3://`. Optional when the work group already configures
+  where results are stored.
 
 ``athena.statement.read_batch_rows``
-: Type: integer. Default: `8192`.
+: Type: integer. Default: `16384`.
 
-  Number of rows per Arrow record batch when reading Parquet files produced by
-  `unload_parquet` mode. Also used as the page size for the `GetQueryResults`
-  API (clamped to 1000, Athena's maximum).
-
-``athena.statement.unload_reader.datafusion.target_partitions``
-: Type: integer. Default: `2`.
-
-  Number of parallel worker tasks used to download and decode Parquet files
-  from S3 when using the `unload_parquet` result fetcher. Increase this to improve
-  throughput when result sets are spread across many files.
+  Page size for the `GetQueryResults` API (clamped to 1000, Athena's maximum).
 
 ``athena.statement.result_fetcher``
-: Type: string (`"auto"`, `"GetQueryResults"`, `"GetQueryResultStream"` or
-  `"unload_parquet"`). Default: `"auto"`.
+: Type: string (`"auto"`, `"GetQueryResults"` or `"GetQueryResultStream"`).
+  Default: `"auto"`.
 
   Controls how query results are retrieved. `GetQueryResults` uses the
   standard paginated `GetQueryResults` API. `GetQueryResultStream` reads the
   result as an Arrow stream through `GetQueryResultStream`; available on
   Athena DuckDB with managed query results, and requires
   `athena:GetQueryResultStream`. `auto` uses the stream where it is available
-  and `GetQueryResults` otherwise. `unload_parquet` wraps SELECT queries in an
-  `UNLOAD` statement, writing results as Parquet files to S3 and reading them
-  back. Values are case-insensitive.
+  and `GetQueryResults` otherwise. Values are case-insensitive.
 
   `GetQueryResultStream` is rejected on engine version 3. A stream the service
   refuses fails the statement; there is no fallback. On Athena DuckDB,
   `GetQueryResults` returns every column as a string and the stream returns
   the engine's Arrow types.
 
-  `unload_parquet` provides better support for nested types (e.g. arrays,
-  maps, and structs), but requires `athena.output_location` to be set. It only
-  applies to queries beginning with `SELECT` (case-insensitive), but this
-  detection is not aware of actual SQL syntax and may get things
-  wrong. Additionally, certain types (TIME, TIMESTAMP WITH TIME ZONE) are not
-  properly supported by Athena and UNLOAD.
-
   `GetQueryResults` tends to be very slow and is not recommended for more than
-  a few thousand rows of data. It cannot query nested types, however it does
-  properly handle TIME and TIMESTAMP WITH TIME ZONE.
+  a few thousand rows of data. It returns nested types as text.
+
+  `athena.statement.last_result_fetcher` can be read on a statement after it
+  ran and names the fetcher used: `GetQueryResults` or `GetQueryResultStream`.
 
 ### Options Affecting API Requests
 
@@ -211,23 +195,6 @@ dbapi.connect(
   AWS session token for temporary credentials, overriding the AWS SDK default.
   Used in conjunction with `athena.aws.access_key_id` and
   `athena.aws.secret_access_key` when using short-lived credentials.
-
-### Options Affecting Bulk Ingest
-
-``athena.ingest.location``
-: Type: string. Default: not set.
-
-  S3 URI for the managed table created during ingest (e.g.,
-  `s3://my-bucket/tables/my-table/`). Required for `create`, `replace`, and
-  `create_append` (when the table does not yet exist) ingest modes. Must
-  start with `s3://`.
-
-``athena.ingest.staging_location``
-: Type: string. Default: not set.
-
-  S3 URI used as a temporary staging area for Parquet files during ingest
-  (e.g., `s3://my-bucket/staging/`). Required for all ingest modes. Must
-  start with `s3://`. Staging files are removed after ingest completes.
 
 ## Compatibility
 

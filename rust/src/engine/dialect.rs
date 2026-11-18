@@ -13,10 +13,12 @@
 // limitations under the License.
 
 pub(crate) trait SqlDialect: Sync {
+    #[allow(dead_code)]
     fn quote_identifier(&self, name: &str) -> String {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
+    #[allow(dead_code)]
     fn quote_string(&self, value: &str) -> String {
         format!("'{}'", value.replace('\'', "''"))
     }

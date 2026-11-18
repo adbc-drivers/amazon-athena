@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import secrets
+import typing
+
+import adbc_driver_manager.dbapi
 import adbc_drivers_validation.tests.connection as connection_tests
+import pytest
+from adbc_drivers_validation import model
 
 from . import athena
 
@@ -23,4 +29,28 @@ def pytest_generate_tests(metafunc) -> None:
 
 
 class TestConnection(connection_tests.TestConnection):
-    pass
+    @pytest.fixture(scope="class")
+    @classmethod
+    def get_objects_table(
+        cls,
+        driver: model.DriverQuirks,
+        conn: adbc_driver_manager.dbapi.Connection,
+    ) -> typing.Generator[tuple[str | None, str | None, str], None, None]:
+        table_name = f"getobjects{secrets.token_hex(8)}"
+        table_id = (
+            driver.features.current_catalog,
+            driver.features.current_schema,
+            table_name,
+        )
+        with conn.cursor() as cursor:
+            driver.try_drop_table(cursor, table_name=table_name)
+            cursor.execute(
+                athena.create_table_as(
+                    table_name,
+                    "SELECT * FROM (VALUES (1, CAST(NULL AS VARCHAR)),"
+                    " (CAST(NULL AS INTEGER), 'foo'), (42, 'spam')) AS t(ints, strs)",
+                )
+            )
+        yield table_id
+        with conn.cursor() as cursor:
+            driver.try_drop_table(cursor, table_name=table_name)

@@ -14,30 +14,23 @@
 
 use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
-use crate::parquet_reader::{AthenaParquetReader, UnloadCleanupScope};
-use crate::partition::{FileType, PartitionDescriptor, parse_s3_prefix, read_parquet_schema};
+use crate::partition::PartitionDescriptor;
 use crate::results::{GetQueryResults, ResultFetcher, select_fetcher};
-use crate::sql_text::{is_select_query, schema_only_statement, unload_statement};
+use crate::sql_text::schema_only_statement;
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
-use adbc_core::error::{Result, Status};
+use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
 use aws_sdk_athena::Client;
-use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
-use object_store::ObjectStoreExt;
-use object_store::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 pub struct AthenaStatement {
     state: AthenaState,
     query: Option<String>,
-    ingest_state: BulkIngestState<ErrorHelper>,
-    bind_stream: Option<Box<dyn RecordBatchReader + Send>>,
     last_execution_mode: Option<ExecutionMode>,
     cancel_token: CancellationToken,
     current_query_id: Arc<Mutex<Option<String>>>,
@@ -48,8 +41,6 @@ impl AthenaStatement {
         Self {
             state,
             query: None,
-            ingest_state: Default::default(),
-            bind_stream: None,
             last_execution_mode: None,
             cancel_token: CancellationToken::new(),
             current_query_id: Arc::new(Mutex::new(None)),
@@ -66,8 +57,6 @@ impl AthenaStatement {
 
 struct QueryResult {
     query_id: String,
-    /// S3 URL of the UNLOAD manifest file; only present for UNLOAD queries.
-    data_manifest_location: Option<String>,
     /// S3 URI where Athena wrote the result CSV; populated for all query types.
     output_location: Option<String>,
 }
@@ -188,17 +177,12 @@ async fn submit_and_wait(
                     polls = poll_count,
                     "query succeeded",
                 );
-                let data_manifest_location = execution
-                    .statistics()
-                    .and_then(|s| s.data_manifest_location())
-                    .map(str::to_string);
                 let output_location = execution
                     .result_configuration()
                     .and_then(|rc| rc.output_location())
                     .map(str::to_string);
                 return Ok(QueryResult {
                     query_id,
-                    data_manifest_location,
                     output_location,
                 });
             }
@@ -239,11 +223,6 @@ impl AthenaStatement {
         })
     }
 
-    fn unloads(&self, query: &str) -> bool {
-        self.state.connection_configuration.execution_mode == ExecutionMode::UnloadParquet
-            && is_select_query(query)
-    }
-
     fn run_query_and_select_fetcher(
         &mut self,
         query: &str,
@@ -267,404 +246,6 @@ impl AthenaStatement {
         ))
     }
 
-    fn execute_unload(&self, query: &str) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        let output_location =
-            self.state
-                .connection_configuration
-                .output_location
-                .as_ref()
-                .ok_or_else(|| {
-                    ErrorHelper::invalid_state()
-                .message("athena.output_location must be set to use the unload_parquet result fetcher")
-                .to_adbc()
-                })?;
-
-        let output_s3_str = output_location.strip_prefix("s3://").ok_or_else(|| {
-            ErrorHelper::invalid_argument()
-                .message("athena.output_location must start with s3://")
-                .to_adbc()
-        })?;
-        let (bucket, base_prefix) = crate::partition::parse_s3_prefix(output_s3_str)?;
-
-        let unload_id = uuid::Uuid::new_v4().to_string().replace("-", "");
-        let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
-        let unload_s3_uri = format!("s3://{}/{}", bucket, unload_prefix);
-
-        let unload_sql = unload_statement(query, &unload_s3_uri);
-
-        let result = self.run_query(
-            &unload_sql,
-            self.state.connection_configuration.reuse_results,
-        )?;
-
-        let manifest_url = result.data_manifest_location.ok_or_else(|| {
-            ErrorHelper::internal(driverbase::location!())
-                .context("execute UNLOAD query")
-                .message("no DataManifestLocation in query response")
-                .to_adbc()
-        })?;
-        let store = self.state.build_object_store(&bucket)?;
-        let reader = AthenaParquetReader::try_new(
-            store,
-            self.state.rt.handle().clone(),
-            &manifest_url,
-            self.state
-                .connection_configuration
-                .unload_reader_target_partitions,
-            self.state.connection_configuration.read_batch_rows as usize,
-            Some(UnloadCleanupScope {
-                bucket: bucket.clone(),
-                prefix: unload_prefix.clone(),
-            }),
-            self.cancel_token.clone(),
-        )?;
-
-        Ok(Box::new(reader))
-    }
-
-    fn execute_bulk_ingest(&mut self) -> Result<Option<i64>> {
-        use adbc_core::options::IngestMode;
-        self.reset_cancel_state();
-
-        let table_name = self
-            .ingest_state
-            .table
-            .as_ref()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("Target table not set for bulk ingest")
-                    .to_adbc()
-            })?
-            .clone();
-
-        let mut stream = self.bind_stream.take().ok_or_else(|| {
-            ErrorHelper::invalid_state()
-                .message("Data not bound for bulk ingest")
-                .to_adbc()
-        })?;
-
-        let schema = stream.schema();
-        let mode = &self.ingest_state.mode;
-
-        // Staging location is required for all ingest modes.
-        // - For Create/Replace: parquet is uploaded to staging, then CTAS creates a
-        //   managed table at ingest_location (managed tables support INSERT INTO).
-        // - For Append: parquet is uploaded to staging, then INSERT INTO target.
-        let staging_location = self
-            .state
-            .connection_configuration
-            .ingest_staging_location
-            .clone()
-            .ok_or_else(|| {
-                ErrorHelper::invalid_state()
-                    .message("athena.ingest.staging_location not set")
-                    .to_adbc()
-            })?;
-        let ingest_location = self.state.connection_configuration.ingest_location.clone();
-
-        let client = self.state.client.clone();
-        let s3_client = self.state.s3_client.clone();
-        let sql = self.state.engine.sql_dialect();
-        let cancel_token = self.cancel_token.clone();
-        let current_query_id = Arc::clone(&self.current_query_id);
-
-        let db_schema = self
-            .ingest_state
-            .schema
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
-        let catalog = self
-            .ingest_state
-            .catalog
-            .clone()
-            .unwrap_or_else(|| "AwsDataCatalog".to_string());
-        let connection_configuration = ConnectionConfiguration {
-            catalog: catalog.clone(),
-            schema: db_schema.clone(),
-            ..self.state.connection_configuration.clone()
-        };
-
-        self.state.rt.handle().block_on(async move {
-            let mut resolved_mode = mode;
-
-            match resolved_mode {
-                IngestMode::CreateAppend => {
-                    // Determine if table exists; resolve to Create or Append.
-                    let metadata_resp = client
-                        .get_table_metadata()
-                        .catalog_name(&catalog)
-                        .database_name(&db_schema)
-                        .table_name(&table_name)
-                        .send()
-                        .await;
-
-                    if metadata_resp.is_ok() {
-                        resolved_mode = &IngestMode::Append;
-                    } else {
-                        resolved_mode = &IngestMode::Create;
-                    }
-                }
-                IngestMode::Replace => {
-                    let drop_sql = format!("DROP TABLE IF EXISTS `{}`", table_name);
-                    submit_and_wait(&client, &connection_configuration, &drop_sql, &cancel_token, &current_query_id, false).await?;
-                    resolved_mode = &IngestMode::Create;
-                }
-                _ => {}
-            }
-
-            // Always upload parquet to the staging location.
-            let staging_s3_str = staging_location.strip_prefix("s3://").ok_or_else(|| {
-                ErrorHelper::invalid_argument()
-                    .message("athena.ingest.staging_location must start with s3://")
-                    .to_adbc()
-            })?;
-            let (staging_bucket, staging_base_prefix) = crate::partition::parse_s3_prefix(staging_s3_str)?;
-
-            let staging_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
-            let staging_table_name = format!("staging_{}", staging_run_id);
-            let staging_key_prefix =
-                format!("{}{}/", staging_base_prefix, staging_table_name);
-            let staging_file_name = format!("{}.parquet", uuid::Uuid::new_v4());
-            let staging_full_key = format!("{}{}", staging_key_prefix, staging_file_name);
-
-            // Serialize Arrow data to Parquet and upload to staging.
-            let mut buf = vec![];
-            let props = parquet::file::properties::WriterProperties::builder()
-                .set_compression(parquet::basic::Compression::SNAPPY)
-                .build();
-
-            {
-                let mut writer = parquet::arrow::arrow_writer::ArrowWriter::try_new(
-                    &mut buf,
-                    schema.clone(),
-                    Some(props),
-                )
-                .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("create parquet writer")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
-
-                for batch_res in stream.by_ref() {
-                    let batch = batch_res.map_err(|e| {
-                        ErrorHelper::internal(driverbase::location!())
-                            .context("read batch for ingest")
-                            .message(format!("{e}"))
-                            .to_adbc()
-                    })?;
-                    writer.write(&batch).map_err(|e| {
-                        ErrorHelper::internal(driverbase::location!())
-                            .context("write parquet batch")
-                            .message(format!("{e}"))
-                            .to_adbc()
-                    })?;
-                }
-
-                writer.close().map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("close parquet writer")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
-            }
-
-            s3_client
-                .put_object()
-                .bucket(&staging_bucket)
-                .key(&staging_full_key)
-                .body(aws_sdk_s3::primitives::ByteStream::from(buf))
-                .send()
-                .await
-                .map_err(|e| ErrorHelper::from_aws(e).context("upload to S3").to_adbc())?;
-
-            let cols = arrow_schema_to_athena_columns(&schema);
-
-            // Create an EXTERNAL staging table so Athena can read the uploaded parquet.
-            let create_staging_sql = format!(
-                "CREATE EXTERNAL TABLE `{}` ({}) STORED AS PARQUET LOCATION 's3://{}/{}'",
-                staging_table_name,
-                cols.join(", "),
-                staging_bucket,
-                staging_key_prefix
-            );
-            submit_and_wait(&client, &connection_configuration, &create_staging_sql, &cancel_token, &current_query_id, false).await?;
-
-            match resolved_mode {
-                IngestMode::Create => {
-                    // CTAS creates a managed table that supports subsequent INSERT INTO.
-                    // Athena DDL (Hive) uses backtick-quoted identifiers; see DESIGN.md §5.
-                    let loc = ingest_location.ok_or_else(|| {
-                        ErrorHelper::invalid_state()
-                            .message("athena.ingest.location not set for Create")
-                            .to_adbc()
-                    })?;
-                    let s3_prefix_str = loc.strip_prefix("s3://").ok_or_else(|| {
-                        ErrorHelper::invalid_argument()
-                            .message("athena.ingest.location must start with s3://")
-                            .to_adbc()
-                    })?;
-                    let (final_bucket, final_base_prefix) = crate::partition::parse_s3_prefix(s3_prefix_str)?;
-                    let final_run_id = uuid::Uuid::new_v4().to_string().replace("-", "");
-                    let final_prefix =
-                        format!("{}{}/", final_base_prefix, final_run_id);
-                    // CTAS uses Trino DML syntax; double-quoted identifiers required.
-                    // See DESIGN.md §5 for the DDL vs DML quoting split.
-                    let ctas_sql = format!(
-                        "CREATE TABLE {} WITH (format = 'PARQUET', write_compression = 'SNAPPY', external_location = {}) AS SELECT * FROM {}",
-                        sql.quote_identifier(&table_name),
-                        sql.quote_string(&format!("s3://{final_bucket}/{final_prefix}")),
-                        sql.quote_identifier(&staging_table_name)
-                    );
-                    submit_and_wait(&client, &connection_configuration, &ctas_sql, &cancel_token, &current_query_id, false).await?;
-                }
-                IngestMode::Append => {
-                    // INSERT INTO uses Trino DML syntax; double-quoted identifiers required.
-                    // See DESIGN.md §5 for the DDL vs DML quoting split.
-                    let insert_sql = format!(
-                        "INSERT INTO {} SELECT * FROM {}",
-                        sql.quote_identifier(&table_name),
-                        sql.quote_identifier(&staging_table_name)
-                    );
-                    submit_and_wait(&client, &connection_configuration, &insert_sql, &cancel_token, &current_query_id, false)
-                        .await
-                        .map_err(|mut error| {
-                            // An incompatible existing table is a conflict in both append modes.
-                            if error.status == Status::InvalidArguments
-                                && error.message.contains(": TYPE_MISMATCH: Insert query has mismatched column types:")
-                            {
-                                error.status = Status::AlreadyExists;
-                            }
-                            error
-                        })?;
-                }
-                _ => unreachable!("CreateAppend and Replace are resolved above"),
-            }
-
-            // Clean up the staging table and uploaded parquet file.
-            let drop_staging_sql =
-                format!("DROP TABLE IF EXISTS `{}`", staging_table_name);
-            submit_and_wait(&client, &connection_configuration, &drop_staging_sql, &cancel_token, &current_query_id, false).await?;
-            let _ = s3_client
-                .delete_object()
-                .bucket(&staging_bucket)
-                .key(&staging_full_key)
-                .send()
-                .await;
-
-            Ok(None)
-        })
-    }
-
-    fn execute_partitions_unload(&self, query: &str) -> Result<PartitionedResult> {
-        let output_location =
-            self.state
-                .connection_configuration
-                .output_location
-                .as_ref()
-                .ok_or_else(|| {
-                    ErrorHelper::invalid_state()
-                .message("athena.output_location must be set to use the unload_parquet result fetcher")
-                .to_adbc()
-                })?;
-
-        let output_s3_str = output_location.strip_prefix("s3://").ok_or_else(|| {
-            ErrorHelper::invalid_argument()
-                .message("athena.output_location must start with s3://")
-                .to_adbc()
-        })?;
-        let (bucket, base_prefix) = parse_s3_prefix(output_s3_str)?;
-
-        let unload_id = uuid::Uuid::new_v4().to_string().replace("-", "");
-        let unload_prefix = format!("{}unload_{}/", base_prefix, unload_id);
-        let unload_s3_uri = format!("s3://{}/{}", bucket, unload_prefix);
-
-        let unload_sql = unload_statement(query, &unload_s3_uri);
-
-        let result = self.run_query(
-            &unload_sql,
-            self.state.connection_configuration.reuse_results,
-        )?;
-
-        let manifest_url = result.data_manifest_location.ok_or_else(|| {
-            ErrorHelper::internal(driverbase::location!())
-                .context("execute UNLOAD query")
-                .message("no DataManifestLocation in query response")
-                .to_adbc()
-        })?;
-        let query_id = result.query_id;
-
-        let store = self.state.build_object_store(&bucket)?;
-
-        let parsed_manifest = Url::parse(&manifest_url).map_err(|e| {
-            ErrorHelper::invalid_argument()
-                .context("parse manifest URL")
-                .message(format!("{e}"))
-                .to_adbc()
-        })?;
-        let manifest_path = Path::from(parsed_manifest.path().trim_start_matches('/'));
-
-        let manifest_bytes = self
-            .state
-            .rt
-            .handle()
-            .block_on(async { store.get(&manifest_path).await?.bytes().await })
-            .map_err(|e| {
-                ErrorHelper::io()
-                    .context("read UNLOAD manifest")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })?;
-
-        let manifest_content = std::str::from_utf8(&manifest_bytes).map_err(|e| {
-            ErrorHelper::io()
-                .context("parse UNLOAD manifest")
-                .message(format!("{e}"))
-                .to_adbc()
-        })?;
-
-        let file_urls: Vec<String> = manifest_content
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-
-        if file_urls.is_empty() {
-            return Err(ErrorHelper::internal(driverbase::location!())
-                .context("read UNLOAD manifest")
-                .message(format!("manifest is empty: {}", manifest_url))
-                .to_adbc());
-        }
-
-        let first_url = Url::parse(&file_urls[0]).map_err(|e| {
-            ErrorHelper::invalid_argument()
-                .context("parse parquet file URL")
-                .message(format!("{e}"))
-                .to_adbc()
-        })?;
-        let first_path = Path::from(first_url.path().trim_start_matches('/'));
-        let schema = read_parquet_schema(self.state.rt.handle(), Arc::clone(&store), &first_path)?;
-
-        let partitions = file_urls
-            .iter()
-            .map(|url| {
-                PartitionDescriptor {
-                    location: url.clone(),
-                    file_type: FileType::Parquet,
-                    query_id: query_id.clone(),
-                }
-                .to_bytes()
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(PartitionedResult {
-            partitions,
-            schema,
-            rows_affected: -1,
-        })
-    }
-
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
         let result = self.run_query(query, self.state.connection_configuration.reuse_results)?;
         let csv_location = result.output_location.ok_or_else(|| {
@@ -681,7 +262,6 @@ impl AthenaStatement {
 
         let partition = PartitionDescriptor {
             location: csv_location,
-            file_type: FileType::Csv,
             query_id,
         }
         .to_bytes()?;
@@ -695,25 +275,21 @@ impl AthenaStatement {
 }
 
 impl Statement for AthenaStatement {
-    fn bind(&mut self, batch: arrow_array::RecordBatch) -> Result<()> {
-        let reader = Box::new(crate::batch_reader::SingleBatchReader::new(batch));
-        self.bind_stream = Some(reader);
-        Ok(())
+    fn bind(&mut self, _batch: arrow_array::RecordBatch) -> Result<()> {
+        Err(ErrorHelper::not_implemented()
+            .message("bind not implemented")
+            .to_adbc())
     }
 
-    fn bind_stream(&mut self, reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
-        self.bind_stream = Some(reader);
-        Ok(())
+    fn bind_stream(&mut self, _reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
+        Err(ErrorHelper::not_implemented()
+            .message("bind_stream not implemented")
+            .to_adbc())
     }
 
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         self.reset_cancel_state();
         let query = self.require_query()?;
-        if self.unloads(&query) {
-            self.last_execution_mode = Some(ExecutionMode::UnloadParquet);
-            return self.execute_unload(&query);
-        }
-
         let (result, fetcher) = self.run_query_and_select_fetcher(
             &query,
             self.state.connection_configuration.reuse_results,
@@ -723,10 +299,6 @@ impl Statement for AthenaStatement {
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
         self.reset_cancel_state();
-        if self.ingest_state.is_set() {
-            return self.execute_bulk_ingest();
-        }
-
         let query = self.require_query()?;
         self.run_query_and_select_fetcher(
             &query,
@@ -753,9 +325,6 @@ impl Statement for AthenaStatement {
         self.reset_cancel_state();
         let query = self.require_query()?;
 
-        if self.unloads(&query) {
-            return self.execute_partitions_unload(&query);
-        }
         if self.state.connection_configuration.execution_mode == ExecutionMode::GetQueryResultStream
         {
             return Err(ErrorHelper::not_supported()
@@ -819,14 +388,6 @@ impl Optionable for AthenaStatement {
             return Ok(());
         }
 
-        if self
-            .ingest_state
-            .set_option(&key, &value)
-            .map_err(|e| e.to_adbc())?
-        {
-            return Ok(());
-        }
-
         Err(ErrorHelper::set_unknown_option(&key).to_adbc())
     }
 
@@ -862,42 +423,6 @@ impl Optionable for AthenaStatement {
     }
 }
 
-/// Convert an Arrow schema's fields into Athena DDL column definitions.
-fn arrow_schema_to_athena_columns(schema: &Schema) -> Vec<String> {
-    schema
-        .fields()
-        .iter()
-        .map(|field| match field.data_type() {
-            arrow_schema::DataType::Decimal128(p, s) => {
-                format!("`{}` DECIMAL({}, {})", field.name(), p, s)
-            }
-            dt => {
-                let type_name = match dt {
-                    arrow_schema::DataType::Int8 => "TINYINT",
-                    arrow_schema::DataType::Int16 => "SMALLINT",
-                    arrow_schema::DataType::Int32 => "INT",
-                    arrow_schema::DataType::Int64 => "BIGINT",
-                    arrow_schema::DataType::Float32 => "FLOAT",
-                    arrow_schema::DataType::Float64 => "DOUBLE",
-                    arrow_schema::DataType::Boolean => "BOOLEAN",
-                    arrow_schema::DataType::Utf8
-                    | arrow_schema::DataType::LargeUtf8
-                    | arrow_schema::DataType::Utf8View => "STRING",
-                    arrow_schema::DataType::Binary
-                    | arrow_schema::DataType::LargeBinary
-                    | arrow_schema::DataType::BinaryView
-                    | arrow_schema::DataType::FixedSizeBinary(_) => "BINARY",
-                    arrow_schema::DataType::Time32(_) | arrow_schema::DataType::Time64(_) => "TIME",
-                    arrow_schema::DataType::Date32 | arrow_schema::DataType::Date64 => "DATE",
-                    arrow_schema::DataType::Timestamp(_, _) => "TIMESTAMP",
-                    _ => "STRING",
-                };
-                format!("`{}` {}", field.name(), type_name)
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,7 +432,7 @@ mod tests {
         accepts_the_stream_execution_mode_on_athena_duckdb,
         rejects_the_stream_execution_mode_on_engine_v3,
     };
-    use adbc_core::error::{Error, Result};
+    use adbc_core::error::{Error, Result, Status};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::Schema;
@@ -1153,9 +678,7 @@ mod tests {
         AthenaState {
             rt: Arc::new(rt),
             client: Client::from_conf(config),
-            s3_client: mock_client!(aws_sdk_s3, RuleMode::Sequential, &[]),
             glue_client: mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]),
-            credentials_provider: Some(credentials),
             connection_configuration: ConnectionConfiguration::default(),
             engine,
             result_stream: Some(result_stream),
@@ -1641,26 +1164,6 @@ mod tests {
                 );
                 Ok(())
             }
-
-            #[rstest]
-            fn test_records_getqueryresults_as_the_last_execution_mode_in_unload_mode(
-                succeeded_two_column_query: [Rule; 3],
-            ) -> Result<()> {
-                let mut statement = offline_statement(&succeeded_two_column_query.each_ref());
-                statement.set_option(
-                    OptionStatement::Other("athena.statement.result_fetcher".to_string()),
-                    OptionValue::String("unload_parquet".to_string()),
-                )?;
-                statement.set_sql_query("SELECT 1 AS n, 'a' AS s")?;
-
-                statement.execute_schema()?;
-
-                let last_execution_mode = statement.get_option_string(OptionStatement::Other(
-                    "athena.statement.last_result_fetcher".to_string(),
-                ));
-                assert_that!(last_execution_mode, ok(eq("GetQueryResults")));
-                Ok(())
-            }
         }
     }
 
@@ -1691,193 +1194,6 @@ mod tests {
                 &mut statement,
                 OptionStatement::Other("athena.statement.result_fetcher".to_string()),
             );
-        }
-    }
-
-    mod execute_update {
-        use super::*;
-        use adbc_core::options::IngestMode;
-        use arrow_array::{Int32Array, RecordBatch};
-        use aws_sdk_s3::operation::delete_object::DeleteObjectOutput;
-        use aws_sdk_s3::operation::put_object::PutObjectOutput;
-        use std::sync::Mutex;
-
-        fn records_started_queries(queries: Arc<Mutex<Vec<String>>>) -> Rule {
-            mock!(Client::start_query_execution)
-                .match_requests(move |request| {
-                    queries
-                        .lock()
-                        .unwrap_or_else(|e| panic!("queries lock poisoned: {e}"))
-                        .push(request.query_string().unwrap_or_default().to_string());
-                    true
-                })
-                .sequence()
-                .output(|| {
-                    StartQueryExecutionOutput::builder()
-                        .query_execution_id("query-1")
-                        .build()
-                })
-                .repeatedly()
-                .build()
-        }
-
-        fn queries_succeed() -> Rule {
-            let status = QueryExecutionStatus::builder()
-                .state(QueryExecutionState::Succeeded)
-                .build();
-            let query_execution = QueryExecution::builder()
-                .query_execution_id("query-1")
-                .status(status)
-                .build();
-            mock!(Client::get_query_execution)
-                .sequence()
-                .output(move || {
-                    GetQueryExecutionOutput::builder()
-                        .query_execution(query_execution.clone())
-                        .build()
-                })
-                .repeatedly()
-                .build()
-        }
-
-        fn ingest_statement(start: &Rule, poll: &Rule, mode: IngestMode) -> AthenaStatement {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .unwrap_or_else(|e| panic!("could not build test runtime: {e}"));
-            let client = mock_client!(aws_sdk_athena, RuleMode::MatchAny, &[start, poll]);
-            let put = mock!(aws_sdk_s3::Client::put_object)
-                .sequence()
-                .output(|| PutObjectOutput::builder().build())
-                .repeatedly()
-                .build();
-            let delete = mock!(aws_sdk_s3::Client::delete_object)
-                .sequence()
-                .output(|| DeleteObjectOutput::builder().build())
-                .repeatedly()
-                .build();
-            let glue_client = mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]);
-            let s3_client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, &[&put, &delete]);
-            let mut connection_configuration = ConnectionConfiguration::default();
-            connection_configuration.catalog = "connection_catalog".to_string();
-            connection_configuration.schema = "connection_schema".to_string();
-            connection_configuration.ingest_location = Some("s3://bucket/ingest/".to_string());
-            connection_configuration.ingest_staging_location =
-                Some("s3://bucket/staging/".to_string());
-            let mut statement = AthenaStatement::new(AthenaState {
-                rt: Arc::new(rt),
-                client,
-                glue_client,
-                s3_client,
-                credentials_provider: None,
-                connection_configuration,
-                engine: engine_v3(),
-                result_stream: None,
-            });
-            for (key, value) in [
-                (OptionStatement::TargetTable, "target_table".to_string()),
-                (OptionStatement::TargetCatalog, "target_catalog".to_string()),
-                (OptionStatement::TargetDbSchema, "target_schema".to_string()),
-                (OptionStatement::IngestMode, mode.into()),
-            ] {
-                statement
-                    .set_option(key, OptionValue::String(value))
-                    .unwrap();
-            }
-            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
-            let batch =
-                RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
-            statement.bind(batch).unwrap();
-            statement
-        }
-
-        mod when_ingesting_into_another_catalog_and_schema {
-            use super::*;
-
-            /// Every query must run in the ingest target's catalog and schema.
-            fn starts_queries_in_the_target_namespace() -> Rule {
-                mock!(Client::start_query_execution)
-                    .match_requests(|request| {
-                        request.query_execution_context().is_some_and(|context| {
-                            context.catalog() == Some("target_catalog")
-                                && context.database() == Some("target_schema")
-                        })
-                    })
-                    .sequence()
-                    .output(|| {
-                        StartQueryExecutionOutput::builder()
-                            .query_execution_id("query-1")
-                            .build()
-                    })
-                    .repeatedly()
-                    .build()
-            }
-
-            #[rstest]
-            #[case(IngestMode::Create, 3)]
-            #[case(IngestMode::Append, 3)]
-            #[case(IngestMode::Replace, 4)]
-            fn test_runs_every_query_in_the_target_namespace(
-                #[case] mode: IngestMode,
-                #[case] expected_queries: usize,
-            ) {
-                let start = starts_queries_in_the_target_namespace();
-                let poll = queries_succeed();
-                let mut statement = ingest_statement(&start, &poll, mode);
-
-                let result = statement.execute_update();
-
-                assert_that!(result, ok(anything()));
-                assert_that!(start.num_calls(), eq(expected_queries));
-            }
-        }
-
-        mod when_rendering_the_ingest_statements {
-            use super::*;
-
-            #[test]
-            fn test_creates_the_table_with_quoted_identifiers_and_a_quoted_location() {
-                let queries = Arc::new(Mutex::new(Vec::new()));
-                let start = records_started_queries(Arc::clone(&queries));
-                let poll = queries_succeed();
-                let mut statement = ingest_statement(&start, &poll, IngestMode::Create);
-
-                statement
-                    .execute_update()
-                    .unwrap_or_else(|e| panic!("execute_update failed: {e}"));
-
-                let queries = queries
-                    .lock()
-                    .unwrap_or_else(|e| panic!("queries lock poisoned: {e}"));
-                assert_that!(
-                    queries[1],
-                    matches_regex(
-                        r#"^CREATE TABLE "target_table" WITH \(format = 'PARQUET', write_compression = 'SNAPPY', external_location = 's3://bucket/ingest/[0-9a-f]{32}/'\) AS SELECT \* FROM "staging_[0-9a-f]{32}"$"#
-                    )
-                );
-            }
-
-            #[test]
-            fn test_appends_with_quoted_identifiers() {
-                let queries = Arc::new(Mutex::new(Vec::new()));
-                let start = records_started_queries(Arc::clone(&queries));
-                let poll = queries_succeed();
-                let mut statement = ingest_statement(&start, &poll, IngestMode::Append);
-
-                statement
-                    .execute_update()
-                    .unwrap_or_else(|e| panic!("execute_update failed: {e}"));
-
-                let queries = queries
-                    .lock()
-                    .unwrap_or_else(|e| panic!("queries lock poisoned: {e}"));
-                assert_that!(
-                    queries[1],
-                    matches_regex(
-                        r#"^INSERT INTO "target_table" SELECT \* FROM "staging_[0-9a-f]{32}"$"#
-                    )
-                );
-            }
         }
     }
 
