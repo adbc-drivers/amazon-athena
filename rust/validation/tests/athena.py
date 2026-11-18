@@ -80,53 +80,6 @@ class AthenaQuirks(model.DriverQuirks):
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries",)
 
-    @functools.cached_property
-    def query_set(self) -> model.QuerySet:
-        queries = super().query_set.queries.copy()
-
-        new_queries = {}
-        for name, query in queries.items():
-            if not name.startswith("type/select/"):
-                continue
-            if name.endswith("_unload_parquet"):
-                continue
-            statement = query.metadata().setup.statement
-            if statement and "athena.statement.result_fetcher" in statement.options:
-                continue
-
-            new_name = f"{name}_unload_parquet"
-            if new_name in queries:
-                # A hand-written override for this variant exists (e.g. to xfail
-                # a type UNLOAD can't handle); don't clobber it with a generated
-                # one.
-                continue
-            metadata = [
-                {
-                    "setup": {
-                        "statement": {
-                            "options": {
-                                "athena.statement.result_fetcher": {
-                                    "apply": "unload_parquet",
-                                    "revert": "auto",
-                                }
-                            }
-                        }
-                    },
-                    "tags": {
-                        "variant": "UnloadParquet",
-                    },
-                }
-            ]
-            metadata.extend(query.metadata_paths or [])
-            new_queries[new_name] = model.Query(
-                name=new_name,
-                query=query.query,
-                metadata_paths=metadata,
-            )
-
-        queries.update(new_queries)
-        return model.QuerySet(queries=queries)
-
     def query_override(self, context: str, default: str) -> str:
         if context == "TestIngest.test_many_columns":
             return default.replace("COUNT(*)", "COUNT(*) AS count")

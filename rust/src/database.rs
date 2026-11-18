@@ -309,7 +309,6 @@ impl AthenaDatabase {
             client: athena_client,
             s3_client,
             glue_client,
-            credentials_provider,
             connection_configuration: ConnectionConfiguration {
                 aws_region,
                 ..self.connection_configuration.clone()
@@ -618,7 +617,6 @@ mod tests {
 
         #[rstest]
         #[case("athena.statement.read_batch_rows", "16384")]
-        #[case("athena.statement.unload_reader.datafusion.target_partitions", "16")]
         #[case("athena.work_group", "primary")]
         #[case("athena.auth_type", "iam")]
         fn test_returns_the_default(#[case] key: &str, #[case] expected: &str) {

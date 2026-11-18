@@ -25,7 +25,6 @@ arrow-array = "58.1"
 arrow-ipc = { version = "58.1", features = ["zstd"] }
 arrow-schema = "58.1"
 bytes = "1"
-async-trait = "0.1"
 aws-config = "1.12.0"
 aws-credential-types = "1"
 aws-sdk-athena = { version = "1.104.0", default-features = false, features = [
@@ -51,14 +50,7 @@ aws-types = "1"
 chrono = "0.4.44"
 driverbase = { git = "https://github.com/adbc-drivers/driverbase-rs.git", rev = "97856f04898ea56cecc3573837ed183b9c5b7348" }
 hex = "0.4.3"
-parquet = { version = "58.1.0", features = ["arrow", "async", "object_store"] }
-object_store = { version = "0.13", features = ["aws"] }
-datafusion = { version = "53.0.0", default-features = false, features = ["parquet"] }
-datafusion-catalog-listing = "53.0.0"
-datafusion-datasource-parquet = "53.0.0"
-datafusion-tracing = { version = "53.0.0", optional = true }
-url = "2"
-futures = "0.3"
+parquet = { version = "58.1.0", features = ["arrow"] }
 regex = "1"
 tokio = { version = "1.50.0", features = ["rt", "macros", "rt-multi-thread", "time"] }
 tokio-util = { version = "0.7" }
@@ -68,18 +60,9 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 iref = "4.0.0"
-clap = { version = "4.6.1", optional = true }
 
 [lib]
 crate-type = ["lib", "cdylib"]
-
-[features]
-cli = ["clap", "datafusion-tracing"]
-
-[[bin]]
-name = "athena-reader"
-path = "src/cmd_athena_reader.rs"
-required-features = ["cli"]
 
 [profile.profiling]
 inherits = "release"

@@ -110,7 +110,7 @@ pub(crate) fn select_fetcher(
 ) -> &'static dyn ResultFetcher {
     match state.connection_configuration.execution_mode {
         ExecutionMode::GetQueryResultStream => &GetQueryResultStream,
-        ExecutionMode::GetQueryResults | ExecutionMode::UnloadParquet => &GetQueryResults,
+        ExecutionMode::GetQueryResults => &GetQueryResults,
         ExecutionMode::Auto => state.engine.result_routing().auto_fetcher(output_location),
     }
 }

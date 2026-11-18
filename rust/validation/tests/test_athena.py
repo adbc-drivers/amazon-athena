@@ -188,13 +188,10 @@ def test_ingest_staging_location_validation(
     [
         ("database", "auto"),
         ("database", "GetQueryResults"),
-        ("database", "unload_parquet"),
         ("connection", "auto"),
         ("connection", "GetQueryResults"),
-        ("connection", "unload_parquet"),
         ("statement", "auto"),
         ("statement", "GetQueryResults"),
-        ("statement", "unload_parquet"),
     ],
 )
 def test_execution_mode(
@@ -229,7 +226,6 @@ def test_execution_mode(
         ("AUTO", "auto"),
         ("GETQUERYRESULTS", "GetQueryResults"),
         ("getqueryresults", "GetQueryResults"),
-        ("UNLOAD_PARQUET", "unload_parquet"),
     ],
 )
 def test_execution_mode_case_insensitive(
@@ -246,8 +242,9 @@ def test_execution_mode_case_insensitive(
         assert stmt.get_option(option) == canonical
 
 
+@pytest.mark.parametrize("mode", ["true", "unload_parquet"])
 def test_execution_mode_invalid(
-    db_kwargs: dict[str, typing.Any], driver_path: str
+    db_kwargs: dict[str, typing.Any], driver_path: str, mode: str
 ) -> None:
     """Setting athena.statement.result_fetcher to an unknown value should fail."""
     with (
@@ -256,7 +253,7 @@ def test_execution_mode_invalid(
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
     ):
-        stmt.set_options(**{"athena.statement.result_fetcher": "true"})
+        stmt.set_options(**{"athena.statement.result_fetcher": mode})
 
 
 def test_execution_mode_default(
@@ -450,50 +447,6 @@ def test_read_batch_rows_invalid(
         )
 
 
-def test_unload_reader_parallelism_default(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> None:
-    with conn.cursor() as cur:
-        assert (
-            cur.adbc_statement.get_option(
-                "athena.statement.unload_reader.datafusion.target_partitions"
-            )
-            == "16"
-        )
-
-
-def test_unload_reader_parallelism_set(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> None:
-    with conn.cursor() as cur:
-        cur.adbc_statement.set_options(
-            **{"athena.statement.unload_reader.datafusion.target_partitions": "4"}
-        )
-        assert (
-            cur.adbc_statement.get_option(
-                "athena.statement.unload_reader.datafusion.target_partitions"
-            )
-            == "4"
-        )
-
-
-def test_unload_reader_parallelism_invalid(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> None:
-    with (
-        conn.cursor() as cur,
-        pytest.raises(adbc_driver_manager.ProgrammingError),
-    ):
-        cur.adbc_statement.set_options(
-            **{
-                "athena.statement.unload_reader.datafusion.target_partitions": "not_a_number"
-            }
-        )
-
-
 # ---------------------------------------------------------------------------
 # athena.aws.athena_endpoint
 # ---------------------------------------------------------------------------
@@ -553,11 +506,11 @@ def test_glue_endpoint_database(
 # ---------------------------------------------------------------------------
 
 
-def test_execute_partitions_csv(
+def test_execute_partitions(
     driver: model.DriverQuirks,
     conn: adbc_driver_manager.dbapi.Connection,
 ) -> None:
-    """execute_partitions in GetQueryResults mode returns one CSV partition."""
+    """execute_partitions returns one descriptor naming the Athena query."""
     with conn.cursor() as cur:
         cur.adbc_statement.set_options(
             **{"athena.statement.result_fetcher": "GetQueryResults"}
@@ -568,39 +521,13 @@ def test_execute_partitions_csv(
 
         assert len(partitions) == 1
         desc = json.loads(partitions[0])
-        assert desc["file_type"] == "csv"
+        assert set(desc) == {"location", "query_id"}
         assert desc["location"].startswith("s3://")
-        assert "query_id" in desc
         assert cur.rowcount == -1
 
         cur.adbc_read_partition(partitions[0])
         table = cur.fetch_arrow_table()
         assert table.num_rows == 100
-
-
-def test_execute_partitions_unload(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> None:
-    """execute_partitions in UNLOAD mode returns one Parquet partition per file."""
-    with conn.cursor() as cur:
-        partitions, _schema = cur.adbc_execute_partitions(
-            "SELECT * FROM TABLE(sequence(start => 1, stop => 100))"
-        )
-
-        assert len(partitions) >= 1
-        for raw in partitions:
-            desc = json.loads(raw)
-            assert desc["file_type"] == "csv"
-            assert desc["location"].startswith("s3://")
-            assert "query_id" in desc
-        assert cur.rowcount == -1
-
-        total_rows = 0
-        for raw in partitions:
-            cur.adbc_read_partition(raw)
-            total_rows += cur.fetch_arrow_table().num_rows
-        assert total_rows == 100
 
 
 # ---------------------------------------------------------------------------
@@ -844,21 +771,6 @@ def test_execute_schema_skips_leading_comments(
     with conn.cursor() as cur:
         schema = cur.adbc_execute_schema(sql)
     assert schema.equals(expected, check_metadata=True)
-
-
-@pytest.mark.parametrize("sql", ["-- note\nSELECT 1 AS n", "/* c */ SELECT 1 AS n;"])
-def test_unload_parquet_routes_comment_prefixed_select(
-    conn: adbc_driver_manager.dbapi.Connection, sql: str
-) -> None:
-    with conn.cursor() as cur:
-        cur.adbc_statement.set_options(
-            **{"athena.statement.result_fetcher": "unload_parquet"}
-        )
-        cur.execute(sql)
-        table = cur.fetch_arrow_table()
-        mode = cur.adbc_statement.get_option("athena.statement.last_result_fetcher")
-    assert mode == "unload_parquet"
-    assert table.column("n").to_pylist() == [1]
 
 
 # ---------------------------------------------------------------------------

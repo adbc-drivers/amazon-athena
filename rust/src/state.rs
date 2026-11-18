@@ -17,48 +17,9 @@ use crate::error::ErrorHelper;
 use crate::results::stream::ResultStreamClient;
 use adbc_core::error::Result;
 use adbc_core::options::OptionValue;
-use async_trait::async_trait;
-use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use driverbase::error::ErrorHelper as _;
-use object_store::CredentialProvider;
-use object_store::ObjectStore;
-use object_store::aws::{AmazonS3Builder, AwsCredential};
 use std::sync::Arc;
 use tokio::runtime::Runtime;
-
-/// Bridges an AWS SDK [`SharedCredentialsProvider`] into the
-/// [`CredentialProvider`] interface required by `object_store`.
-#[derive(Debug)]
-pub(crate) struct SdkCredentialProvider {
-    inner: SharedCredentialsProvider,
-}
-
-impl SdkCredentialProvider {
-    pub(crate) fn new(inner: SharedCredentialsProvider) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait]
-impl CredentialProvider for SdkCredentialProvider {
-    type Credential = AwsCredential;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<Self::Credential>> {
-        let creds =
-            self.inner
-                .provide_credentials()
-                .await
-                .map_err(|e| object_store::Error::Generic {
-                    store: "S3",
-                    source: Box::new(e),
-                })?;
-        Ok(Arc::new(AwsCredential {
-            key_id: creds.access_key_id().to_string(),
-            secret_key: creds.secret_access_key().to_string(),
-            token: creds.session_token().map(ToString::to_string),
-        }))
-    }
-}
 
 /// How results are fetched from Athena.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -67,16 +28,13 @@ pub(crate) enum ExecutionMode {
     Auto,
     GetQueryResults,
     GetQueryResultStream,
-    /// Wrap SELECT in UNLOAD, write Parquet to S3, read it back.
-    UnloadParquet,
 }
 
 impl ExecutionMode {
-    const ALL: [ExecutionMode; 4] = [
+    const ALL: [ExecutionMode; 3] = [
         ExecutionMode::Auto,
         ExecutionMode::GetQueryResults,
         ExecutionMode::GetQueryResultStream,
-        ExecutionMode::UnloadParquet,
     ];
 }
 
@@ -86,7 +44,6 @@ impl std::fmt::Display for ExecutionMode {
             ExecutionMode::Auto => "auto",
             ExecutionMode::GetQueryResults => "GetQueryResults",
             ExecutionMode::GetQueryResultStream => "GetQueryResultStream",
-            ExecutionMode::UnloadParquet => "unload_parquet",
         })
     }
 }
@@ -134,7 +91,6 @@ pub(crate) struct ConnectionConfiguration {
     pub(crate) catalog: String,
     pub(crate) schema: String,
     pub(crate) read_batch_rows: u32,
-    pub(crate) unload_reader_target_partitions: usize,
     pub(crate) reuse_results: bool,
     pub(crate) reuse_results_max_age_minutes: Option<i32>,
     pub(crate) aws_region: Option<String>,
@@ -151,7 +107,6 @@ impl Default for ConnectionConfiguration {
             catalog: "AwsDataCatalog".to_string(),
             schema: "default".to_string(),
             read_batch_rows: 16384,
-            unload_reader_target_partitions: 16,
             reuse_results: false,
             reuse_results_max_age_minutes: None,
             aws_region: None,
@@ -172,7 +127,6 @@ pub(crate) struct AthenaState {
     // eliminating aws_sdk_s3::Client from AthenaState entirely.
     pub(crate) s3_client: aws_sdk_s3::Client,
     pub(crate) glue_client: aws_sdk_glue::Client,
-    pub(crate) credentials_provider: Option<SharedCredentialsProvider>,
     pub(crate) connection_configuration: ConnectionConfiguration,
     pub(crate) engine: &'static EngineProfile,
     pub(crate) result_stream: Option<ResultStreamClient>,
@@ -275,16 +229,6 @@ impl ConnectionConfiguration {
                 })?;
                 Ok(true)
             }
-            "athena.statement.unload_reader.datafusion.target_partitions" => {
-                let v = ErrorHelper::option_as_string(&key, value)?;
-                self.unload_reader_target_partitions = v.parse::<usize>().map_err(|e| {
-                    ErrorHelper::invalid_argument()
-                        .context("set athena.statement.unload_reader.datafusion.target_partitions")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
-                Ok(true)
-            }
             "athena.query.reuse_results" => {
                 self.reuse_results = ErrorHelper::option_as_bool(&key, value)?;
                 Ok(true)
@@ -319,9 +263,6 @@ impl ConnectionConfiguration {
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),
             "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
-            "athena.statement.unload_reader.datafusion.target_partitions" => {
-                Some(Ok(self.unload_reader_target_partitions.to_string()))
-            }
             "athena.aws.region" => self.aws_region.clone().map(Ok),
             "athena.query.reuse_results" => Some(Ok(self.reuse_results.to_string())),
             "athena.query.reuse_results.max_age_minutes" => self
@@ -343,30 +284,6 @@ impl AthenaState {
             return Err(e);
         }
         Ok(handled)
-    }
-
-    /// Build an ObjectStore for the given S3 bucket, starting from environment
-    /// variables and overriding credentials with the resolved AWS SDK provider.
-    ///
-    /// Using `from_env()` picks up non-credential env config (custom endpoints,
-    /// path-style access, etc.) while `with_credentials()` delegates actual
-    /// credential resolution to the SDK provider chain, which honours named
-    /// profiles, SSO, IMDS, ECS task roles, and AssumeRole.
-    pub(crate) fn build_object_store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
-        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
-        if let Some(region) = &self.connection_configuration.aws_region {
-            builder = builder.with_region(region);
-        }
-        if let Some(creds) = &self.credentials_provider {
-            builder = builder.with_credentials(Arc::new(SdkCredentialProvider::new(creds.clone())));
-        }
-        let store = builder.build().map_err(|e| {
-            ErrorHelper::io()
-                .context("build S3 object store")
-                .message(format!("{e}"))
-                .to_adbc()
-        })?;
-        Ok(Arc::new(store))
     }
 }
 
@@ -396,7 +313,7 @@ pub(crate) mod shared_examples {
                     "\"GetQueryResultStream\" is not supported by Athena engine version 3"
                 )),
                 displays_as(contains_substring(
-                    "supported values are \"auto\", \"GetQueryResults\", \"unload_parquet\""
+                    "supported values are \"auto\", \"GetQueryResults\""
                 ))
             ])
         );

@@ -38,11 +38,7 @@ impl ResultRouting {
 }
 
 pub(super) static TRINO_ROUTING: ResultRouting = ResultRouting {
-    supported_modes: &[
-        ExecutionMode::Auto,
-        ExecutionMode::GetQueryResults,
-        ExecutionMode::UnloadParquet,
-    ],
+    supported_modes: &[ExecutionMode::Auto, ExecutionMode::GetQueryResults],
 };
 
 pub(super) static DUCKDB_ROUTING: ResultRouting = ResultRouting {
@@ -50,6 +46,5 @@ pub(super) static DUCKDB_ROUTING: ResultRouting = ResultRouting {
         ExecutionMode::Auto,
         ExecutionMode::GetQueryResults,
         ExecutionMode::GetQueryResultStream,
-        ExecutionMode::UnloadParquet,
     ],
 };
