@@ -21,15 +21,17 @@ Authentication lives in `rust/src/auth/`. Everything there is crate-private.
 Each `athena.auth.type` value is one entry in the registry. The registry's
 shared machinery (`AuthType`, `AUTH_TYPES`, `lookup`, option validation)
 lives in `auth/registry.rs`; each entry lives in its own module under
-`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`) with any option keys
-it adds, its build function and its tests. An entry declares:
+`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`, `sagemaker_iam.rs`)
+with any option keys it adds, its build function and its tests. An entry
+declares:
 
 - its name (`lookup` ignores ASCII case and maps an empty value to `iam`),
 - the options it accepts, which of them are required, and which are
   sensitive (`get_option` returns the others once they are set),
 - a `configure_base` function, which adjusts the `ConfigLoader` before the
   base config is loaded (`unchanged_base` when there is nothing to adjust),
-- a build function, which runs the auth type's pipeline.
+- a build function, which runs the auth type's pipeline and rejects option
+  combinations the required flags cannot express.
 
 `create_connection` treats every auth type the same way:
 
@@ -40,8 +42,9 @@ it adds, its build function and its tests. An entry declares:
    settings, HTTP client, the per-connection identity cache, the database's
    profile files, and whatever the entry's `configure_base` adds (for
    `profile`, its `profile_name`).
-3. Call the entry's build function with the auth options and the base
-   config. It returns one `SharedCredentialsProvider`.
+3. Call the entry's build function with the auth options, the base config,
+   the profile files and the connection's work group. It returns one
+   `SharedCredentialsProvider`.
 4. Build the Athena and Glue clients from the base config with that
    provider. The `GetQueryResultStream` client signs with the same provider.
 
@@ -69,6 +72,22 @@ the connection. Other sources are used only when the profile names them
 `access_key` returns a provider over static credentials. The base config
 still builds the default chain; `access_key` does not use it.
 
+## sagemaker_iam
+
+`sagemaker_iam` signs Athena and Glue with the credentials of an Athena
+connection of a SageMaker Unified Studio (DataZone) project. Its pipeline has
+two stages:
+
+1. `IamCredentialSource` gives the caller's own credentials from the auth
+   type's access key or profile options, or the default chain when neither is
+   set. `configure_base` applies the profile to the base config, as `profile`
+   does.
+2. `DataZoneVending` takes those credentials and returns a lazy provider for
+   the project connection's credentials.
+
+The options are described in
+[athena.md](../rust/docs/athena.md#options-affecting-sagemaker-unified-studio-authentication).
+
 ## Adding an auth type
 
 1. Add each stage it needs as its own file under `auth/stages/` and declare
@@ -77,7 +96,8 @@ still builds the default chain; `access_key` does not use it.
    entry's static `AuthType`: name, options (under `athena.auth.<name>.`), a
    `configure_base` function, and a build function that runs a pipeline of
    those stages and returns a `SharedCredentialsProvider`. The build function
-   receives the loader's profile files as `AuthInputs::profile_files`.
+   receives the loader's profile files as `AuthInputs::profile_files` and the
+   connection's work group as `AuthInputs::work_group`.
 3. Add the entry to `AUTH_TYPES` in `auth/registry.rs`. Parsing
    `athena.auth.type`, its "value must be one of: ..." error, and the option
    checks come from the table.
@@ -100,9 +120,8 @@ pub(crate) trait AuthStage<In> {
 }
 ```
 
-A stage holds its own configuration, filled when the pipeline is built;
-reading options is not a stage. Its input is only the previous stage's
-output, or `()` for a first stage.
+A stage holds its own configuration, filled when the pipeline is built. Its
+input is only the previous stage's output, or `()` for a first stage.
 
 A pipeline is a chain of stages built with `then`: `a.then(b)` is an
 `AuthStageChain` that runs `a` and hands its output to `b`. The bound on
@@ -112,14 +131,16 @@ error. A chain is itself a stage, so chains nest. Each auth type's build
 function, in its module under `auth/types/`, constructs its pipeline from the
 options and runs it.
 
-Today's auth types are single-stage pipelines. Each stage has its own file
-under `auth/stages/` (`default_chain.rs`, `profile_chain.rs`,
-`static_keys.rs`), and the auth types compose them:
+Each stage has its own file under `auth/stages/` (`default_chain.rs`,
+`profile_chain.rs`, `static_keys.rs`, `iam_credential_source.rs`,
+`datazone_vending.rs`), and the auth
+types compose them:
 
 | Auth type | Pipeline | Stage config |
 |---|---|---|
 | `iam` | `DefaultChain` | the base config |
 | `access_key` | `StaticKeys` | access key id, secret access key, session token |
 | `profile` | `ProfileChain` | the profile name, the base config and the loader's profile files |
+| `sagemaker_iam` | `IamCredentialSource` (`StaticKeys`, `ProfileChain` or `DefaultChain`), then `DataZoneVending` | its own access key and profile options, then the base config, domain and project ids, domain region, endpoint and work group |
 
 Stages are synchronous and run when the connection is built.

@@ -15,3 +15,4 @@
 pub(in crate::auth) mod access_key;
 pub(in crate::auth) mod iam;
 pub(crate) mod profile;
+pub(in crate::auth) mod sagemaker_iam;

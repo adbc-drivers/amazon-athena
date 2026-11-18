@@ -131,6 +131,7 @@ mod tests {
                     options: &build_options(&[(PROFILE, "dev")]),
                     base: &base,
                     profile_files: &files,
+                    work_group: "primary",
                 })
                 .unwrap_or_else(|e| panic!("build failed: {e}"))
                 .provide_credentials()

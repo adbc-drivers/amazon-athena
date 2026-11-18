@@ -25,6 +25,7 @@ dependencies = [
  "aws-credential-types",
  "aws-runtime",
  "aws-sdk-athena",
+ "aws-sdk-datazone",
  "aws-sdk-glue",
  "aws-smithy-http-client",
  "aws-smithy-json 0.63.1",
@@ -303,6 +304,31 @@ name = "aws-sdk-athena"
 version = "1.123.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f4127dd89718586994304eedd9a473b3591ee9c1abcb6343465b744507a2946"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json 0.65.1",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema 1.2.0",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-datazone"
+version = "1.169.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b542e314d7a6e0940bf9a910f8c8fb3f87d788b8ba2b3851ee01fd57943324"
 dependencies = [
  "arc-swap",
  "aws-credential-types",

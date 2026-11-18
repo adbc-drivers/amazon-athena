@@ -16,6 +16,7 @@ use super::options::AuthOptions;
 use super::types::access_key::ACCESS_KEY;
 use super::types::iam::IAM;
 use super::types::profile::PROFILE_AUTH;
+use super::types::sagemaker_iam::SAGEMAKER_IAM;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use aws_config::{ConfigLoader, SdkConfig};
@@ -42,9 +43,10 @@ pub(crate) struct AuthInputs<'a> {
     pub(crate) options: &'a AuthOptions,
     pub(crate) base: &'a SdkConfig,
     pub(crate) profile_files: &'a EnvConfigFiles,
+    pub(crate) work_group: &'a str,
 }
 
-static AUTH_TYPES: &[&AuthType] = &[&IAM, &ACCESS_KEY, &PROFILE_AUTH];
+static AUTH_TYPES: &[&AuthType] = &[&IAM, &ACCESS_KEY, &PROFILE_AUTH, &SAGEMAKER_IAM];
 
 pub(crate) static DEFAULT: &AuthType = &IAM;
 

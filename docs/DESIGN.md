@@ -94,7 +94,7 @@ handling for the options shared by database, connection and statement; each
 |---|---|---|
 | `athena.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
-| `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, or `"profile"`; case-insensitive |
+| `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, `"profile"`, or `"sagemaker_iam"`; case-insensitive |
 | `athena.auth.profile.profile_name` | database only | Named profile (required for `"profile"`) |
 | `athena.auth.access_key.access_key_id` | database only | Access key (required for `"access_key"`) |
 | `athena.auth.access_key.secret_access_key` | database only | Secret key (required for `"access_key"`) |
@@ -240,6 +240,7 @@ Required IAM permissions:
 - `athena:GetDataCatalog` (for catalog filters without wildcards, except `AwsDataCatalog`)
 - `glue:GetCatalogs` (optional; without it, catalogs only known to Glue such as S3 Tables are not listed). Listing recursively also needs read access to federation sources such as S3 Tables buckets (`s3tables:GetTableBucket`); when a source cannot be read, the remaining Glue catalogs are not listed (with a warning)
 - `glue:GetCatalog` (optional; needed to resolve catalog filters without wildcards for Glue-only catalogs)
+- `datazone:ListConnections`, `datazone:GetConnection` (`"sagemaker_iam"` only; see [auth.md](auth.md#sagemaker_iam))
 - S3 read and write access to the configured query result location; none when the work group stores results in managed storage
 
 ---
@@ -530,7 +531,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
-| `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, or `profile` |
+| `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, `profile`, or `sagemaker_iam` |
 | `athena.auth.profile.profile_name` | string | — | AWS credentials profile (required for `profile`) |
 | `athena.auth.access_key.access_key_id` | string | — | AWS access key ID (required for `access_key`) |
 | `athena.auth.access_key.secret_access_key` | string | — | AWS secret access key (required for `access_key`) |

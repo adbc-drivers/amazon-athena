@@ -174,10 +174,12 @@ dbapi.connect(
 : Type: string. Default: `iam`.
 
   How the driver gets AWS credentials: `iam` (the AWS SDK default credential
-  chain), `access_key` (the keys in `athena.auth.access_key.*`) or `profile`
-  (the shared-config profile in `athena.auth.profile.profile_name`). Case-insensitive.
-  Each auth type reads only the options under `athena.auth.<type>.`; setting
-  an option of another auth type fails the connection.
+  chain), `access_key` (the keys in `athena.auth.access_key.*`), `profile`
+  (the shared-config profile in `athena.auth.profile.profile_name`) or
+  `sagemaker_iam` (the credentials of an Athena connection of a SageMaker
+  Unified Studio project, see below). Case-insensitive. Each auth type reads
+  only the options under `athena.auth.<type>.`; setting an option of another
+  auth type fails the connection.
 
 ``athena.auth.profile.profile_name``
 : Type: string. Default: not set. Required when `athena.auth.type` is
@@ -206,6 +208,68 @@ dbapi.connect(
 
   AWS session token, for short-lived credentials. Used when `athena.auth.type`
   is `access_key`.
+
+### Options Affecting SageMaker Unified Studio Authentication
+
+With `athena.auth.type` set to `sagemaker_iam`, Athena and Glue requests are
+signed with the credentials of an Athena connection in a SageMaker Unified
+Studio project, fetched with `datazone:ListConnections` and
+`datazone:GetConnection`. The caller must be a member of the project. When the
+project has several Athena connections, the one whose work group equals
+`athena.work_group` is used.
+
+``athena.auth.sagemaker_iam.domain_id``
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `sagemaker_iam`.
+
+  The SageMaker Unified Studio (DataZone) domain ID, e.g. `dzd_abc123`.
+
+``athena.auth.sagemaker_iam.project_id``
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `sagemaker_iam`.
+
+  The ID of the project whose Athena connection credentials are used.
+
+``athena.auth.sagemaker_iam.domain_region``
+: Type: string. Default: the region the driver uses for Athena
+  (`athena.aws.region`, or the AWS SDK default).
+
+  The AWS region of the domain.
+
+``athena.auth.sagemaker_iam.endpoint``
+: Type: string. Default: not set (uses the AWS SDK default).
+
+  The endpoint to use when making DataZone requests. Must be an `https` URL.
+
+``athena.auth.sagemaker_iam.access_key_id``
+: Type: string. Default: not set. Required when
+  `athena.auth.sagemaker_iam.secret_access_key` or
+  `athena.auth.sagemaker_iam.session_token` is set.
+
+  AWS access key ID that signs the DataZone requests, instead of the AWS SDK
+  default credential chain.
+
+``athena.auth.sagemaker_iam.secret_access_key``
+: Type: string. Default: not set. Required when
+  `athena.auth.sagemaker_iam.access_key_id` or
+  `athena.auth.sagemaker_iam.session_token` is set.
+
+  AWS secret access key for the DataZone signing keys.
+
+``athena.auth.sagemaker_iam.session_token``
+: Type: string. Default: not set.
+
+  AWS session token for the DataZone signing keys, for short-lived
+  credentials.
+
+``athena.auth.sagemaker_iam.profile_name``
+: Type: string. Default: not set. Rejected together with the
+  `athena.auth.sagemaker_iam` access key options.
+
+  AWS shared-config profile whose credentials sign the DataZone requests,
+  instead of the AWS SDK default credential chain. The profile's region,
+  endpoint and retry settings also apply, as with `athena.auth.type`
+  `profile`.
 
 ## Compatibility
 
