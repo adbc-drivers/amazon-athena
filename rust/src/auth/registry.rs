@@ -18,7 +18,7 @@ use super::types::iam::IAM;
 use super::types::profile::PROFILE_AUTH;
 use super::types::sagemaker_iam::SAGEMAKER_IAM;
 use crate::error::ErrorHelper;
-use adbc_core::error::Result;
+use adbc_core::error::{Error, Result};
 use aws_config::{ConfigLoader, SdkConfig};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
@@ -52,6 +52,13 @@ pub(crate) static DEFAULT: &AuthType = &IAM;
 
 pub(in crate::auth) fn unchanged_base(builder: ConfigLoader, _: &AuthOptions) -> ConfigLoader {
     builder
+}
+
+pub(in crate::auth) fn invalid(message: String) -> Error {
+    ErrorHelper::invalid_argument()
+        .context("configure credentials")
+        .message(message)
+        .to_adbc()
 }
 
 pub(in crate::auth) fn required<'a>(options: &'a AuthOptions, key: &str) -> Result<&'a str> {
@@ -161,10 +168,7 @@ impl AuthType {
                 "; set {AUTH_TYPE} to match the credentials you provide, or remove the options it does not use"
             ));
         }
-        Err(ErrorHelper::invalid_argument()
-            .context("configure credentials")
-            .message(message)
-            .to_adbc())
+        Err(invalid(message))
     }
 
     fn allows(&self, key: &str) -> bool {

@@ -14,15 +14,13 @@
 
 use crate::auth::options::AuthOptions;
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, required};
+use crate::auth::registry::{AuthInputs, invalid, required};
 use crate::auth::stages::default_chain::DefaultChain;
 use crate::auth::stages::profile_chain::ProfileChain;
 use crate::auth::stages::static_keys::StaticKeys;
-use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use aws_config::ConfigLoader;
 use aws_credential_types::provider::SharedCredentialsProvider;
-use driverbase::error::ErrorHelper as _;
 
 /// The option keys an auth type uses for its own IAM credentials.
 pub(crate) struct IamCredentialSourceKeys {
@@ -90,13 +88,6 @@ impl AuthStage<()> for IamCredentialSource<'_> {
             },
         }
     }
-}
-
-fn invalid(message: String) -> adbc_core::error::Error {
-    ErrorHelper::invalid_argument()
-        .context("configure credentials")
-        .message(message)
-        .to_adbc()
 }
 
 /// The "to use access keys" error naming the key id and the secret when not set.

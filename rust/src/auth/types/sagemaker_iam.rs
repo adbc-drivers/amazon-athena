@@ -14,14 +14,12 @@
 
 use crate::auth::options::AuthOptions;
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, required};
+use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, invalid, required};
 use crate::auth::stages::datazone_vending::DataZoneVending;
 use crate::auth::stages::iam_credential_source::{IamCredentialSource, IamCredentialSourceKeys};
-use crate::error::ErrorHelper;
-use adbc_core::error::{Error, Result};
+use adbc_core::error::Result;
 use aws_config::ConfigLoader;
 use aws_credential_types::provider::SharedCredentialsProvider;
-use driverbase::error::ErrorHelper as _;
 use iref::Uri;
 
 pub(in crate::auth) const DOMAIN_ID: &str = "athena.auth.sagemaker_iam.domain_id";
@@ -88,13 +86,6 @@ pub(in crate::auth) static SAGEMAKER_IAM: AuthType = AuthType {
     build: build_sagemaker_iam,
 };
 
-fn invalid(message: String) -> Error {
-    ErrorHelper::invalid_argument()
-        .context("configure credentials")
-        .message(message)
-        .to_adbc()
-}
-
 fn configure_sagemaker_iam_base(builder: ConfigLoader, options: &AuthOptions) -> ConfigLoader {
     IamCredentialSource::configure_base(&IAM_CREDENTIAL_SOURCE_KEYS, builder, options)
 }
@@ -138,7 +129,7 @@ fn build_sagemaker_iam(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvid
 mod tests {
     use super::*;
     use crate::auth::test_support::{build_empty_profile_files, build_options, requires, resolve};
-    use adbc_core::error::Status;
+    use adbc_core::error::{Error, Status};
     use aws_config::{BehaviorVersion, Region, SdkConfig};
     use aws_credential_types::Credentials;
     use googletest::prelude::*;
