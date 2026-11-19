@@ -67,20 +67,6 @@ impl std::str::FromStr for ExecutionMode {
     }
 }
 
-/// How AWS credentials are resolved for the connection.
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(crate) enum AuthType {
-    /// Use the default AWS credential provider chain (env vars, instance
-    /// profile, SSO, ECS task role, etc.). This is the default.
-    #[default]
-    Iam,
-    /// Use static credentials from `athena.aws.access_key_id` /
-    /// `athena.aws.secret_access_key` (plus optional session token).
-    AccessKey,
-    /// Use a named shared-config profile from `athena.aws.profile`.
-    Profile,
-}
-
 #[derive(Clone)]
 pub(crate) struct ConnectionConfiguration {
     pub(crate) output_location: Option<String>,
@@ -162,20 +148,6 @@ fn quoted_mode_names(modes: &[ExecutionMode]) -> String {
         .map(|mode| format!("\"{mode}\""))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Parse `athena.auth_type` from a string value. An empty value is treated as
-/// the default (`iam`), matching the Go driver.
-pub(crate) fn parse_auth_type(v: &str) -> Result<AuthType> {
-    match v {
-        "iam" | "" => Ok(AuthType::Iam),
-        "access_key" => Ok(AuthType::AccessKey),
-        "profile" => Ok(AuthType::Profile),
-        _ => Err(ErrorHelper::invalid_argument()
-            .context("set athena.auth_type")
-            .message("value must be \"iam\", \"access_key\", or \"profile\"")
-            .to_adbc()),
-    }
 }
 
 impl ConnectionConfiguration {

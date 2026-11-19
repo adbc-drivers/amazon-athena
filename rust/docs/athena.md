@@ -178,31 +178,42 @@ dbapi.connect(
 
 ### Options Affecting AWS Authentication
 
-``athena.aws.profile``
-: Type: string. Default: not set (uses the AWS SDK default, e.g. the
-  `AWS_PROFILE` environment variable).
+``athena.auth.type``
+: Type: string. Default: `iam`.
 
-  AWS credentials profile name to use, overriding the AWS SDK's default
-  profile.
+  How the driver gets AWS credentials: `iam` (the AWS SDK default credential
+  chain), `access_key` (the keys in `athena.auth.access_key.*`) or `profile`
+  (the shared-config profile in `athena.auth.profile.profile_name`). Case-insensitive.
+  Each auth type reads only the options under `athena.auth.<type>.`; setting
+  an option of another auth type fails the connection.
 
-``athena.aws.access_key_id``
-: Type: string. Default: not set (uses the AWS SDK default credential chain).
+``athena.auth.profile.profile_name``
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `profile`, and rejected with the other auth types.
 
-  AWS access key ID, overriding the AWS SDK's default credential resolution.
-  Must be set together with `athena.aws.secret_access_key`.
+  AWS shared-config profile name. Credentials come only from this profile:
+  credentials in `AWS_*` environment variables are ignored unless the profile
+  sets `credential_source = Environment`, and a profile that is not defined
+  fails the connection. The profile's region, endpoint and
+  retry settings also apply.
 
-``athena.aws.secret_access_key``
-: Type: string. Default: not set (uses the AWS SDK default credential chain).
+``athena.auth.access_key.access_key_id``
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `access_key`.
 
-  AWS secret access key, overriding the AWS SDK's default credential
-  resolution. Must be set together with `athena.aws.access_key_id`.
+  AWS access key ID. Not recommended for production.
 
-``athena.aws.session_token``
+``athena.auth.access_key.secret_access_key``
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `access_key`.
+
+  AWS secret access key.
+
+``athena.auth.access_key.session_token``
 : Type: string. Default: not set.
 
-  AWS session token for temporary credentials, overriding the AWS SDK default.
-  Used in conjunction with `athena.aws.access_key_id` and
-  `athena.aws.secret_access_key` when using short-lived credentials.
+  AWS session token, for short-lived credentials. Used when `athena.auth.type`
+  is `access_key`.
 
 ## Compatibility
 

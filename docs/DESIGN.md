@@ -27,6 +27,7 @@
 | `state.rs` | `AthenaState` — shared state cloned from connection into each statement |
 | `batch_reader.rs` | `AthenaBatchReader` (JSON API path) and `SingleBatchReader` |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
+| `auth/` | Auth type registry, `AuthOptions` (the auth option values), one module per auth type, and the stages they chain; see [auth.md](auth.md) |
 | `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
 | `engine/dialect.rs` | `SqlDialect`, an engine's SQL quoting and schema-only query; `TrinoDialect`, `DuckDbDialect` |
 | `engine/routing.rs` | `ResultRouting`, the result fetchers an engine accepts and the one `auto` selects on it; `TrinoRouting`, `DuckDbRouting` |
@@ -93,11 +94,11 @@ handling for the options shared by database, connection and statement; each
 |---|---|---|
 | `athena.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
-| `athena.auth_type` | database only | Credential resolution: `"iam"` (default), `"access_key"`, or `"profile"` |
-| `athena.aws.profile` | database only | Named credentials profile (required when `athena.auth_type` is `"profile"`) |
-| `athena.aws.access_key_id` | database only | Explicit access key (required when `athena.auth_type` is `"access_key"`) |
-| `athena.aws.secret_access_key` | database only | Explicit secret key (required when `athena.auth_type` is `"access_key"`) |
-| `athena.aws.session_token` | database only | Session token |
+| `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, or `"profile"`; case-insensitive |
+| `athena.auth.profile.profile_name` | database only | Named profile (required for `"profile"`) |
+| `athena.auth.access_key.access_key_id` | database only | Access key (required for `"access_key"`) |
+| `athena.auth.access_key.secret_access_key` | database only | Secret key (required for `"access_key"`) |
+| `athena.auth.access_key.session_token` | database only | Session token (optional, `"access_key"`) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
@@ -226,23 +227,9 @@ Not supported. `bind`, `bind_stream` and the ADBC ingest options return
 
 ## 4. Authentication
 
-Authentication is delegated entirely to the AWS SDK's standard **credential provider chain** via `aws-config`. This covers all standard AWS authentication methods without custom implementation:
-
-| Method | Description |
-|---|---|
-| Environment variables | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
-| Shared credentials file | `~/.aws/credentials` |
-| AWS config file | `~/.aws/config` (named profiles) |
-| IAM Instance / Task role | EC2 instance metadata or ECS task role |
-| IAM Role for Service Accounts (IRSA) | EKS with web identity token |
-| AWS SSO / IAM Identity Center | Via `aws sso login` |
-| AssumeRole / cross-account | Via profile configuration |
-
-ADBC connection options expose:
-- `athena.aws.region` — AWS region (also reads `AWS_DEFAULT_REGION`)
-- `athena.auth_type` — credential resolution mode: `"iam"` (default, uses the standard provider chain), `"access_key"` (explicit static credentials), or `"profile"` (named shared-config profile)
-- `athena.aws.profile` — Named profile to use (required when `athena.auth_type` is `"profile"`)
-- `athena.aws.access_key_id` / `athena.aws.secret_access_key` / `athena.aws.session_token` — Explicit credentials (required when `athena.auth_type` is `"access_key"`; not recommended for production)
+`athena.auth.type` selects where credentials come from; [auth.md](auth.md) describes each
+auth type and how to add one, and the user-facing options are in
+[athena.md](../rust/docs/athena.md#options-affecting-aws-authentication).
 
 Required IAM permissions:
 - `athena:StartQueryExecution`
@@ -545,11 +532,11 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
-| `athena.auth_type` | string | `iam` | Credential mode: `iam`, `access_key`, or `profile` |
-| `athena.aws.profile` | string | `default` | AWS credentials profile (used when `athena.auth_type` is `profile`) |
-| `athena.aws.access_key_id` | string | — | Explicit AWS access key ID (used when `athena.auth_type` is `access_key`) |
-| `athena.aws.secret_access_key` | string | — | Explicit AWS secret access key (used when `athena.auth_type` is `access_key`) |
-| `athena.aws.session_token` | string | — | Explicit session token |
+| `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, or `profile` |
+| `athena.auth.profile.profile_name` | string | — | AWS credentials profile (required for `profile`) |
+| `athena.auth.access_key.access_key_id` | string | — | AWS access key ID (required for `access_key`) |
+| `athena.auth.access_key.secret_access_key` | string | — | AWS secret access key (required for `access_key`) |
+| `athena.auth.access_key.session_token` | string | — | Session token (optional, `access_key`) |
 | `athena.work_group` | string | `primary` | Athena workgroup |
 | `athena.catalog` | string | `AwsDataCatalog` | Default data catalog (query execution context) |
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |
