@@ -29,7 +29,9 @@ it adds, its build function and its tests. An entry declares:
   sensitive (`get_option` returns the others once they are set),
 - a `configure_base` function, which adjusts the `ConfigLoader` before the
   base config is loaded (`unchanged_base` when there is nothing to adjust),
-- a build function, which runs the auth type's pipeline.
+- a build function, which runs the auth type's pipeline,
+- a `load_timeout`, the bound on each credential load (`DEFAULT_LOAD_TIMEOUT`,
+  30 seconds, unless it needs longer).
 
 `create_connection` treats every auth type the same way:
 
@@ -82,8 +84,9 @@ still builds the default chain; `access_key` does not use it.
    it in `stages/mod.rs`, or reuse existing ones.
 2. Add a module under `auth/types/`, declared in `types/mod.rs`, with the
    entry's static `AuthType`: name, options (under `athena.auth.<name>.`), a
-   `configure_base` function, and a build function that runs a pipeline of
-   those stages and returns a `SharedCredentialsProvider`. The build function
+   `configure_base` function, a build function that runs a pipeline of those
+   stages and returns a `SharedCredentialsProvider`, and a `load_timeout`
+   (`DEFAULT_LOAD_TIMEOUT` unless it needs longer). The build function
    receives the loader's profile files as `AuthInputs::profile_files`.
 3. Add the entry to `AUTH_TYPES` in `auth/registry.rs`. Parsing
    `athena.auth.type`, its "value must be one of: ..." error, and the option

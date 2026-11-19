@@ -23,6 +23,7 @@ use aws_config::{ConfigLoader, SdkConfig};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use driverbase::error::ErrorHelper as _;
+use std::time::Duration;
 
 pub(crate) const AUTH_TYPE: &str = "athena.auth.type";
 
@@ -31,6 +32,7 @@ pub(crate) struct AuthType {
     pub(in crate::auth) options: &'static [OptionSpec],
     pub(in crate::auth) configure_base: fn(ConfigLoader, &AuthOptions) -> ConfigLoader,
     pub(in crate::auth) build: fn(AuthInputs<'_>) -> Result<SharedCredentialsProvider>,
+    pub(in crate::auth) load_timeout: Duration,
 }
 
 pub(crate) struct OptionSpec {
@@ -48,6 +50,10 @@ pub(crate) struct AuthInputs<'a> {
 static AUTH_TYPES: &[&AuthType] = &[&IAM, &ACCESS_KEY, &PROFILE_AUTH, &JWT_ROLE];
 
 pub(crate) static DEFAULT: &AuthType = &IAM;
+
+// The SDK's default bound on a credential load is too short for slow
+// credential sources: https://github.com/awslabs/aws-sdk-rust/issues/1118
+pub(in crate::auth) const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(in crate::auth) fn unchanged_base(builder: ConfigLoader, _: &AuthOptions) -> ConfigLoader {
     builder
@@ -121,6 +127,10 @@ impl AuthType {
 
     pub(crate) fn build(&self, inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
         (self.build)(inputs)
+    }
+
+    pub(crate) fn load_timeout(&self) -> Duration {
+        self.load_timeout
     }
 
     /// Rejects options that belong to another auth type and options this auth

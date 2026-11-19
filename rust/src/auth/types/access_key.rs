@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, required, unchanged_base};
+use crate::auth::registry::{
+    AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec, required, unchanged_base,
+};
 use crate::auth::stages::static_keys::StaticKeys;
 use adbc_core::error::Result;
 use aws_credential_types::provider::SharedCredentialsProvider;
@@ -43,6 +45,7 @@ pub(in crate::auth) static ACCESS_KEY: AuthType = AuthType {
     ],
     configure_base: unchanged_base,
     build: build_access_key,
+    load_timeout: DEFAULT_LOAD_TIMEOUT,
 };
 
 fn build_access_key(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
