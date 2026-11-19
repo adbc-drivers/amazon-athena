@@ -19,7 +19,7 @@ use adbc_core::error::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, RecordBatchReader};
-use arrow_schema::{ArrowError, DataType, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
 use driverbase::error::ErrorHelper as _;
 use tokio_util::sync::CancellationToken;
 
@@ -119,12 +119,49 @@ pub(crate) fn select_fetcher(
     }
 }
 
+const NO_RESULTS_SUBSTATEMENT_TYPES: &[&str] = &[
+    "CREATE_TABLE_AS_SELECT",
+    "INSERT",
+    "DELETE",
+    "UPDATE",
+    "MERGE",
+    "CREATE_MATERIALIZED_VIEW",
+    "REFRESH_MATERIALIZED_VIEW",
+    "DROP_MATERIALIZED_VIEW",
+    "PREPARE",
+    "DEALLOCATE",
+    "UNLOAD",
+    "OPTIMIZE_COMPACT",
+    "OPTIMIZE_REWRITE",
+    "VACUUM_TABLE",
+    "ALTER_TABLE_RENAME",
+    "COPY_TO",
+    "COPY_FROM",
+    "LOAD_DATA",
+    "INSERT_OVERWRITE_DIRECTORY",
+    "DELTA_VACUUM",
+    "DELTA_OPTIMIZE",
+    "DELTA_REORG",
+    "HUDI_COMPACTION_TABLE",
+    "HUDI_COMPACTION_PATH",
+];
+
+pub(crate) fn reports_update_count(
+    fetcher: &dyn ResultFetcher,
+    substatement_type: Option<&str>,
+) -> bool {
+    fetcher.execution_mode() == ExecutionMode::GetQueryResultStream
+        && substatement_type.is_some_and(|kind| NO_RESULTS_SUBSTATEMENT_TYPES.contains(&kind))
+}
+
+fn has_count_column(schema: &Schema) -> bool {
+    schema.fields().len() == 1
+        && schema.field(0).name() == "Count"
+        && schema.field(0).data_type() == &DataType::Int64
+}
+
 pub(crate) fn read_update_count(reader: impl RecordBatchReader) -> Result<Option<i64>> {
-    let schema = reader.schema();
-    if schema.fields().len() != 1
-        || schema.field(0).name() != "Count"
-        || schema.field(0).data_type() != &DataType::Int64
-    {
+    if !has_count_column(&reader.schema()) {
         return Ok(None);
     }
     let mut count = None;

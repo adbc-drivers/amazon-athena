@@ -15,7 +15,9 @@
 use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
-use crate::results::{GetQueryResults, ResultFetcher, read_update_count, select_fetcher};
+use crate::results::{
+    GetQueryResults, ResultFetcher, read_update_count, reports_update_count, select_fetcher,
+};
 use crate::sql_text::schema_only_statement;
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::Result;
@@ -59,6 +61,7 @@ struct QueryResult {
     query_id: String,
     /// S3 URI where Athena wrote the result CSV; populated for all query types.
     output_location: Option<String>,
+    substatement_type: Option<String>,
 }
 
 /// Submit a query to Athena and poll until it completes.
@@ -184,6 +187,7 @@ async fn submit_and_wait(
                 return Ok(QueryResult {
                     query_id,
                     output_location,
+                    substatement_type: execution.substatement_type().map(str::to_string),
                 });
             }
             aws_sdk_athena::types::QueryExecutionState::Failed => {
@@ -304,7 +308,7 @@ impl Statement for AthenaStatement {
             &query,
             self.state.connection_configuration.reuse_results,
         )?;
-        if fetcher.execution_mode() != ExecutionMode::GetQueryResultStream {
+        if !reports_update_count(fetcher, result.substatement_type.as_deref()) {
             return Ok(None);
         }
         fetcher
@@ -438,7 +442,9 @@ mod tests {
         rejects_the_stream_execution_mode_on_engine_v3,
     };
     use adbc_core::error::{Error, Result, Status};
-    use arrow_array::{Int32Array, Int64Array, RecordBatch};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::Schema;
     use arrow_schema::{DataType, Field};
@@ -765,10 +771,13 @@ mod tests {
 
     #[fixture]
     fn query_succeeds() -> [Rule; 2] {
-        query_succeeds_with_results_in(None)
+        query_succeeds_with(None, None)
     }
 
-    fn query_succeeds_with_results_in(output_location: Option<&str>) -> [Rule; 2] {
+    fn query_succeeds_with(
+        output_location: Option<&str>,
+        substatement_type: Option<&str>,
+    ) -> [Rule; 2] {
         let start = mock!(Client::start_query_execution)
             .sequence()
             .output(|| {
@@ -789,6 +798,7 @@ mod tests {
                     .output_location(location)
                     .build()
             }))
+            .set_substatement_type(substatement_type.map(str::to_string))
             .build();
         let poll = mock!(Client::get_query_execution)
             .sequence()
@@ -903,6 +913,34 @@ mod tests {
         use super::*;
 
         #[rstest]
+        #[case::insert(Some("INSERT"), "INSERT INTO t VALUES (1), (2)")]
+        #[case::select(Some("SELECT"), "SELECT count(*) AS Count FROM t")]
+        fn test_keeps_the_count_row_of_the_result(
+            #[case] substatement_type: Option<&str>,
+            #[case] sql: &str,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds_with(None, substatement_type);
+            let requests = offline_stream_stub(vec![count_response(&[vec![Some(5)]])]);
+            let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
+            statement.set_sql_query(sql)?;
+
+            let counts = statement
+                .execute()?
+                .map(|batch| {
+                    batch.map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                })
+                .collect::<std::result::Result<Vec<_>, arrow_schema::ArrowError>>()
+                .map_err(|e| {
+                    ErrorHelper::internal(driverbase::location!())
+                        .message(e.to_string())
+                        .to_adbc()
+                })?;
+
+            assert_that!(counts, elements_are![elements_are![eq(&5)]]);
+            Ok(())
+        }
+
+        #[rstest]
         #[case::athena_duckdb_managed_results(athena_duckdb(), None, 2, "GetQueryResultStream", 1)]
         #[case::athena_duckdb_customer_bucket(
             athena_duckdb(),
@@ -920,7 +958,7 @@ mod tests {
             #[case] stream_requests: usize,
             text_results_one_row: Rule,
         ) -> Result<()> {
-            let [start, poll] = query_succeeds_with_results_in(output_location);
+            let [start, poll] = query_succeeds_with(output_location, None);
             let requests = stream_serves_two_rows();
             let mut statement =
                 statement(engine, &[&start, &poll, &text_results_one_row], &requests);
@@ -1000,8 +1038,7 @@ mod tests {
         fn test_asks_the_stream_for_a_customer_bucket_result_in_stream_mode(
             text_results_one_row: Rule,
         ) -> Result<()> {
-            let [start, poll] =
-                query_succeeds_with_results_in(Some("s3://bucket/results/query-1.csv"));
+            let [start, poll] = query_succeeds_with(Some("s3://bucket/results/query-1.csv"), None);
             let requests = stream_refuses(400, "InvalidRequestException", MANAGED_RESULTS_REFUSAL);
             let mut statement = statement(
                 athena_duckdb(),
@@ -1233,9 +1270,8 @@ mod tests {
         fn test_reports_the_count_the_stream_returns_on_athena_duckdb(
             #[case] batches: Vec<Vec<Option<i64>>>,
             #[case] expected: Option<i64>,
-            query_succeeds: [Rule; 2],
         ) -> Result<()> {
-            let [start, poll] = query_succeeds;
+            let [start, poll] = query_succeeds_with(None, Some("INSERT"));
             let requests = offline_stream_stub(vec![count_response(&batches)]);
             let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
             statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
@@ -1252,10 +1288,64 @@ mod tests {
         }
 
         #[rstest]
-        fn test_rejects_a_count_result_with_more_than_one_row(
-            query_succeeds: [Rule; 2],
+        #[case::create_table_as_select("CREATE_TABLE_AS_SELECT")]
+        #[case::insert("INSERT")]
+        #[case::delete("DELETE")]
+        #[case::update("UPDATE")]
+        #[case::merge("MERGE")]
+        #[case::create_materialized_view("CREATE_MATERIALIZED_VIEW")]
+        #[case::refresh_materialized_view("REFRESH_MATERIALIZED_VIEW")]
+        #[case::drop_materialized_view("DROP_MATERIALIZED_VIEW")]
+        #[case::prepare("PREPARE")]
+        #[case::deallocate("DEALLOCATE")]
+        #[case::unload("UNLOAD")]
+        #[case::optimize_compact("OPTIMIZE_COMPACT")]
+        #[case::optimize_rewrite("OPTIMIZE_REWRITE")]
+        #[case::vacuum_table("VACUUM_TABLE")]
+        #[case::alter_table_rename("ALTER_TABLE_RENAME")]
+        #[case::copy_to("COPY_TO")]
+        #[case::copy_from("COPY_FROM")]
+        #[case::load_data("LOAD_DATA")]
+        #[case::insert_overwrite_directory("INSERT_OVERWRITE_DIRECTORY")]
+        #[case::delta_vacuum("DELTA_VACUUM")]
+        #[case::delta_optimize("DELTA_OPTIMIZE")]
+        #[case::delta_reorg("DELTA_REORG")]
+        #[case::hudi_compaction_table("HUDI_COMPACTION_TABLE")]
+        #[case::hudi_compaction_path("HUDI_COMPACTION_PATH")]
+        fn test_reports_the_count_of_each_update_count_statement_type(
+            #[case] substatement_type: &str,
         ) -> Result<()> {
-            let [start, poll] = query_succeeds;
+            let [start, poll] = query_succeeds_with(None, Some(substatement_type));
+            let requests = offline_stream_stub(vec![count_response(&[vec![Some(2)]])]);
+            let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            assert_that!(statement.execute_update(), ok(eq(&Some(2))));
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::select(Some("SELECT"))]
+        #[case::summarize(Some("SUMMARIZE"))]
+        #[case::no_substatement_type(None)]
+        fn test_reports_no_row_count_for_a_statement_that_returns_a_result_set(
+            #[case] substatement_type: Option<&str>,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds_with(None, substatement_type);
+            let requests = offline_stream_stub(vec![count_response(&[vec![Some(5)]])]);
+            let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
+            statement.set_sql_query("SELECT count(*) AS Count FROM t")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&None)));
+            assert_that!(request_count(&requests), eq(0));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_rejects_a_count_result_with_more_than_one_row() -> Result<()> {
+            let [start, poll] = query_succeeds_with(None, Some("INSERT"));
             let requests = offline_stream_stub(vec![count_response(&[vec![Some(1), Some(2)]])]);
             let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
             statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
@@ -1273,6 +1363,55 @@ mod tests {
         }
 
         #[rstest]
+        fn test_reports_no_row_count_when_the_count_column_is_not_a_bigint() -> Result<()> {
+            let [start, poll] = query_succeeds_with(None, Some("INSERT"));
+            let schema = Schema::new(vec![
+                Field::new("Count", DataType::Utf8, true).with_metadata(HashMap::from([(
+                    "ATHENA:type".to_string(),
+                    "VARCHAR".to_string(),
+                )])),
+            ]);
+            let batch = RecordBatch::try_new(
+                Arc::new(schema.clone()),
+                vec![Arc::new(StringArray::from(vec![Some("2")]))],
+            )
+            .unwrap_or_else(|e| panic!("could not build the test batch: {e}"));
+            let requests =
+                offline_stream_stub(vec![arrow_response(stream_body(&schema, &[batch]))]);
+            let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            assert_that!(statement.execute_update(), ok(eq(&None)));
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::success_column(stream_body(
+            &Schema::new(vec![
+                Field::new("Success", DataType::Boolean, true).with_metadata(HashMap::from([(
+                    "ATHENA:type".to_string(),
+                    "BOOLEAN".to_string(),
+                )])),
+            ]),
+            &[]
+        ))]
+        #[case::result_set(two_row_body())]
+        fn test_reports_no_row_count_when_the_stream_has_no_count_column(
+            #[case] body: Bytes,
+        ) -> Result<()> {
+            let [start, poll] = query_succeeds_with(None, Some("INSERT"));
+            let requests = offline_stream_stub(vec![arrow_response(body)]);
+            let mut statement = statement(athena_duckdb(), &[&start, &poll], &requests);
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&None)));
+            assert_that!(request_count(&requests), eq(1));
+            Ok(())
+        }
+
+        #[rstest]
         #[case::athena_duckdb_customer_bucket(
             athena_duckdb(),
             Some("s3://bucket/results/query-1.csv")
@@ -1282,7 +1421,7 @@ mod tests {
             #[case] engine: &'static EngineProfile,
             #[case] output_location: Option<&str>,
         ) -> Result<()> {
-            let [start, poll] = query_succeeds_with_results_in(output_location);
+            let [start, poll] = query_succeeds_with(output_location, Some("INSERT"));
             let text = text_result("Count", "BIGINT", "2");
             let mut statement = statement(
                 engine,
