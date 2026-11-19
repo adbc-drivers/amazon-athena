@@ -12,18 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::auth::options::AuthOptions;
+use crate::auth::registry::{self, AUTH_TYPE, AuthInputs, AuthType};
 use crate::connection::AthenaConnection;
 use crate::engine::EngineProfile;
 use crate::error::ErrorHelper;
 use crate::results::stream::ResultStreamClient;
-use crate::state::{
-    AthenaState, AuthType, ConnectionConfiguration, parse_auth_type, validate_execution_mode,
-};
+use crate::state::{AthenaState, ConnectionConfiguration, validate_execution_mode};
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
 use aws_config::ConfigLoader;
-use aws_credential_types::provider::SharedCredentialsProvider;
+use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_sdk_athena::config::IdentityCache;
 use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
 use driverbase::error::ErrorHelper as _;
@@ -32,29 +32,25 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 
 pub struct AthenaDatabase {
-    aws_profile: Option<String>,
-    aws_access_key_id: Option<String>,
-    aws_secret_access_key: Option<String>,
-    aws_session_token: Option<String>,
-    auth_type: AuthType,
+    auth_type: &'static AuthType,
+    auth_options: AuthOptions,
     athena_endpoint: Option<String>,
     glue_endpoint: Option<String>,
     rt: Mutex<Option<Arc<Runtime>>>,
     connection_configuration: ConnectionConfiguration,
+    profile_files: EnvConfigFiles,
 }
 
 impl Default for AthenaDatabase {
     fn default() -> Self {
         Self {
             rt: Mutex::new(None),
-            aws_profile: None,
-            aws_access_key_id: None,
-            aws_secret_access_key: None,
-            aws_session_token: None,
+            auth_type: registry::DEFAULT,
+            auth_options: AuthOptions::default(),
             athena_endpoint: None,
             glue_endpoint: None,
-            auth_type: AuthType::default(),
             connection_configuration: ConnectionConfiguration::default(),
+            profile_files: EnvConfigFiles::default(),
         }
     }
 }
@@ -90,61 +86,6 @@ fn parse_uri(uri: &str) -> Result<String> {
     }
 }
 
-/// Reject ambiguous or conflicting AWS auth-option combinations before a
-/// connection is opened.
-///
-/// `athena.auth_type` selects exactly one credential source. Options that
-/// belong to a different source are rejected rather than silently ignored, so a
-/// connection can never be opened with a credential configuration the caller
-/// did not intend (avoids a confusing or insecure default identity).
-fn validate_auth_options(
-    auth_type: AuthType,
-    access_key_id: Option<&str>,
-    secret_access_key: Option<&str>,
-    session_token: Option<&str>,
-    profile: Option<&str>,
-) -> Result<()> {
-    let has_static_key =
-        access_key_id.is_some() || secret_access_key.is_some() || session_token.is_some();
-    let conflict = |option: &str, auth_type: &str| {
-        Err(ErrorHelper::invalid_argument()
-            .context("configure credentials")
-            .message(format!(
-                "{option} conflicts with athena.auth_type={auth_type}; set \
-                 athena.auth_type to match the credentials you provide, or \
-                 remove the conflicting option"
-            ))
-            .to_adbc())
-    };
-    match auth_type {
-        AuthType::Iam => {
-            if has_static_key {
-                return conflict(
-                    "athena.aws.access_key_id/secret_access_key/session_token",
-                    "\"iam\"",
-                );
-            }
-            if profile.is_some() {
-                return conflict("athena.aws.profile", "\"iam\"");
-            }
-        }
-        AuthType::AccessKey => {
-            if profile.is_some() {
-                return conflict("athena.aws.profile", "\"access_key\"");
-            }
-        }
-        AuthType::Profile => {
-            if has_static_key {
-                return conflict(
-                    "athena.aws.access_key_id/secret_access_key/session_token",
-                    "\"profile\"",
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 impl AthenaDatabase {
     fn create_connection(
         &self,
@@ -173,22 +114,13 @@ impl AthenaDatabase {
             }
         };
 
-        let aws_profile = self.aws_profile.clone();
-        let aws_access_key_id = self.aws_access_key_id.clone();
-        let aws_secret_access_key = self.aws_secret_access_key.clone();
-        let aws_session_token = self.aws_session_token.clone();
         let auth_type = self.auth_type;
+        let auth_options = &self.auth_options;
         let athena_endpoint = self.athena_endpoint.clone();
         let glue_endpoint = self.glue_endpoint.clone();
         let connection_configuration = &self.connection_configuration;
 
-        validate_auth_options(
-            auth_type,
-            aws_access_key_id.as_deref(),
-            aws_secret_access_key.as_deref(),
-            aws_session_token.as_deref(),
-            aws_profile.as_deref(),
-        )?;
+        auth_type.validate(auth_options)?;
 
         let (athena_client, glue_client, credentials_provider, config) = rt.block_on(async {
             builder = builder.framework_metadata(
@@ -203,52 +135,10 @@ impl AthenaDatabase {
             if let Some(region) = connection_configuration.aws_region.as_ref() {
                 builder = builder.region(aws_sdk_athena::config::Region::new(region.to_string()));
             }
-            // Resolve credentials according to the selected auth type, mirroring
-            // the dbt-labs/athena Go driver. Region is applied above in every
-            // mode; here we only add explicit credentials or a named profile.
-            match auth_type {
-                AuthType::Iam => {}
-                AuthType::AccessKey => {
-                    let key_id = aws_access_key_id.ok_or_else(|| {
-                        ErrorHelper::invalid_argument()
-                            .context("configure credentials")
-                            .message(
-                                "athena.aws.access_key_id is required when \
-                                 athena.auth_type is \"access_key\"",
-                            )
-                            .to_adbc()
-                    })?;
-                    let secret = aws_secret_access_key.ok_or_else(|| {
-                        ErrorHelper::invalid_argument()
-                            .context("configure credentials")
-                            .message(
-                                "athena.aws.secret_access_key is required when \
-                                 athena.auth_type is \"access_key\"",
-                            )
-                            .to_adbc()
-                    })?;
-                    let creds = aws_sdk_athena::config::Credentials::new(
-                        key_id,
-                        secret,
-                        aws_session_token,
-                        None,
-                        "explicit",
-                    );
-                    builder = builder.credentials_provider(creds);
-                }
-                AuthType::Profile => {
-                    let profile = aws_profile.ok_or_else(|| {
-                        ErrorHelper::invalid_argument()
-                            .context("configure credentials")
-                            .message(
-                                "athena.aws.profile is required when \
-                                 athena.auth_type is \"profile\"",
-                            )
-                            .to_adbc()
-                    })?;
-                    builder = builder.profile_name(profile);
-                }
-            }
+            builder = auth_type.configure_base(
+                builder.profile_files(self.profile_files.clone()),
+                auth_options,
+            );
             // XXX: it seems getting credentials can be very slow, and leads
             // to confusing errors:
             // https://github.com/awslabs/aws-sdk-rust/issues/1118
@@ -257,9 +147,14 @@ impl AthenaDatabase {
                     .load_timeout(std::time::Duration::from_secs(30))
                     .build(),
             );
-            let config = builder.load().await;
-            let credentials_provider: Option<SharedCredentialsProvider> =
-                config.credentials_provider();
+            let base = builder.load().await;
+            let provider = auth_type.build(AuthInputs {
+                options: auth_options,
+                base: &base,
+                profile_files: &self.profile_files,
+            })?;
+            let config = base.to_builder().credentials_provider(provider).build();
+            let credentials_provider = config.credentials_provider();
             let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
             if let Some(endpoint_url) = &athena_endpoint {
                 athena_config = athena_config.endpoint_url(endpoint_url);
@@ -408,29 +303,14 @@ impl Optionable for AthenaDatabase {
                 self.glue_endpoint = Some(validate_endpoint("Glue", &key, &value)?);
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.auth_type" => {
+            (OptionDatabase::Other(k), _) if k.as_str() == AUTH_TYPE => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.auth_type = parse_auth_type(v)?;
+                self.auth_type = registry::lookup(v)?;
                 Ok(())
             }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.profile" => {
+            (OptionDatabase::Other(k), _) if registry::find_option(k).is_some() => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.aws_profile = Some(v.to_string());
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.access_key_id" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.aws_access_key_id = Some(v.to_string());
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.secret_access_key" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.aws_secret_access_key = Some(v.to_string());
-                Ok(())
-            }
-            (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.session_token" => {
-                let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.aws_session_token = Some(v.to_string());
+                self.auth_options.set(k, v);
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.region" => {
@@ -473,11 +353,12 @@ impl Optionable for AthenaDatabase {
                     .glue_endpoint
                     .clone()
                     .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
-                "athena.auth_type" => Ok(match self.auth_type {
-                    AuthType::Iam => "iam".to_string(),
-                    AuthType::AccessKey => "access_key".to_string(),
-                    AuthType::Profile => "profile".to_string(),
-                }),
+                AUTH_TYPE => Ok(self.auth_type.name().to_string()),
+                k if registry::find_option(k).is_some_and(|spec| !spec.is_sensitive()) => self
+                    .auth_options
+                    .get(k)
+                    .map(str::to_string)
+                    .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
                 _ => self
                     .connection_configuration
                     .try_get_option(k)
@@ -503,6 +384,8 @@ impl Optionable for AthenaDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::test_support::{build_empty_profile_files, conflicts_with};
+    use crate::auth::types::profile::PROFILE;
     use crate::state::shared_examples::{
         accepts_the_stream_execution_mode_on_athena_duckdb,
         rejects_the_stream_execution_mode_on_engine_v3,
@@ -514,6 +397,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use aws_smithy_http_client::test_util::{capture_request, infallible_client_fn};
     use aws_smithy_types::body::SdkBody;
+    use aws_types::os_shim_internal::{Env, Fs};
     use googletest::prelude::*;
     use rstest::*;
     use std::collections::HashSet;
@@ -537,11 +421,12 @@ mod tests {
     #[fixture]
     fn configured_db() -> AthenaDatabase {
         let mut db = AthenaDatabase::default();
+        db.profile_files = build_empty_profile_files();
         for (key, value) in [
             ("athena.aws.region", "us-east-1"),
-            ("athena.auth_type", "access_key"),
-            ("athena.aws.access_key_id", "AKIDEXAMPLE"),
-            ("athena.aws.secret_access_key", "secret"),
+            ("athena.auth.type", "access_key"),
+            ("athena.auth.access_key.access_key_id", "AKIDEXAMPLE"),
+            ("athena.auth.access_key.secret_access_key", "secret"),
         ] {
             db.set_option(
                 OptionDatabase::Other(key.to_string()),
@@ -550,6 +435,60 @@ mod tests {
             .unwrap();
         }
         db
+    }
+
+    /// One request the fake AWS endpoint received.
+    #[derive(Clone)]
+    struct SentRequest {
+        target: String,
+        uri: String,
+        authorization: String,
+    }
+
+    /// An HTTP client that answers Athena and Glue requests with minimal valid
+    /// bodies, every other request with an empty 200, and records each request.
+    fn build_fake_aws() -> (
+        impl aws_smithy_runtime_api::client::http::HttpClient + 'static,
+        Arc<Mutex<Vec<SentRequest>>>,
+    ) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&sent);
+        let client = infallible_client_fn(move |req| {
+            let header = |name: &str| {
+                req.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let target = header("x-amz-target");
+            recorded.lock().unwrap().push(SentRequest {
+                target: target.clone(),
+                uri: req.uri().to_string(),
+                authorization: header("authorization"),
+            });
+            let response = match target.as_str() {
+                "AmazonAthena.GetWorkGroup" => {
+                    return valid_work_group_response(&req, "Athena engine version 3");
+                }
+                "AmazonAthena.ListDataCatalogs" => r#"{"DataCatalogsSummary": []}"#,
+                "AWSGlue.GetCatalogs" => r#"{"CatalogList": []}"#,
+                _ => "",
+            };
+            http::Response::builder()
+                .status(200)
+                .body(response.to_string())
+                .unwrap()
+        });
+        (client, sent)
+    }
+
+    /// A config loader that sees no environment variables and no files.
+    /// `ProfileChain` still sees the process environment.
+    fn build_loader() -> ConfigLoader {
+        aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .env(Env::from_slice(&[]))
+            .fs(Fs::from_slice(&[]))
     }
 
     mod set_option {
@@ -578,7 +517,7 @@ mod tests {
         #[case("athena.work_group", "my_work_group")]
         #[case("athena.catalog", "my_catalog")]
         #[case("athena.schema", "my_schema")]
-        #[case("athena.auth_type", "profile")]
+        #[case("athena.auth.type", "profile")]
         #[case("athena.output_location", "s3://bucket/prefix/")]
         fn test_can_get_a_set_option(#[case] key: &str, #[case] value: &str) {
             let mut db = AthenaDatabase::default();
@@ -600,13 +539,65 @@ mod tests {
         #[rstest]
         #[case("athena.statement.read_batch_rows", "16384")]
         #[case("athena.work_group", "primary")]
-        #[case("athena.auth_type", "iam")]
+        #[case("athena.auth.type", "iam")]
         fn test_returns_the_default(#[case] key: &str, #[case] expected: &str) {
             let db = AthenaDatabase::default();
 
             let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
 
             assert_that!(result, ok(eq(expected)));
+        }
+
+        #[test]
+        fn test_returns_the_canonical_auth_type_name() {
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other("athena.auth.type".to_string()),
+                OptionValue::String("PROFILE".to_string()),
+            )
+            .unwrap();
+
+            let result =
+                db.get_option_string(OptionDatabase::Other("athena.auth.type".to_string()));
+
+            assert_that!(result, ok(eq("profile")));
+        }
+
+        #[test]
+        fn test_returns_a_non_sensitive_auth_option() {
+            let key = "athena.auth.access_key.access_key_id";
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String("AKIDEXAMPLE".to_string()),
+            )
+            .unwrap();
+
+            let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
+
+            assert_that!(result, ok(eq("AKIDEXAMPLE")));
+        }
+
+        #[test]
+        fn test_does_not_return_a_sensitive_auth_option() {
+            let key = "athena.auth.access_key.secret_access_key";
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other(key.to_string()),
+                OptionValue::String("SECRETVALUE".to_string()),
+            )
+            .unwrap();
+
+            let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::NotFound)),
+                    field!(Error.message, contains_substring(key)),
+                    field!(Error.message, not(contains_substring("SECRETVALUE")))
+                ])
+            );
         }
     }
 
@@ -653,122 +644,6 @@ mod tests {
         }
     }
 
-    mod validate_auth_options {
-        use super::*;
-
-        mod when_auth_type_is_iam {
-            use super::*;
-
-            #[test]
-            fn test_accepts_no_credential_options() {
-                let result = validate_auth_options(AuthType::Iam, None, None, None, None);
-
-                assert_that!(result, ok(anything()));
-            }
-
-            #[rstest]
-            #[case(Some("AKIA"), None, None)]
-            #[case(None, Some("secret"), None)]
-            #[case(None, None, Some("token"))]
-            fn test_does_not_accept_access_keys(
-                #[case] access_key_id: Option<&str>,
-                #[case] secret_access_key: Option<&str>,
-                #[case] session_token: Option<&str>,
-            ) {
-                let result = validate_auth_options(
-                    AuthType::Iam,
-                    access_key_id,
-                    secret_access_key,
-                    session_token,
-                    None,
-                );
-
-                assert_that!(
-                    result,
-                    err(field!(&Error.status, eq(Status::InvalidArguments)))
-                );
-            }
-
-            #[test]
-            fn test_does_not_accept_a_profile() {
-                let result = validate_auth_options(AuthType::Iam, None, None, None, Some("dev"));
-
-                assert_that!(
-                    result,
-                    err(field!(&Error.status, eq(Status::InvalidArguments)))
-                );
-            }
-        }
-
-        mod when_auth_type_is_access_key {
-            use super::*;
-
-            #[test]
-            fn test_accepts_access_keys() {
-                let result = validate_auth_options(
-                    AuthType::AccessKey,
-                    Some("AKIA"),
-                    Some("secret"),
-                    Some("token"),
-                    None,
-                );
-
-                assert_that!(result, ok(anything()));
-            }
-
-            #[test]
-            fn test_does_not_accept_a_profile() {
-                let result = validate_auth_options(
-                    AuthType::AccessKey,
-                    Some("AKIA"),
-                    Some("secret"),
-                    None,
-                    Some("dev"),
-                );
-
-                assert_that!(
-                    result,
-                    err(field!(&Error.status, eq(Status::InvalidArguments)))
-                );
-            }
-        }
-
-        mod when_auth_type_is_profile {
-            use super::*;
-
-            #[test]
-            fn test_accepts_a_profile() {
-                let result =
-                    validate_auth_options(AuthType::Profile, None, None, None, Some("dev"));
-
-                assert_that!(result, ok(anything()));
-            }
-
-            #[rstest]
-            #[case(Some("AKIA"), None, None)]
-            #[case(None, Some("secret"), None)]
-            #[case(None, None, Some("token"))]
-            fn test_does_not_accept_access_keys(
-                #[case] access_key_id: Option<&str>,
-                #[case] secret_access_key: Option<&str>,
-                #[case] session_token: Option<&str>,
-            ) {
-                let result = validate_auth_options(
-                    AuthType::Profile,
-                    access_key_id,
-                    secret_access_key,
-                    session_token,
-                    Some("dev"),
-                );
-
-                assert_that!(
-                    result,
-                    err(field!(&Error.status, eq(Status::InvalidArguments)))
-                );
-            }
-        }
-    }
-
     mod set_glue_endpoint_option {
         use super::*;
         use adbc_core::options::ObjectDepth;
@@ -788,32 +663,7 @@ mod tests {
         /// Lists catalogs, which calls both Athena and Glue, and returns the
         /// URIs of the Athena and Glue requests.
         fn request_uris_when_listing_catalogs(db: AthenaDatabase) -> (Vec<String>, Vec<String>) {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let recorded = Arc::clone(&requests);
-            let http_client = infallible_client_fn(move |req| {
-                let target = req
-                    .headers()
-                    .get("x-amz-target")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push((target.clone(), req.uri().to_string()));
-                let body = match target.as_str() {
-                    "AmazonAthena.GetWorkGroup" => {
-                        return valid_work_group_response(&req, "Athena engine version 3");
-                    }
-                    "AmazonAthena.ListDataCatalogs" => r#"{"DataCatalogsSummary": []}"#,
-                    "AWSGlue.GetCatalogs" => r#"{"CatalogList": []}"#,
-                    _ => "",
-                };
-                http::Response::builder()
-                    .status(200)
-                    .body(body.to_string())
-                    .unwrap()
-            });
+            let (http_client, sent) = build_fake_aws();
             let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
                 .http_client(http_client);
             let conn = db.create_connection(vec![], builder).unwrap();
@@ -826,12 +676,11 @@ mod tests {
                 batch.unwrap();
             }
 
-            let requests = requests.lock().unwrap();
+            let sent = sent.lock().unwrap();
             let uris_for = |prefix: &str| {
-                requests
-                    .iter()
-                    .filter(|(target, _)| target.starts_with(prefix))
-                    .map(|(_, uri)| uri.clone())
+                sent.iter()
+                    .filter(|r| r.target.starts_with(prefix))
+                    .map(|r| r.uri.clone())
                     .collect::<Vec<_>>()
             };
             (uris_for("AmazonAthena."), uris_for("AWSGlue."))
@@ -1034,9 +883,244 @@ mod tests {
         }
     }
 
+    mod resolving_credentials {
+        use super::*;
+        use adbc_core::options::ObjectDepth;
+        use aws_credential_types::Credentials;
+        use aws_credential_types::credential_fn::provide_credentials_fn;
+        use aws_runtime::env_config::file::EnvConfigFileKind;
+        use aws_smithy_runtime_api::http::Request as HttpRequest;
+
+        fn service(request: &SentRequest) -> &'static str {
+            match request.target.split_once('.') {
+                Some(("AmazonAthena", _)) => "athena",
+                Some(("AWSGlue", _)) => "glue",
+                _ => "other",
+            }
+        }
+
+        fn access_key_id(request: &SentRequest) -> String {
+            request
+                .authorization
+                .split_once("Credential=")
+                .and_then(|(_, rest)| rest.split_once('/'))
+                .map(|(key, _)| key.to_string())
+                .unwrap_or_default()
+        }
+
+        fn services(requests: &[SentRequest]) -> Vec<&'static str> {
+            requests.iter().map(service).collect()
+        }
+
+        fn access_key_ids_sent_to(requests: &[SentRequest], to: &str) -> Vec<String> {
+            requests
+                .iter()
+                .filter(|r| service(r) == to)
+                .map(access_key_id)
+                .collect()
+        }
+
+        /// Connects and lists catalogs, returning every request sent.
+        fn connect_and_list_catalogs(
+            db: AthenaDatabase,
+            builder: ConfigLoader,
+        ) -> Vec<SentRequest> {
+            let (http_client, sent) = build_fake_aws();
+            let conn = db
+                .create_connection(vec![], builder.http_client(http_client))
+                .unwrap_or_else(|e| panic!("create_connection failed: {e}"));
+            let reader = conn
+                .get_objects(ObjectDepth::Catalogs, None, None, None, None, None)
+                .unwrap();
+            for batch in reader {
+                batch.unwrap();
+            }
+
+            sent.lock().unwrap().clone()
+        }
+
+        fn build_loader_credentials(access_key_id: &str) -> Credentials {
+            Credentials::new(access_key_id, "secret", None, None, "test")
+        }
+
+        fn build_db_in_us_east_1() -> AthenaDatabase {
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other("athena.aws.region".to_string()),
+                OptionValue::String("us-east-1".to_string()),
+            )
+            .unwrap();
+            db
+        }
+
+        // access_key is the vehicle: its key differs from the loader's.
+        #[rstest]
+        #[case("athena")]
+        #[case("glue")]
+        fn test_signs_every_client_with_the_auth_type_credentials(
+            configured_db: AthenaDatabase,
+            #[case] to: &str,
+        ) {
+            let builder =
+                build_loader().credentials_provider(build_loader_credentials("AKIDLOADER"));
+
+            let requests = connect_and_list_catalogs(configured_db, builder);
+
+            assert_that!(services(&requests), each(not(eq(&"other"))));
+            assert_that!(
+                access_key_ids_sent_to(&requests, to),
+                all![not(is_empty()), each(eq("AKIDEXAMPLE"))]
+            );
+        }
+
+        // iam is the vehicle: it resolves through the loader's provider, which counts loads.
+        #[test]
+        fn test_shares_one_credentials_cache_across_clients() {
+            let loads = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&loads);
+            let builder = build_loader().credentials_provider(provide_credentials_fn(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { Ok(build_loader_credentials("AKIDLOADER")) }
+            }));
+
+            let requests = connect_and_list_catalogs(build_db_in_us_east_1(), builder);
+
+            let services: HashSet<&str> = services(&requests).into_iter().collect();
+            assert_that!(services, eq(&HashSet::from(["athena", "glue"])));
+            assert_that!(loads.load(Ordering::SeqCst), eq(1));
+        }
+
+        fn build_db_with_profile(profile: &str) -> AthenaDatabase {
+            let mut db = AthenaDatabase::default();
+            for (key, value) in [
+                ("athena.auth.type", "profile"),
+                ("athena.auth.profile.profile_name", profile),
+            ] {
+                db.set_option(
+                    OptionDatabase::Other(key.to_string()),
+                    OptionValue::String(value.to_string()),
+                )
+                .unwrap();
+            }
+            db
+        }
+
+        fn build_dev_profile_files() -> EnvConfigFiles {
+            EnvConfigFiles::builder()
+                .with_contents(
+                    EnvConfigFileKind::Config,
+                    "[profile dev]\nregion = eu-west-3\n",
+                )
+                .with_contents(
+                    EnvConfigFileKind::Credentials,
+                    "[dev]\naws_access_key_id = AKIDPROFILE\naws_secret_access_key = secret\n",
+                )
+                .build()
+        }
+
+        /// Connects with profile `dev` and returns the first Athena request.
+        fn first_request_with_the_dev_profile() -> HttpRequest {
+            let (http_client, rx) = capture_request(None);
+            let builder = build_loader().http_client(http_client);
+
+            let mut db = build_db_with_profile("dev");
+            db.profile_files = build_dev_profile_files();
+
+            let _ = db.create_connection(vec![], builder);
+
+            rx.expect_request()
+        }
+
+        fn authorization(request: &HttpRequest) -> String {
+            request
+                .headers()
+                .get("authorization")
+                .unwrap_or_default()
+                .to_string()
+        }
+
+        /// Connects in us-east-1 with `profile` and `profile_files`, and returns
+        /// the result and every request sent.
+        fn connect_with_profile(
+            profile: &str,
+            profile_files: EnvConfigFiles,
+        ) -> (Result<()>, Vec<SentRequest>) {
+            let (http_client, sent) = build_fake_aws();
+            let mut db = build_db_with_profile(profile);
+            db.profile_files = profile_files;
+            db.set_option(
+                OptionDatabase::Other("athena.aws.region".to_string()),
+                OptionValue::String("us-east-1".to_string()),
+            )
+            .unwrap();
+
+            let result = db
+                .create_connection(vec![], build_loader().http_client(http_client))
+                .map(|_| ());
+
+            (result, sent.lock().unwrap().clone())
+        }
+
+        // profile is the vehicle: an undefined profile fails when credentials are first resolved.
+        #[test]
+        fn test_fails_connect_when_the_auth_type_credentials_cannot_be_resolved() {
+            let (result, requests) = connect_with_profile("missing", build_dev_profile_files());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::Unauthenticated)),
+                    field!(
+                        Error.message,
+                        contains_substring("profile `missing` was not defined")
+                    )
+                ])
+            );
+            assert_that!(requests.len(), eq(0));
+        }
+
+        // profile is the vehicle: its configure_base selects the profile's region.
+        #[test]
+        fn test_applies_the_auth_type_settings_to_the_athena_client() {
+            let request = first_request_with_the_dev_profile();
+
+            assert_that!(
+                authorization(&request),
+                contains_substring("/eu-west-3/athena/aws4_request")
+            );
+        }
+    }
+
     mod connecting {
         use super::*;
         use tracing_test::traced_test;
+
+        // access_key is the vehicle: a profile option is invalid for it.
+        #[rstest]
+        fn test_fails_connect_before_any_request_when_auth_options_are_invalid(
+            mut configured_db: AthenaDatabase,
+        ) {
+            configured_db
+                .set_option(
+                    OptionDatabase::Other("athena.auth.profile.profile_name".to_string()),
+                    OptionValue::String("dev".to_string()),
+                )
+                .unwrap();
+            let (http_client, sent) = build_fake_aws();
+
+            let result = configured_db
+                .create_connection(vec![], build_loader().http_client(http_client))
+                .map(|_| ());
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, conflicts_with(PROFILE, "access_key"))
+                ])
+            );
+            assert_that!(sent.lock().unwrap().len(), eq(0));
+        }
 
         #[rstest]
         fn test_loads_the_work_group(mut configured_db: AthenaDatabase) {
