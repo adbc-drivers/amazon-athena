@@ -15,9 +15,7 @@
 use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
-use crate::results::{
-    GetQueryResults, ResultFetcher, read_update_count, reports_update_count, select_fetcher,
-};
+use crate::results::{GetQueryResults, ResultFetcher, is_update_count_statement, select_fetcher};
 use crate::sql_text::schema_only_statement;
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::Result;
@@ -308,12 +306,10 @@ impl Statement for AthenaStatement {
             &query,
             self.state.connection_configuration.reuse_results,
         )?;
-        if !reports_update_count(fetcher, result.substatement_type.as_deref()) {
+        if !is_update_count_statement(result.substatement_type.as_deref()) {
             return Ok(None);
         }
-        fetcher
-            .fetch(&self.state, &result.query_id, self.cancel_token.clone())
-            .and_then(read_update_count)
+        fetcher.update_count(&self.state, &result.query_id, self.cancel_token.clone())
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
@@ -815,6 +811,19 @@ mod tests {
     #[fixture]
     fn text_results_one_row() -> Rule {
         text_result("n", "integer", "1")
+    }
+
+    fn update_count_result(update_count: Option<i64>) -> Rule {
+        mock!(Client::get_query_results)
+            .match_requests(|request| request.max_results() == Some(1))
+            .sequence()
+            .output(move || {
+                GetQueryResultsOutput::builder()
+                    .set_update_count(update_count)
+                    .build()
+            })
+            .repeatedly()
+            .build()
     }
 
     fn text_result(name: &str, athena_type: &str, value: &str) -> Rule {
@@ -1414,27 +1423,52 @@ mod tests {
         #[rstest]
         #[case::athena_duckdb_customer_bucket(
             athena_duckdb(),
-            Some("s3://bucket/results/query-1.csv")
+            Some("s3://bucket/results/query-1.csv"),
+            Some(2)
         )]
-        #[case::engine_v3(engine_v3(), None)]
-        fn test_reports_no_row_count_when_getqueryresults_reads_the_result(
+        #[case::athena_duckdb_zero_rows(
+            athena_duckdb(),
+            Some("s3://bucket/results/query-1.csv"),
+            Some(0)
+        )]
+        #[case::engine_v3(engine_v3(), None, Some(2))]
+        #[case::engine_v3_without_a_count(engine_v3(), None, None)]
+        fn test_reports_the_update_count_getqueryresults_returns(
             #[case] engine: &'static EngineProfile,
             #[case] output_location: Option<&str>,
+            #[case] update_count: Option<i64>,
         ) -> Result<()> {
             let [start, poll] = query_succeeds_with(output_location, Some("INSERT"));
+            let page = update_count_result(update_count);
+            let stream = offline_stream_stub(vec![]);
+            let mut statement = statement(engine, &[&start, &poll, &page], &stream);
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&update_count)));
+            assert_that!(page.num_calls(), eq(1));
+            assert_that!(request_count(&stream), eq(0));
+            assert_that!(last_execution_mode(&statement), ok(eq("GetQueryResults")));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_reports_no_row_count_for_a_result_set_read_through_getqueryresults() -> Result<()> {
+            let [start, poll] =
+                query_succeeds_with(Some("s3://bucket/results/query-1.csv"), Some("SELECT"));
             let text = text_result("Count", "BIGINT", "2");
             let mut statement = statement(
-                engine,
+                athena_duckdb(),
                 &[&start, &poll, &text],
                 &offline_stream_stub(vec![]),
             );
-            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+            statement.set_sql_query("SELECT count(*) AS Count FROM t")?;
 
             let affected = statement.execute_update();
 
             assert_that!(affected, ok(eq(&None)));
             assert_that!(text.num_calls(), eq(0));
-            assert_that!(last_execution_mode(&statement), ok(eq("GetQueryResults")));
             Ok(())
         }
     }

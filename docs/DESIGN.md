@@ -209,7 +209,9 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 | Athena DuckDB, managed query results | Method C |
 | Athena DuckDB, customer-managed bucket | Method A |
 
-`GetQueryResultStream` is rejected on engine version 3. On the stream, when the query's substatement type is one the service lists as returning no result rows (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE_TABLE_AS_SELECT`, `UNLOAD`, `VACUUM_TABLE` and the rest of that list, the same list the Athena JDBC driver uses) and the result is one column named `Count`, `execute_update` reports its single `BIGINT` value; `execute` returns the `Count` row as the result. A `Count` result with more than one row fails with `INVALID_DATA`; a `Count` result with no rows reports no count, the ADBC meaning of an unknown count, where the JDBC driver's `executeUpdate` contract makes it report 0. A `SELECT` keeps its rows and reports no count. Through `GetQueryResults` the driver reports no count. `athena.statement.last_result_fetcher` reports the fetcher the last statement selected.
+`GetQueryResultStream` is rejected on engine version 3. `athena.statement.last_result_fetcher` reports the fetcher the last statement selected.
+
+`execute_update` reports a row count for update-count statements: those whose `GetQueryExecution` `SubstatementType` is in `NO_RESULTS_SUBSTATEMENT_TYPES` (`results/mod.rs`), the service's set of statements that return no result rows, which the Athena JDBC driver uses too. Method A reads `UpdateCount` from the first `GetQueryResults` page. Method C reads the one `BIGINT` `Count` row the stream returns; a `Count` result with no rows reports no count, and one with more than one row fails with `INVALID_DATA`. Every other statement reports no count, and `execute` returns the result as served.
 
 ---
 

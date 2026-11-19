@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::batch_reader::{AthenaBatchReader, fetch_result_set_schema};
+use crate::batch_reader::{AthenaBatchReader, fetch_result_set_schema, fetch_update_count};
 use crate::error::ErrorHelper;
 use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::Result;
@@ -41,6 +41,13 @@ pub(crate) trait ResultFetcher {
         query_id: &str,
         cancel_token: CancellationToken,
     ) -> Result<SchemaRef>;
+
+    fn update_count(
+        &self,
+        state: &AthenaState,
+        query_id: &str,
+        cancel_token: CancellationToken,
+    ) -> Result<Option<i64>>;
 }
 
 pub(crate) struct GetQueryResults;
@@ -76,6 +83,18 @@ impl ResultFetcher for GetQueryResults {
             .handle()
             .block_on(fetch_result_set_schema(&state.client, query_id))
     }
+
+    fn update_count(
+        &self,
+        state: &AthenaState,
+        query_id: &str,
+        _cancel_token: CancellationToken,
+    ) -> Result<Option<i64>> {
+        state
+            .rt
+            .handle()
+            .block_on(fetch_update_count(&state.client, query_id))
+    }
 }
 
 pub(crate) struct GetQueryResultStream;
@@ -105,6 +124,15 @@ impl ResultFetcher for GetQueryResultStream {
         cancel_token: CancellationToken,
     ) -> Result<SchemaRef> {
         stream::open_result_stream(state, query_id, cancel_token).map(|reader| reader.schema())
+    }
+
+    fn update_count(
+        &self,
+        state: &AthenaState,
+        query_id: &str,
+        cancel_token: CancellationToken,
+    ) -> Result<Option<i64>> {
+        read_update_count(stream::open_result_stream(state, query_id, cancel_token)?)
     }
 }
 
@@ -146,12 +174,8 @@ const NO_RESULTS_SUBSTATEMENT_TYPES: &[&str] = &[
     "HUDI_COMPACTION_PATH",
 ];
 
-pub(crate) fn reports_update_count(
-    fetcher: &dyn ResultFetcher,
-    substatement_type: Option<&str>,
-) -> bool {
-    fetcher.execution_mode() == ExecutionMode::GetQueryResultStream
-        && substatement_type.is_some_and(|kind| NO_RESULTS_SUBSTATEMENT_TYPES.contains(&kind))
+pub(crate) fn is_update_count_statement(substatement_type: Option<&str>) -> bool {
+    substatement_type.is_some_and(|kind| NO_RESULTS_SUBSTATEMENT_TYPES.contains(&kind))
 }
 
 fn has_count_column(schema: &Schema) -> bool {
@@ -160,7 +184,7 @@ fn has_count_column(schema: &Schema) -> bool {
         && schema.field(0).data_type() == &DataType::Int64
 }
 
-pub(crate) fn read_update_count(reader: impl RecordBatchReader) -> Result<Option<i64>> {
+fn read_update_count(reader: impl RecordBatchReader) -> Result<Option<i64>> {
     if !has_count_column(&reader.schema()) {
         return Ok(None);
     }

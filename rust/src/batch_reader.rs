@@ -419,11 +419,15 @@ pub(crate) async fn fetch_result_set_schema(client: &Client, query_id: &str) -> 
     Ok(column_info_to_schema(metadata.column_info()))
 }
 
-async fn fetch_result_set_metadata(
+pub(crate) async fn fetch_update_count(client: &Client, query_id: &str) -> Result<Option<i64>> {
+    Ok(fetch_first_page(client, query_id).await?.update_count())
+}
+
+async fn fetch_first_page(
     client: &Client,
     query_id: &str,
-) -> Result<aws_sdk_athena::types::ResultSetMetadata> {
-    let resp = client
+) -> Result<aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput> {
+    client
         .get_query_results()
         .query_execution_id(query_id)
         .max_results(1)
@@ -433,7 +437,14 @@ async fn fetch_result_set_metadata(
             ErrorHelper::from_aws(e)
                 .context("fetch query results")
                 .to_adbc()
-        })?;
+        })
+}
+
+async fn fetch_result_set_metadata(
+    client: &Client,
+    query_id: &str,
+) -> Result<aws_sdk_athena::types::ResultSetMetadata> {
+    let resp = fetch_first_page(client, query_id).await?;
     resp.result_set()
         .and_then(|rs| rs.result_set_metadata())
         .cloned()

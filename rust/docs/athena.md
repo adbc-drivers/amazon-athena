@@ -134,14 +134,14 @@ dbapi.connect(
   `GetQueryResultStream` is rejected on engine version 3. A stream the service
   refuses fails the statement; there is no fallback. On Athena DuckDB,
   `GetQueryResults` returns every column as a string and the stream returns
-  the engine's Arrow types. When the query's substatement type is one the
-  service lists as returning no result rows (`INSERT`, `UPDATE`, `DELETE`,
-  `MERGE`, `CREATE_TABLE_AS_SELECT`, `UNLOAD`, `VACUUM_TABLE` and the rest of
-  that list) and the stream is one column named `Count`, `execute_update`
-  reports its `BIGINT` value; `execute` returns the `Count` row as the result.
-  A `Count` result with more than one row fails with
-  `INVALID_DATA`; a `Count` result with no rows reports no
-  count. Through `GetQueryResults` the driver reports no count.
+  the engine's Arrow types.
+
+  `execute_update` reports a row count for update-count statements (the
+  `SubstatementType` values Athena lists as returning no result rows:
+  `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE_TABLE_AS_SELECT`, `COPY_TO`,
+  `COPY_FROM`, `UNLOAD`, `VACUUM_TABLE` and the rest of that set): from
+  `UpdateCount` through `GetQueryResults`, and from the single `Count` row the
+  stream returns. Other statements report no count.
 
   `GetQueryResults` tends to be very slow and is not recommended for more than
   a few thousand rows of data. It returns nested types as text.
