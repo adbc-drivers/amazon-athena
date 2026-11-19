@@ -211,7 +211,7 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 
 `GetQueryResultStream` is rejected on engine version 3. `athena.statement.last_result_fetcher` reports the fetcher the last statement selected.
 
-`execute_update` reports a row count for update-count statements: those whose `GetQueryExecution` `SubstatementType` is in `NO_RESULTS_SUBSTATEMENT_TYPES` (`results/mod.rs`), the service's set of statements that return no result rows, which the Athena JDBC driver uses too. Method A reads `UpdateCount` from the first `GetQueryResults` page. Method C reads the one `BIGINT` `Count` row the stream returns; a `Count` result with no rows reports no count, and one with more than one row fails with `INVALID_DATA`. Every other statement reports no count, and `execute` returns the result as served.
+`execute_update` reports a row count for update-count statements: those whose `GetQueryExecution` `SubstatementType` is in `NO_RESULTS_SUBSTATEMENT_TYPES` (`results/mod.rs`), the service's set of statements that return no result rows, which the Athena JDBC driver uses too. Method A reads `UpdateCount` from the first `GetQueryResults` page; a statement the service keeps no result for (`COPY` on a customer-managed bucket) reports no count. Method C reads the one `BIGINT` `Count` row the stream returns; a `Count` result with no rows reports no count, and one with more than one row fails with `INVALID_DATA`. Every other statement reports no count, and `execute` returns the result as served.
 
 ---
 

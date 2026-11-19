@@ -449,11 +449,13 @@ mod tests {
     use aws_credential_types::provider::{ProvideCredentials, future};
     use aws_sdk_athena::config::IdentityCache;
     use aws_sdk_athena::operation::get_query_execution::GetQueryExecutionOutput;
-    use aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput;
+    use aws_sdk_athena::operation::get_query_results::{
+        GetQueryResultsError, GetQueryResultsOutput,
+    };
     use aws_sdk_athena::operation::start_query_execution::{
         StartQueryExecutionError, StartQueryExecutionOutput,
     };
-    use aws_sdk_athena::types::error::InternalServerException;
+    use aws_sdk_athena::types::error::{InternalServerException, InvalidRequestException};
     use aws_sdk_athena::types::{
         ColumnInfo, Datum, QueryExecution, QueryExecutionState, QueryExecutionStatus,
         ResultConfiguration, ResultSet, ResultSetMetadata, Row,
@@ -1450,6 +1452,80 @@ mod tests {
             assert_that!(page.num_calls(), eq(1));
             assert_that!(request_count(&stream), eq(0));
             assert_that!(last_execution_mode(&statement), ok(eq("GetQueryResults")));
+            Ok(())
+        }
+
+        #[rstest]
+        fn test_reports_no_row_count_when_the_service_keeps_no_result() -> Result<()> {
+            let [start, poll] =
+                query_succeeds_with(Some("s3://bucket/results/query-1"), Some("COPY_TO"));
+            let refusal = mock!(Client::get_query_results).then_error(|| {
+                GetQueryResultsError::InvalidRequestException(
+                    InvalidRequestException::builder()
+                        .athena_error_code("RESULT_NOT_FOUND")
+                        .message("Could not find results")
+                        .meta(
+                            ErrorMetadata::builder()
+                                .code("InvalidRequestException")
+                                .message("Could not find results")
+                                .build(),
+                        )
+                        .build(),
+                )
+            });
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll, &refusal],
+                &offline_stream_stub(vec![]),
+            );
+            statement.set_sql_query("COPY (SELECT n FROM t) TO 's3://bucket/out.parquet'")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&None)));
+            assert_that!(refusal.num_calls(), eq(1));
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::another_code("INVALID_QUERY_ID", "Unknown query")]
+        #[case::a_result_whose_key_is_gone("RESULT_NOT_FOUND", "The specified key does not exist.")]
+        fn test_fails_when_getqueryresults_refuses_for_another_reason(
+            #[case] code: &'static str,
+            #[case] message: &'static str,
+        ) -> Result<()> {
+            let [start, poll] =
+                query_succeeds_with(Some("s3://bucket/results/query-1"), Some("INSERT"));
+            let refusal = mock!(Client::get_query_results).then_error(move || {
+                GetQueryResultsError::InvalidRequestException(
+                    InvalidRequestException::builder()
+                        .athena_error_code(code)
+                        .message(message)
+                        .meta(
+                            ErrorMetadata::builder()
+                                .code("InvalidRequestException")
+                                .message(message)
+                                .build(),
+                        )
+                        .build(),
+                )
+            });
+            let mut statement = statement(
+                athena_duckdb(),
+                &[&start, &poll, &refusal],
+                &offline_stream_stub(vec![]),
+            );
+            statement.set_sql_query("INSERT INTO t VALUES (1), (2)")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(
+                affected,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    displays_as(contains_substring("could not fetch query results"))
+                ])
+            );
             Ok(())
         }
 

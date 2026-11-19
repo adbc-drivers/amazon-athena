@@ -21,6 +21,9 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use aws_sdk_athena::Client;
+use aws_sdk_athena::config::http::HttpResponse;
+use aws_sdk_athena::error::SdkError;
+use aws_sdk_athena::operation::get_query_results::{GetQueryResultsError, GetQueryResultsOutput};
 use aws_sdk_athena::types::Datum;
 use driverbase::error::ErrorHelper as _;
 use std::collections::HashMap;
@@ -420,31 +423,48 @@ pub(crate) async fn fetch_result_set_schema(client: &Client, query_id: &str) -> 
 }
 
 pub(crate) async fn fetch_update_count(client: &Client, query_id: &str) -> Result<Option<i64>> {
-    Ok(fetch_first_page(client, query_id).await?.update_count())
+    match fetch_first_page(client, query_id).await {
+        Ok(page) => Ok(page.update_count()),
+        Err(e) => match e.as_service_error() {
+            Some(GetQueryResultsError::InvalidRequestException(refusal))
+                if refusal.athena_error_code() == Some("RESULT_NOT_FOUND")
+                    && refusal.message() == Some("Could not find results") =>
+            {
+                Ok(None)
+            }
+            _ => Err(query_results_error(e)),
+        },
+    }
 }
 
 async fn fetch_first_page(
     client: &Client,
     query_id: &str,
-) -> Result<aws_sdk_athena::operation::get_query_results::GetQueryResultsOutput> {
+) -> std::result::Result<GetQueryResultsOutput, Box<SdkError<GetQueryResultsError, HttpResponse>>> {
     client
         .get_query_results()
         .query_execution_id(query_id)
         .max_results(1)
         .send()
         .await
-        .map_err(|e| {
-            ErrorHelper::from_aws(e)
-                .context("fetch query results")
-                .to_adbc()
-        })
+        .map_err(Box::new)
+}
+
+fn query_results_error(
+    e: Box<SdkError<GetQueryResultsError, HttpResponse>>,
+) -> adbc_core::error::Error {
+    ErrorHelper::from_aws(*e)
+        .context("fetch query results")
+        .to_adbc()
 }
 
 async fn fetch_result_set_metadata(
     client: &Client,
     query_id: &str,
 ) -> Result<aws_sdk_athena::types::ResultSetMetadata> {
-    let resp = fetch_first_page(client, query_id).await?;
+    let resp = fetch_first_page(client, query_id)
+        .await
+        .map_err(query_results_error)?;
     resp.result_set()
         .and_then(|rs| rs.result_set_metadata())
         .cloned()

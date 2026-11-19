@@ -141,7 +141,8 @@ dbapi.connect(
   `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE_TABLE_AS_SELECT`, `COPY_TO`,
   `COPY_FROM`, `UNLOAD`, `VACUUM_TABLE` and the rest of that set): from
   `UpdateCount` through `GetQueryResults`, and from the single `Count` row the
-  stream returns. Other statements report no count.
+  stream returns. Other statements, and a statement the service keeps no
+  result for (`COPY` on a customer-managed bucket), report no count.
 
   `GetQueryResults` tends to be very slow and is not recommended for more than
   a few thousand rows of data. It returns nested types as text.
