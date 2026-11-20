@@ -20,20 +20,3 @@ mod tokenizer;
 pub(crate) use execution_parameters::{null_literals, render_rows};
 pub(crate) use lexer::LexingRules;
 pub(crate) use text::{placeholder_count, schema_only_statement};
-
-#[cfg(test)]
-mod test_support {
-    use super::lexer::LexingRules;
-
-    pub(super) const TRINO: LexingRules = LexingRules {
-        nested_block_comments: false,
-        escape_strings: false,
-        dollar_quoted_strings: false,
-    };
-
-    pub(super) const DUCKDB: LexingRules = LexingRules {
-        nested_block_comments: true,
-        escape_strings: true,
-        dollar_quoted_strings: true,
-    };
-}

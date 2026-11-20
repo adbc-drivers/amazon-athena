@@ -151,18 +151,6 @@ mod tests {
             assert_that!(TrinoDialect.schema_only_query(body), eq(expected));
         }
 
-        #[test]
-        fn test_lexes_without_nested_comments_escape_strings_or_dollar_strings() {
-            assert_that!(
-                TrinoDialect.lexing_rules(),
-                eq(LexingRules {
-                    nested_block_comments: false,
-                    escape_strings: false,
-                    dollar_quoted_strings: false,
-                })
-            );
-        }
-
         #[rstest]
         #[case(&[0x01, 0x02, 0xff], "X'0102ff'")]
         #[case(&[], "X''")]
@@ -201,18 +189,6 @@ mod tests {
 
     mod duck_db_dialect {
         use super::*;
-
-        #[test]
-        fn test_lexes_nested_comments_escape_strings_and_dollar_strings() {
-            assert_that!(
-                DuckDbDialect.lexing_rules(),
-                eq(LexingRules {
-                    nested_block_comments: true,
-                    escape_strings: true,
-                    dollar_quoted_strings: true,
-                })
-            );
-        }
 
         #[rstest]
         #[case(&[0x01, 0x02, 0xff], "BLOB '\\x01\\x02\\xff'")]

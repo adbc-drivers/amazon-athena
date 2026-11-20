@@ -103,8 +103,8 @@ pub(crate) fn schema_only_statement(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{DUCKDB, TRINO};
     use super::*;
+    use crate::engine::{DuckDbDialect, TrinoDialect};
     use adbc_core::error::Error;
     use adbc_core::error::Status;
     use googletest::prelude::*;
@@ -146,17 +146,17 @@ mod tests {
         #[case("-- ?\rSELECT ?", 1)]
         #[case("SELECT 'it''s ?', ?", 1)]
         fn test_counts_bare_question_marks(#[case] sql: &str, #[case] expected: usize) {
-            let actual = placeholder_count(sql, TRINO);
+            let actual = placeholder_count(sql, TrinoDialect.lexing_rules());
 
             assert_that!(actual, ok(eq(&expected)));
         }
 
         #[rstest]
-        #[case("/* a /* ? */ ? */", DUCKDB, 0)]
-        #[case("/* a /* ? */ ? */", TRINO, 1)]
-        #[case("SELECT E'\\'?'", DUCKDB, 0)]
-        #[case("SELECT $$?$$", DUCKDB, 0)]
-        #[case("SELECT $$?$$", TRINO, 1)]
+        #[case("/* a /* ? */ ? */", DuckDbDialect.lexing_rules(), 0)]
+        #[case("/* a /* ? */ ? */", TrinoDialect.lexing_rules(), 1)]
+        #[case("SELECT E'\\'?'", DuckDbDialect.lexing_rules(), 0)]
+        #[case("SELECT $$?$$", DuckDbDialect.lexing_rules(), 0)]
+        #[case("SELECT $$?$$", TrinoDialect.lexing_rules(), 1)]
         fn test_applies_the_dialect_lexing_rules(
             #[case] sql: &str,
             #[case] rules: LexingRules,
@@ -173,8 +173,9 @@ mod tests {
         #[case("SELECT /* ?", "unterminated block comment at offset 7")]
         #[case("é /* ?", "unterminated block comment at offset 2")]
         #[case("é'", "unterminated string literal at offset 1")]
+        #[case("SELECT E'\\'?'", "unterminated string literal at offset 12")]
         fn test_rejects_an_unterminated_token(#[case] sql: &str, #[case] message: &str) {
-            let actual = placeholder_count(sql, TRINO);
+            let actual = placeholder_count(sql, TrinoDialect.lexing_rules());
 
             assert_that!(
                 actual,

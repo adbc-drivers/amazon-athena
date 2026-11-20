@@ -254,7 +254,6 @@ impl<'a> Tokens<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{DUCKDB, TRINO};
     use super::*;
     use googletest::prelude::*;
     use rstest::rstest;
@@ -272,7 +271,7 @@ mod tests {
         fn test_splits_sql_into_words_strings_identifiers_comments_and_placeholders() {
             let actual = texts(
                 "SELECT 'it''s', \"q\"\"i\" -- c\n/* b */ 12 FROM t WHERE a = ?",
-                TRINO,
+                LexingRules::default(),
             );
 
             assert_that!(
@@ -310,14 +309,21 @@ mod tests {
         #[case("-- c\r\nSELECT", "-- c\r\n")]
         #[case("-- c", "-- c")]
         fn test_ends_a_line_comment_at_the_line_break(#[case] sql: &str, #[case] comment: &str) {
-            let actual = texts(sql, TRINO);
+            let actual = texts(sql, LexingRules::default());
 
             assert_that!(actual.first(), some(eq(&(TokenKind::LineComment, comment))));
         }
 
         #[test]
         fn test_nests_block_comments_on_duckdb() {
-            let actual = texts("/* a /* b */ c */", DUCKDB);
+            let actual = texts(
+                "/* a /* b */ c */",
+                LexingRules {
+                    nested_block_comments: true,
+                    escape_strings: true,
+                    dollar_quoted_strings: true,
+                },
+            );
 
             assert_that!(
                 actual,
@@ -327,7 +333,7 @@ mod tests {
 
         #[test]
         fn test_does_not_nest_block_comments_on_trino() {
-            let actual = texts("/* a /* b */ c */", TRINO);
+            let actual = texts("/* a /* b */ c */", LexingRules::default());
 
             assert_that!(
                 actual.first(),
@@ -339,14 +345,21 @@ mod tests {
         #[case("E'it\\'s'")]
         #[case("e'a''b'")]
         fn test_reads_an_escape_string_on_duckdb(#[case] sql: &str) {
-            let actual = texts(sql, DUCKDB);
+            let actual = texts(
+                sql,
+                LexingRules {
+                    nested_block_comments: true,
+                    escape_strings: true,
+                    dollar_quoted_strings: true,
+                },
+            );
 
             assert_that!(actual, elements_are![eq(&(TokenKind::String, sql))]);
         }
 
         #[test]
         fn test_reads_the_e_prefix_as_a_word_on_trino() {
-            let actual = texts("E'a'", TRINO);
+            let actual = texts("E'a'", LexingRules::default());
 
             assert_that!(
                 actual,
@@ -360,14 +373,28 @@ mod tests {
         #[case("$t_1$'$t_1$")]
         #[case("$é$ ? $é$")]
         fn test_reads_a_dollar_quoted_string_on_duckdb(#[case] sql: &str) {
-            let actual = texts(sql, DUCKDB);
+            let actual = texts(
+                sql,
+                LexingRules {
+                    nested_block_comments: true,
+                    escape_strings: true,
+                    dollar_quoted_strings: true,
+                },
+            );
 
             assert_that!(actual, elements_are![eq(&(TokenKind::String, sql))]);
         }
 
         #[test]
         fn test_keeps_a_dollar_sign_inside_a_word_on_duckdb() {
-            let actual = texts("a$b$ ?", DUCKDB);
+            let actual = texts(
+                "a$b$ ?",
+                LexingRules {
+                    nested_block_comments: true,
+                    escape_strings: true,
+                    dollar_quoted_strings: true,
+                },
+            );
 
             assert_that!(
                 actual,
@@ -383,7 +410,7 @@ mod tests {
         #[case("`a?b`")]
         #[case("`a``b`")]
         fn test_reads_a_backtick_quoted_identifier(#[case] sql: &str) {
-            let actual = texts(sql, TRINO);
+            let actual = texts(sql, LexingRules::default());
 
             assert_that!(
                 actual,
@@ -409,14 +436,21 @@ mod tests {
             #[case] sql: &str,
             #[case] kind: TokenKind,
         ) {
-            let actual = texts(sql, TRINO);
+            let actual = texts(sql, LexingRules::default());
 
             assert_that!(actual, elements_are![eq(&(kind, sql))]);
         }
 
         #[test]
         fn test_reads_a_cast_operator_as_one_token() {
-            let actual = texts("x::INT", DUCKDB);
+            let actual = texts(
+                "x::INT",
+                LexingRules {
+                    nested_block_comments: true,
+                    escape_strings: true,
+                    dollar_quoted_strings: true,
+                },
+            );
 
             assert_that!(
                 actual,
@@ -429,10 +463,10 @@ mod tests {
         }
 
         #[rstest]
-        #[case("$1", DUCKDB)]
-        #[case("$1$ x $1$", DUCKDB)]
-        #[case("$$ x $$", TRINO)]
-        #[case("$a", TRINO)]
+        #[case("$1", LexingRules { nested_block_comments: true, escape_strings: true, dollar_quoted_strings: true })]
+        #[case("$1$ x $1$", LexingRules { nested_block_comments: true, escape_strings: true, dollar_quoted_strings: true })]
+        #[case("$$ x $$", LexingRules::default())]
+        #[case("$a", LexingRules::default())]
         fn test_reads_a_dollar_sign_as_punctuation_otherwise(
             #[case] sql: &str,
             #[case] rules: LexingRules,
@@ -450,7 +484,15 @@ mod tests {
         #[case("/* abc", TokenKind::BlockComment)]
         #[case("/* a /* b */", TokenKind::BlockComment)]
         fn test_marks_an_open_token_as_unterminated(#[case] sql: &str, #[case] kind: TokenKind) {
-            let actual: Vec<Token> = tokens(sql, DUCKDB).collect();
+            let actual: Vec<Token> = tokens(
+                sql,
+                LexingRules {
+                    nested_block_comments: true,
+                    escape_strings: true,
+                    dollar_quoted_strings: true,
+                },
+            )
+            .collect();
 
             assert_that!(
                 actual,
@@ -463,8 +505,8 @@ mod tests {
         }
 
         #[rstest]
-        #[case("E'a\\", DUCKDB)]
-        #[case("$$ a $", DUCKDB)]
+        #[case("E'a\\", LexingRules { nested_block_comments: true, escape_strings: true, dollar_quoted_strings: true })]
+        #[case("$$ a $", LexingRules { nested_block_comments: true, escape_strings: true, dollar_quoted_strings: true })]
         fn test_marks_an_open_duckdb_string_as_unterminated(
             #[case] sql: &str,
             #[case] rules: LexingRules,
