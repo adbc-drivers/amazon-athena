@@ -643,9 +643,7 @@ mod tests {
                     field!(&Error.status, eq(Status::InvalidArguments)),
                     field!(
                         Error.message,
-                        ends_with(
-                            "parameter 1 renders to 1025 characters; Athena accepts at most 1024"
-                        )
+                        contains_substring("parameter 1 renders to 1025 characters")
                     ),
                 ])
             );

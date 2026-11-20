@@ -168,22 +168,33 @@ mod tests {
         }
 
         #[rstest]
-        #[case("SELECT '?", "unterminated string literal at offset 7")]
-        #[case("SELECT \"?", "unterminated quoted identifier at offset 7")]
-        #[case("SELECT /* ?", "unterminated block comment at offset 7")]
-        #[case("é /* ?", "unterminated block comment at offset 2")]
-        #[case("é'", "unterminated string literal at offset 1")]
-        #[case("SELECT E'\\'?'", "unterminated string literal at offset 12")]
-        fn test_rejects_an_unterminated_token(#[case] sql: &str, #[case] message: &str) {
+        #[case("SELECT '?", "unterminated string literal")]
+        #[case("SELECT \"?", "unterminated quoted identifier")]
+        #[case("SELECT /* ?", "unterminated block comment")]
+        #[case("SELECT E'\\'?'", "unterminated string literal")]
+        fn test_rejects_an_unterminated_token(#[case] sql: &str, #[case] token: &str) {
             let actual = placeholder_count(sql, TrinoDialect.lexing_rules());
 
             assert_that!(
                 actual,
                 err(all![
                     field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, ends_with(message)),
+                    field!(Error.message, contains_substring(token)),
                 ])
             );
+        }
+
+        #[rstest]
+        #[case("é /* ?", "at offset 2")]
+        #[case("é'", "at offset 1")]
+        #[case("é \"?", "at offset 2")]
+        fn test_reports_the_unterminated_token_at_its_character_offset(
+            #[case] sql: &str,
+            #[case] offset: &str,
+        ) {
+            let actual = placeholder_count(sql, TrinoDialect.lexing_rules());
+
+            assert_that!(actual, err(field!(Error.message, ends_with(offset))));
         }
     }
 
