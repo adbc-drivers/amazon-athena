@@ -215,6 +215,11 @@ dbapi.connect(
   AWS session token, for short-lived credentials. Used when `athena.auth.type`
   is `access_key`.
 
+## Bound Parameters
+
+Set the SQL, bind an Arrow batch or stream with one column per `?`, then
+`execute` or `execute_update`. Each bound row runs as its own Athena query.
+
 ## Compatibility
 
 {{ compatibility_info|safe }}
