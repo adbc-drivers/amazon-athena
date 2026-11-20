@@ -1226,22 +1226,26 @@ mod tests {
         statement
     }
 
+    fn driver_error(e: ArrowError) -> Error {
+        match e {
+            ArrowError::ExternalError(source) => match source.downcast::<Error>() {
+                Ok(driver) => *driver,
+                Err(source) => ErrorHelper::internal(driverbase::location!())
+                    .message(source.to_string())
+                    .to_adbc(),
+            },
+            other => ErrorHelper::internal(driverbase::location!())
+                .message(other.to_string())
+                .to_adbc(),
+        }
+    }
+
     fn row_count(statement: &mut AthenaStatement) -> Result<usize> {
         let reader = statement.execute()?;
         reader
             .map(|b| b.map(|b| b.num_rows()))
             .sum::<std::result::Result<usize, ArrowError>>()
-            .map_err(|e| match e {
-                ArrowError::ExternalError(source) => match source.downcast::<Error>() {
-                    Ok(driver) => *driver,
-                    Err(source) => ErrorHelper::internal(driverbase::location!())
-                        .message(source.to_string())
-                        .to_adbc(),
-                },
-                other => ErrorHelper::internal(driverbase::location!())
-                    .message(other.to_string())
-                    .to_adbc(),
-            })
+            .map_err(driver_error)
     }
 
     fn last_execution_mode(statement: &AthenaStatement) -> Result<String> {
@@ -2224,13 +2228,15 @@ mod tests {
 
                 let mut reader = statement.execute()?;
                 let first_row = reader.next().map(|batch| batch.map(|b| b.num_rows()));
-                let failure = reader.next().map(|batch| batch.map(|_| ()));
+                let failure = reader
+                    .next()
+                    .map(|batch| batch.map(|_| ()).map_err(driver_error));
                 let after = reader.next().map(|batch| batch.map(|_| ()));
 
                 assert_that!(first_row, some(ok(eq(&1))));
                 assert_that!(
                     failure,
-                    some(err(displays_as(contains_substring("bad parameter"))))
+                    some(err(field!(&Error.status, eq(Status::InvalidArguments))))
                 );
                 assert_that!(after, none());
                 assert_that!(start.num_calls(), eq(2));
