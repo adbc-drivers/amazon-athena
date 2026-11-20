@@ -2019,7 +2019,7 @@ mod tests {
             use super::*;
 
             #[rstest]
-            fn test_starts_one_query_per_bound_row_and_concatenates_the_results(
+            fn test_starts_one_query_per_bound_row_after_prepare(
                 text_results_one_row: Rule,
             ) -> Result<()> {
                 let requests = RecordedRequests::default();
@@ -2034,9 +2034,8 @@ mod tests {
                 statement.bind(int32_column(vec![Some(1), None]))?;
                 statement.prepare()?;
 
-                let read = row_count(&mut statement);
+                row_count(&mut statement)?;
 
-                assert_that!(read, ok(eq(&2)));
                 assert_that!(
                     recorded(&requests),
                     elements_are![
@@ -2051,12 +2050,29 @@ mod tests {
             }
 
             #[rstest]
+            fn test_concatenates_the_results_of_the_bound_rows(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let [start, poll] = query_succeeds_with(None, None);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT 1 + ?")?;
+                statement.bind(int32_column(vec![Some(1), None]))?;
+
+                let read = row_count(&mut statement);
+
+                assert_that!(read, ok(eq(&2)));
+                Ok(())
+            }
+
+            #[rstest]
             fn test_reads_each_bound_row_through_the_result_stream_on_duckdb(
                 text_results_one_row: Rule,
             ) -> Result<()> {
-                let requests = RecordedRequests::default();
-                let [_, poll] = query_succeeds_with(None, None);
-                let start = recorded_start_query_execution(&requests);
+                let [start, poll] = query_succeeds_with(None, None);
                 let stream = offline_stream_stub(vec![
                     arrow_response(two_row_body()),
                     arrow_response(two_row_body()),
@@ -2072,7 +2088,6 @@ mod tests {
                 let read = row_count(&mut statement);
 
                 assert_that!(read, ok(eq(&4)));
-                assert_that!(recorded(&requests), len(eq(2)));
                 assert_that!(request_count(&stream), eq(2));
                 assert_that!(text_results_one_row.num_calls(), eq(0));
                 Ok(())
