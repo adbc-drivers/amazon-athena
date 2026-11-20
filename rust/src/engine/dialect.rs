@@ -20,7 +20,6 @@ pub(crate) trait SqlDialect: Sync {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
-    #[allow(dead_code)]
     fn quote_string(&self, value: &str) -> String {
         format!("'{}'", value.replace('\'', "''"))
     }
@@ -34,11 +33,11 @@ pub(crate) trait SqlDialect: Sync {
     }
 }
 
-pub(super) struct TrinoDialect;
+pub(crate) struct TrinoDialect;
 
 impl SqlDialect for TrinoDialect {}
 
-pub(super) struct DuckDbDialect;
+pub(crate) struct DuckDbDialect;
 
 impl SqlDialect for DuckDbDialect {
     fn lexing_rules(&self) -> LexingRules {
