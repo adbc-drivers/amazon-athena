@@ -415,12 +415,19 @@ mod tests {
         #[test]
         fn test_uses_the_dialect_names_on_duckdb() {
             let schema = Schema::new(vec![
-                Field::new("c", DataType::Binary, true),
+                Field::new("a", DataType::Binary, true),
+                Field::new("b", DataType::LargeBinary, true),
+                Field::new("c", DataType::BinaryView, true),
+                Field::new("d", DataType::FixedSizeBinary(4), true),
+                Field::new("e", DataType::Time32(TimeUnit::Millisecond), true),
+                Field::new("f", DataType::Time64(TimeUnit::Nanosecond), true),
+                Field::new("g", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
                 Field::new(
-                    "d",
+                    "h",
                     DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
                     true,
                 ),
+                Field::new("i", DataType::Int32, true),
             ]);
 
             let actual = null_literals(duckdb(), &schema);
@@ -429,7 +436,14 @@ mod tests {
                 actual,
                 eq(&vec![
                     "CAST(NULL AS BLOB)".to_string(),
-                    "CAST(NULL AS TIMESTAMPTZ)".to_string()
+                    "CAST(NULL AS BLOB)".to_string(),
+                    "CAST(NULL AS BLOB)".to_string(),
+                    "CAST(NULL AS BLOB)".to_string(),
+                    "CAST(NULL AS TIME)".to_string(),
+                    "CAST(NULL AS TIME)".to_string(),
+                    "CAST(NULL AS TIMESTAMP)".to_string(),
+                    "CAST(NULL AS TIMESTAMPTZ)".to_string(),
+                    "CAST(NULL AS INTEGER)".to_string(),
                 ])
             );
         }

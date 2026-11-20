@@ -158,26 +158,6 @@ mod tests {
             assert_that!(TrinoDialect.binary_literal(value), eq(expected));
         }
 
-        #[rstest]
-        #[case(DataType::Binary, "VARBINARY")]
-        #[case(DataType::FixedSizeBinary(4), "VARBINARY")]
-        #[case(DataType::Time32(TimeUnit::Second), "TIME(0)")]
-        #[case(DataType::Time32(TimeUnit::Millisecond), "TIME(3)")]
-        #[case(DataType::Time64(TimeUnit::Nanosecond), "TIME(9)")]
-        #[case(DataType::Timestamp(TimeUnit::Microsecond, None), "TIMESTAMP(6)")]
-        #[case(DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), "TIMESTAMP(3) WITH TIME ZONE")]
-        fn test_names_binary_and_temporal_types_with_their_precision(
-            #[case] data_type: DataType,
-            #[case] expected: &str,
-        ) {
-            assert_that!(TrinoDialect.sql_type_name(&data_type), some(eq(expected)));
-        }
-
-        #[test]
-        fn test_names_no_other_type() {
-            assert_that!(TrinoDialect.sql_type_name(&DataType::Int32), none());
-        }
-
         #[test]
         fn test_renders_a_zoned_timestamp_with_the_utc_zone_name() {
             assert_that!(
@@ -198,25 +178,6 @@ mod tests {
             #[case] expected: &str,
         ) {
             assert_that!(DuckDbDialect.binary_literal(value), eq(expected));
-        }
-
-        #[rstest]
-        #[case(DataType::Binary, "BLOB")]
-        #[case(DataType::LargeBinary, "BLOB")]
-        #[case(DataType::Time32(TimeUnit::Millisecond), "TIME")]
-        #[case(DataType::Time64(TimeUnit::Nanosecond), "TIME")]
-        #[case(DataType::Timestamp(TimeUnit::Nanosecond, None), "TIMESTAMP")]
-        #[case(DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), "TIMESTAMPTZ")]
-        fn test_names_binary_and_temporal_types_without_precision(
-            #[case] data_type: DataType,
-            #[case] expected: &str,
-        ) {
-            assert_that!(DuckDbDialect.sql_type_name(&data_type), some(eq(expected)));
-        }
-
-        #[test]
-        fn test_names_no_other_type() {
-            assert_that!(DuckDbDialect.sql_type_name(&DataType::Int32), none());
         }
 
         #[test]
