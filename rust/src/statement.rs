@@ -111,6 +111,13 @@ async fn submit_and_wait(
         start_query = start_query.result_reuse_configuration(reuse_config);
     }
 
+    if cancel_token.is_cancelled() {
+        return Err(ErrorHelper::cancelled()
+            .context("start query execution")
+            .message("cancelled")
+            .to_adbc());
+    }
+
     let start_resp = start_query.send().await.map_err(|e| {
         ErrorHelper::from_aws(e)
             .context("start query execution")
@@ -129,6 +136,17 @@ async fn submit_and_wait(
 
     if let Ok(mut guard) = current_query_id.lock() {
         *guard = Some(query_id.clone());
+    }
+    if cancel_token.is_cancelled() {
+        let _ = client
+            .stop_query_execution()
+            .query_execution_id(&query_id)
+            .send()
+            .await;
+        return Err(ErrorHelper::cancelled()
+            .context("start query execution")
+            .message("cancelled")
+            .to_adbc());
     }
     span.record("query_id", &query_id);
     tracing::debug!(
