@@ -83,7 +83,7 @@ class AthenaQuirks(model.DriverQuirks):
         if context == "TestStatement.sample_table":
             return (
                 "CREATE EXTERNAL TABLE `sample_table` (id INT, value VARCHAR(100)) "
-                f"LOCATION '{_athena_tables()}/sample_table/'"
+                f"LOCATION '{_athena_tables()}/sample_table_{uuid.uuid4().hex}/'"
             )
         if context == "TestConnection.test_get_table_schema_schema":
             # The base query is a Trino DML `CREATE TABLE "myschema"."..." (...)`,
