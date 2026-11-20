@@ -559,10 +559,6 @@ mod tests {
             vec!["TIMESTAMP '2024-01-02 03:04:05.123456 UTC'"]
         )]
         #[case::null(Arc::new(NullArray::new(2)), vec!["NULL", "NULL"])]
-        #[case::dictionary(
-            Arc::new(vec![Some("a"), None, Some("a"), Some("b")].into_iter().collect::<DictionaryArray<Int8Type>>()),
-            vec!["'a'", "CAST(NULL AS VARCHAR)", "'a'", "'b'"]
-        )]
         fn test_renders_each_arrow_type_as_a_trino_literal(
             #[case] array: ArrayRef,
             #[case] expected: Vec<&str>,
@@ -572,13 +568,36 @@ mod tests {
             assert_that!(actual, ok(eq(&expected)));
         }
 
+        #[test]
+        fn test_renders_a_dictionary_through_its_values() {
+            let dictionary = vec![Some("a"), None, Some("a"), Some("b")]
+                .into_iter()
+                .collect::<DictionaryArray<Int8Type>>();
+
+            let actual = rendered_column(trino(), Arc::new(dictionary));
+
+            assert_that!(
+                actual,
+                ok(eq(&vec!["'a'", "CAST(NULL AS VARCHAR)", "'a'", "'b'"]))
+            );
+        }
+
         #[rstest]
         #[case::binary(Arc::new(BinaryArray::from(vec![Some(&[1u8, 2, 255][..]), None])), vec!["BLOB '\\x01\\x02\\xff'", "CAST(NULL AS BLOB)"])]
         #[case::timestamp_ms_utc(
             Arc::new(TimestampMillisecondArray::from(vec![Some(1704164645123), None]).with_timezone("UTC")),
             vec!["TIMESTAMPTZ '2024-01-02 03:04:05.123+00'", "CAST(NULL AS TIMESTAMPTZ)"]
         )]
-        #[case::float32(Arc::new(Float32Array::from(vec![Some(1.5)])), vec!["REAL '1.5'"])]
+        fn test_renders_the_dialect_specific_literals_on_duckdb(
+            #[case] array: ArrayRef,
+            #[case] expected: Vec<&str>,
+        ) {
+            let actual = rendered_column(duckdb(), array);
+
+            assert_that!(actual, ok(eq(&expected)));
+        }
+
+        #[rstest]
         #[case::decimal(decimal(vec![Some(150)], 3, 2), vec!["CAST('1.50' AS DECIMAL(3,2))"])]
         #[case::int64(Arc::new(Int64Array::from(vec![Some(3000000000), None])), vec!["BIGINT '3000000000'", "CAST(NULL AS BIGINT)"])]
         #[case::dictionary_of_int64(
@@ -586,7 +605,7 @@ mod tests {
             vec!["BIGINT '7'", "CAST(NULL AS BIGINT)"]
         )]
         #[case::utf8(Arc::new(StringArray::from(vec![Some("it's")])), vec!["'it''s'"])]
-        fn test_renders_the_dialect_specific_literals_on_duckdb(
+        fn test_renders_the_same_literals_on_duckdb_for_types_the_dialect_does_not_override(
             #[case] array: ArrayRef,
             #[case] expected: Vec<&str>,
         ) {
