@@ -139,9 +139,9 @@ In the validation framework (`athena.py`), `quote_one_identifier` returns
 double-quotes (for DML), while `drop_table` is overridden to use backticks
 (for DDL). Do not "fix" this apparent inconsistency — it is intentional.
 
-Athena DuckDB has the same SQL parser for all queries. This uses DuckDB syntax
-and only **double-quotes** to quote identifiers. Using backticks in Athena
-DuckDB causes queries to fail.
+The DuckDB engine has the same SQL parser for all queries. This uses DuckDB
+syntax and only **double-quotes** to quote identifiers. Using backticks on the
+DuckDB engine causes queries to fail.
 
 ---
 

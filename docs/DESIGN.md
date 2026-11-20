@@ -180,7 +180,7 @@ Athena query execution is **asynchronous**:
 
 There are two result retrieval strategies.
 
-#### Method A: `GetQueryResults` API (default on engine version 3 and for Athena DuckDB results in a customer-managed bucket)
+#### Method A: `GetQueryResults` API (default on engine version 3 and for DuckDB results in a customer-managed bucket)
 
 [API Reference](https://docs.aws.amazon.com/athena/latest/APIReference/API_GetQueryResults.html)
 
@@ -190,11 +190,11 @@ Results are stored as a CSV file in S3 and then paged back through the `GetQuery
 - Does **not** require any user-managed S3 staging bucket
 - Schema is available via `ResultSetMetadata` → `ColumnInfo` (includes type name, precision, scale, nullable)
 
-**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration. On Athena DuckDB this path maps every column to `Utf8`.
+**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration. On DuckDB this path maps every column to `Utf8`.
 
-#### Method C: `GetQueryResultStream` (Athena DuckDB, the `auto` default)
+#### Method C: `GetQueryResultStream` (DuckDB, the `auto` default)
 
-On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `GetQueryResultStream`. It uses the Athena client's endpoint, credentials and retry settings.
+On DuckDB a finished query's result is one Arrow IPC stream, served by `GetQueryResultStream`. It uses the Athena client's endpoint, credentials and retry settings.
 
 - Available for managed query results only; needs `athena:GetQueryResultStream`. Engine version 3 is never asked.
 - No fallback: a refused stream fails the statement.
@@ -207,8 +207,8 @@ On Athena DuckDB a finished query's result is one Arrow IPC stream, served by `G
 | Engine and result storage | `auto` |
 |---|---|
 | Athena engine version 3 | Method A |
-| Athena DuckDB, managed query results | Method C |
-| Athena DuckDB, customer-managed bucket | Method A |
+| DuckDB, managed query results | Method C |
+| DuckDB, customer-managed bucket | Method A |
 
 `GetQueryResultStream` is rejected on engine version 3. `athena.statement.last_result_fetcher` reports the fetcher the last statement selected.
 
@@ -306,7 +306,7 @@ Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names f
 
 ### Complex Types
 
-`GetQueryResults` returns **complex types (`ARRAY`, `MAP`, `STRUCT`) as text** in the `VarCharValue` field, in the engine's own rendering (on engine version 3 for example `[1, 2]`, `{k=1}`, `{i=1, s=x}`). The driver passes them through as `Utf8` with `ATHENA:type` set to `ARRAY`, `MAP` or `ROW`; it does not build nested Arrow arrays. On Athena DuckDB, `GetQueryResultStream` forwards the engine's Arrow types instead.
+`GetQueryResults` returns **complex types (`ARRAY`, `MAP`, `STRUCT`) as text** in the `VarCharValue` field, in the engine's own rendering (on engine version 3 for example `[1, 2]`, `{k=1}`, `{i=1, s=x}`). The driver passes them through as `Utf8` with `ATHENA:type` set to `ARRAY`, `MAP` or `ROW`; it does not build nested Arrow arrays. On DuckDB, `GetQueryResultStream` forwards the engine's Arrow types instead.
 
 ## 6. Other ADBC Features
 

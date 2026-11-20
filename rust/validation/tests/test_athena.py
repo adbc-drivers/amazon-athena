@@ -181,13 +181,13 @@ def test_execution_mode_default(
 def test_execution_mode_stream_accepted_on_athena_duckdb(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """GetQueryResultStream is accepted on the Athena DuckDB engine."""
+    """GetQueryResultStream is accepted on the DuckDB engine."""
     option = "athena.statement.result_fetcher"
     with adbc_driver_manager.dbapi.connect(
         driver=driver_path, db_kwargs=db_kwargs, autocommit=True
     ) as conn:
         if conn.adbc_get_info()["vendor_version"] == "Athena engine version 3":
-            pytest.skip("the stream mode exists only on the Athena DuckDB engine")
+            pytest.skip("the stream mode exists only on the DuckDB engine")
         conn.adbc_connection.set_options(**{option: "GetQueryResultStream"})
         assert conn.adbc_connection.get_option(option) == "GetQueryResultStream"
 
@@ -203,7 +203,7 @@ def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
         driver=driver_path, db_kwargs=db_kwargs, autocommit=True
     ) as conn:
         if conn.adbc_get_info()["vendor_version"] == "Athena engine version 3":
-            pytest.skip("the stream mode exists only on the Athena DuckDB engine")
+            pytest.skip("the stream mode exists only on the DuckDB engine")
         with conn.cursor() as cur:
             cur.execute("SELECT 1 AS n")
             assert len(cur.fetchall()) == 1
