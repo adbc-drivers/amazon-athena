@@ -172,6 +172,7 @@ mod tests {
         #[case("SELECT \"?", "unterminated quoted identifier at offset 7")]
         #[case("SELECT /* ?", "unterminated block comment at offset 7")]
         #[case("é /* ?", "unterminated block comment at offset 2")]
+        #[case("é'", "unterminated string literal at offset 1")]
         fn test_rejects_an_unterminated_token(#[case] sql: &str, #[case] message: &str) {
             let actual = placeholder_count(sql, TRINO);
 
@@ -373,6 +374,7 @@ mod tests {
             #[case(";")]
             #[case("-- only a comment")]
             #[case("/* unterminated SELECT 1")]
+            #[case("/* a */ ( ")]
             fn test_returns_invalid_arguments(#[case] query: &str) {
                 let actual = schema_only_statement(&StubDialect, query);
 
