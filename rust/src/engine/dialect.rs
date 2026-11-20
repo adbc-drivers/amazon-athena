@@ -13,6 +13,16 @@
 // limitations under the License.
 
 use crate::sql::LexingRules;
+use arrow_schema::{DataType, TimeUnit};
+
+fn fraction_precision(unit: &TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    }
+}
 
 pub(crate) trait SqlDialect: Sync {
     #[allow(dead_code)]
@@ -31,6 +41,26 @@ pub(crate) trait SqlDialect: Sync {
     fn lexing_rules(&self) -> LexingRules {
         LexingRules::default()
     }
+
+    fn zoned_timestamp_literal(&self, utc: &str) -> String {
+        format!("TIMESTAMP '{utc} UTC'")
+    }
+
+    fn sql_type_name(&self, data_type: &DataType) -> Option<String> {
+        match data_type {
+            DataType::Time32(unit) | DataType::Time64(unit) => {
+                Some(format!("TIME({})", fraction_precision(unit)))
+            }
+            DataType::Timestamp(unit, None) => {
+                Some(format!("TIMESTAMP({})", fraction_precision(unit)))
+            }
+            DataType::Timestamp(unit, Some(_)) => Some(format!(
+                "TIMESTAMP({}) WITH TIME ZONE",
+                fraction_precision(unit)
+            )),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct TrinoDialect;
@@ -45,6 +75,19 @@ impl SqlDialect for DuckDbDialect {
             nested_block_comments: true,
             escape_strings: true,
             dollar_quoted_strings: true,
+        }
+    }
+
+    fn zoned_timestamp_literal(&self, utc: &str) -> String {
+        format!("TIMESTAMPTZ '{utc}+00'")
+    }
+
+    fn sql_type_name(&self, data_type: &DataType) -> Option<String> {
+        match data_type {
+            DataType::Time32(_) | DataType::Time64(_) => Some("TIME".to_string()),
+            DataType::Timestamp(_, None) => Some("TIMESTAMP".to_string()),
+            DataType::Timestamp(_, Some(_)) => Some("TIMESTAMPTZ".to_string()),
+            _ => None,
         }
     }
 }
@@ -102,6 +145,32 @@ mod tests {
                 })
             );
         }
+
+        #[rstest]
+        #[case(DataType::Time32(TimeUnit::Second), "TIME(0)")]
+        #[case(DataType::Time32(TimeUnit::Millisecond), "TIME(3)")]
+        #[case(DataType::Time64(TimeUnit::Nanosecond), "TIME(9)")]
+        #[case(DataType::Timestamp(TimeUnit::Microsecond, None), "TIMESTAMP(6)")]
+        #[case(DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), "TIMESTAMP(3) WITH TIME ZONE")]
+        fn test_names_temporal_types_with_their_precision(
+            #[case] data_type: DataType,
+            #[case] expected: &str,
+        ) {
+            assert_that!(TrinoDialect.sql_type_name(&data_type), some(eq(expected)));
+        }
+
+        #[test]
+        fn test_names_no_other_type() {
+            assert_that!(TrinoDialect.sql_type_name(&DataType::Int32), none());
+        }
+
+        #[test]
+        fn test_renders_a_zoned_timestamp_with_the_utc_zone_name() {
+            assert_that!(
+                TrinoDialect.zoned_timestamp_literal("2024-01-02 03:04:05.123"),
+                eq("TIMESTAMP '2024-01-02 03:04:05.123 UTC'")
+            );
+        }
     }
 
     mod duck_db_dialect {
@@ -116,6 +185,31 @@ mod tests {
                     escape_strings: true,
                     dollar_quoted_strings: true,
                 })
+            );
+        }
+
+        #[rstest]
+        #[case(DataType::Time32(TimeUnit::Millisecond), "TIME")]
+        #[case(DataType::Time64(TimeUnit::Nanosecond), "TIME")]
+        #[case(DataType::Timestamp(TimeUnit::Nanosecond, None), "TIMESTAMP")]
+        #[case(DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), "TIMESTAMPTZ")]
+        fn test_names_temporal_types_without_precision(
+            #[case] data_type: DataType,
+            #[case] expected: &str,
+        ) {
+            assert_that!(DuckDbDialect.sql_type_name(&data_type), some(eq(expected)));
+        }
+
+        #[test]
+        fn test_names_no_other_type() {
+            assert_that!(DuckDbDialect.sql_type_name(&DataType::Int32), none());
+        }
+
+        #[test]
+        fn test_renders_a_zoned_timestamp_as_timestamptz_with_a_zero_offset() {
+            assert_that!(
+                DuckDbDialect.zoned_timestamp_literal("2024-01-02 03:04:05.123"),
+                eq("TIMESTAMPTZ '2024-01-02 03:04:05.123+00'")
             );
         }
 

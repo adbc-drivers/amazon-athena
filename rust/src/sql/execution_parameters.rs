@@ -14,14 +14,21 @@
 
 use crate::engine::SqlDialect;
 use crate::error::ErrorHelper;
-use adbc_core::error::Result;
+use adbc_core::error::{Error, Result};
 use arrow_array::cast::AsArray;
+use arrow_array::temporal_conversions::{
+    as_datetime, as_time, date32_to_datetime, date64_to_datetime,
+};
 use arrow_array::types::{
-    ArrowPrimitiveType, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowPrimitiveType, Date32Type, Date64Type, Decimal128Type, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, RecordBatch};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
+use chrono::{Datelike, NaiveDateTime, NaiveTime};
 use driverbase::error::ErrorHelper as _;
 use std::fmt::Display;
 
@@ -61,25 +68,29 @@ pub(crate) fn render_rows(
     Ok(rows)
 }
 
-fn null_literal(array: &dyn Array) -> String {
+fn null_literal(sql_dialect: &dyn SqlDialect, array: &dyn Array) -> String {
     let data_type = array.data_type();
-    let sql_type = match data_type {
-        DataType::Boolean => "BOOLEAN".to_string(),
-        DataType::Int8 => "TINYINT".to_string(),
-        DataType::Int16 | DataType::UInt8 => "SMALLINT".to_string(),
-        DataType::Int32 | DataType::UInt16 => "INTEGER".to_string(),
-        DataType::Int64 | DataType::UInt32 => "BIGINT".to_string(),
-        DataType::UInt64 => "DECIMAL(20,0)".to_string(),
-        DataType::Float32 => "REAL".to_string(),
-        DataType::Float64 => "DOUBLE".to_string(),
-        DataType::Decimal128(precision, scale) if *scale >= 0 => {
-            format!("DECIMAL({precision},{scale})")
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR".to_string(),
-        DataType::Dictionary(_, _) => {
-            return null_literal(array.as_any_dictionary().values().as_ref());
-        }
-        _ => return NULL.to_string(),
+    let sql_type = match sql_dialect.sql_type_name(data_type) {
+        Some(name) => name,
+        None => match data_type {
+            DataType::Boolean => "BOOLEAN".to_string(),
+            DataType::Int8 => "TINYINT".to_string(),
+            DataType::Int16 | DataType::UInt8 => "SMALLINT".to_string(),
+            DataType::Int32 | DataType::UInt16 => "INTEGER".to_string(),
+            DataType::Int64 | DataType::UInt32 => "BIGINT".to_string(),
+            DataType::UInt64 => "DECIMAL(20,0)".to_string(),
+            DataType::Float32 => "REAL".to_string(),
+            DataType::Float64 => "DOUBLE".to_string(),
+            DataType::Decimal128(precision, scale) if *scale >= 0 => {
+                format!("DECIMAL({precision},{scale})")
+            }
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR".to_string(),
+            DataType::Date32 | DataType::Date64 => "DATE".to_string(),
+            DataType::Dictionary(_, _) => {
+                return null_literal(sql_dialect, array.as_any_dictionary().values().as_ref());
+            }
+            _ => return NULL.to_string(),
+        },
     };
     format!("CAST(NULL AS {sql_type})")
 }
@@ -141,10 +152,49 @@ fn render_column(sql_dialect: &dyn SqlDialect, array: &dyn Array) -> Result<Vec<
             let values = array.as_string_view();
             Box::new(move |i| Ok(sql_dialect.quote_string(values.value(i))))
         }
+        DataType::Date32 => {
+            let values = array.as_primitive::<Date32Type>();
+            Box::new(move |i| date(array, date32_to_datetime(values.value(i))))
+        }
+        DataType::Date64 => {
+            let values = array.as_primitive::<Date64Type>();
+            Box::new(move |i| date(array, date64_to_datetime(values.value(i))))
+        }
+        DataType::Time32(TimeUnit::Second) => time::<Time32SecondType>(array, TimeUnit::Second),
+        DataType::Time32(TimeUnit::Millisecond) => {
+            time::<Time32MillisecondType>(array, TimeUnit::Millisecond)
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            time::<Time64MicrosecondType>(array, TimeUnit::Microsecond)
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            time::<Time64NanosecondType>(array, TimeUnit::Nanosecond)
+        }
+        DataType::Timestamp(TimeUnit::Second, zone) => {
+            timestamp::<TimestampSecondType>(sql_dialect, array, TimeUnit::Second, zone.is_some())
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, zone) => timestamp::<TimestampMillisecondType>(
+            sql_dialect,
+            array,
+            TimeUnit::Millisecond,
+            zone.is_some(),
+        ),
+        DataType::Timestamp(TimeUnit::Microsecond, zone) => timestamp::<TimestampMicrosecondType>(
+            sql_dialect,
+            array,
+            TimeUnit::Microsecond,
+            zone.is_some(),
+        ),
+        DataType::Timestamp(TimeUnit::Nanosecond, zone) => timestamp::<TimestampNanosecondType>(
+            sql_dialect,
+            array,
+            TimeUnit::Nanosecond,
+            zone.is_some(),
+        ),
         DataType::Dictionary(_, _) => {
             let dictionary = array.as_any_dictionary();
             if dictionary.values().is_empty() {
-                return Ok(vec![null_literal(array); array.len()]);
+                return Ok(vec![null_literal(sql_dialect, array); array.len()]);
             }
             let values = render_column(sql_dialect, dictionary.values().as_ref())?;
             let keys = dictionary.normalized_keys();
@@ -157,7 +207,7 @@ fn render_column(sql_dialect: &dyn SqlDialect, array: &dyn Array) -> Result<Vec<
                 .to_adbc());
         }
     };
-    let null = null_literal(array);
+    let null = null_literal(sql_dialect, array);
     (0..array.len())
         .map(|i| {
             if array.is_null(i) {
@@ -186,6 +236,74 @@ fn float_text(text: String) -> String {
     }
 }
 
+fn fraction_format(unit: TimeUnit) -> &'static str {
+    match unit {
+        TimeUnit::Second => "",
+        TimeUnit::Millisecond => "%.3f",
+        TimeUnit::Microsecond => "%.6f",
+        TimeUnit::Nanosecond => "%.9f",
+    }
+}
+
+fn out_of_range(array: &dyn Array) -> Error {
+    ErrorHelper::invalid_argument()
+        .context("render the execution parameters")
+        .message(format!(
+            "a {} value is out of the range the driver can render",
+            array.data_type()
+        ))
+        .to_adbc()
+}
+
+fn within_sql_years(datetime: NaiveDateTime) -> Option<NaiveDateTime> {
+    (1..=9999).contains(&datetime.year()).then_some(datetime)
+}
+
+fn date(array: &dyn Array, value: Option<NaiveDateTime>) -> Result<String> {
+    value
+        .and_then(within_sql_years)
+        .map(|datetime| format!("DATE '{}'", datetime.format("%Y-%m-%d")))
+        .ok_or_else(|| out_of_range(array))
+}
+
+fn time<'a, T>(array: &'a dyn Array, unit: TimeUnit) -> Renderer<'a>
+where
+    T: ArrowPrimitiveType,
+    i64: From<T::Native>,
+{
+    let values = array.as_primitive::<T>();
+    let format = format!("TIME '%H:%M:%S{}'", fraction_format(unit));
+    Box::new(move |i| {
+        as_time::<T>(i64::from(values.value(i)))
+            .map(|time: NaiveTime| time.format(&format).to_string())
+            .ok_or_else(|| out_of_range(array))
+    })
+}
+
+fn timestamp<'a, T>(
+    sql_dialect: &'a dyn SqlDialect,
+    array: &'a dyn Array,
+    unit: TimeUnit,
+    zoned: bool,
+) -> Renderer<'a>
+where
+    T: ArrowPrimitiveType<Native = i64>,
+{
+    let values = array.as_primitive::<T>();
+    let format = format!("%Y-%m-%d %H:%M:%S{}", fraction_format(unit));
+    Box::new(move |i| {
+        let text = as_datetime::<T>(values.value(i))
+            .and_then(within_sql_years)
+            .map(|datetime| datetime.format(&format).to_string())
+            .ok_or_else(|| out_of_range(array))?;
+        Ok(if zoned {
+            sql_dialect.zoned_timestamp_literal(&text)
+        } else {
+            format!("TIMESTAMP '{text}'")
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,10 +311,12 @@ mod tests {
     use adbc_core::error::{Error, Result, Status};
     use arrow_array::types::Int8Type;
     use arrow_array::{
-        ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, Float32Array, Float64Array,
-        Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, ListArray, NullArray,
-        StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-        new_null_array,
+        ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array, DictionaryArray,
+        Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        LargeStringArray, ListArray, NullArray, StringArray, StringViewArray,
+        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
     };
     use arrow_schema::{Field, Schema};
     use googletest::prelude::*;
@@ -332,6 +452,24 @@ mod tests {
         #[case::utf8(Arc::new(StringArray::from(vec![Some("it's"), Some(""), None])), vec!["'it''s'", "''", "CAST(NULL AS VARCHAR)"])]
         #[case::large_utf8(Arc::new(LargeStringArray::from(vec![Some("a"), None])), vec!["'a'", "CAST(NULL AS VARCHAR)"])]
         #[case::utf8_view(Arc::new(StringViewArray::from(vec![Some("a"), None])), vec!["'a'", "CAST(NULL AS VARCHAR)"])]
+        #[case::date32(Arc::new(Date32Array::from(vec![Some(19724), Some(-719162), None])), vec!["DATE '2024-01-02'", "DATE '0001-01-01'", "CAST(NULL AS DATE)"])]
+        #[case::date64(Arc::new(Date64Array::from(vec![Some(1704153600000), None])), vec!["DATE '2024-01-02'", "CAST(NULL AS DATE)"])]
+        #[case::time32_s(Arc::new(Time32SecondArray::from(vec![Some(3723), None])), vec!["TIME '01:02:03'", "CAST(NULL AS TIME(0))"])]
+        #[case::time32_ms(Arc::new(Time32MillisecondArray::from(vec![Some(3723123), Some(0), None])), vec!["TIME '01:02:03.123'", "TIME '00:00:00.000'", "CAST(NULL AS TIME(3))"])]
+        #[case::time64_us(Arc::new(Time64MicrosecondArray::from(vec![Some(3723123456), None])), vec!["TIME '01:02:03.123456'", "CAST(NULL AS TIME(6))"])]
+        #[case::time64_ns(Arc::new(Time64NanosecondArray::from(vec![Some(3723123456789), None])), vec!["TIME '01:02:03.123456789'", "CAST(NULL AS TIME(9))"])]
+        #[case::timestamp_s(Arc::new(TimestampSecondArray::from(vec![Some(1704164645), None])), vec!["TIMESTAMP '2024-01-02 03:04:05'", "CAST(NULL AS TIMESTAMP(0))"])]
+        #[case::timestamp_ms(Arc::new(TimestampMillisecondArray::from(vec![Some(1704164645123), Some(-62135596800000), None])), vec!["TIMESTAMP '2024-01-02 03:04:05.123'", "TIMESTAMP '0001-01-01 00:00:00.000'", "CAST(NULL AS TIMESTAMP(3))"])]
+        #[case::timestamp_us(Arc::new(TimestampMicrosecondArray::from(vec![Some(1704164645123456), None])), vec!["TIMESTAMP '2024-01-02 03:04:05.123456'", "CAST(NULL AS TIMESTAMP(6))"])]
+        #[case::timestamp_ns(Arc::new(TimestampNanosecondArray::from(vec![Some(1704164645123456789), None])), vec!["TIMESTAMP '2024-01-02 03:04:05.123456789'", "CAST(NULL AS TIMESTAMP(9))"])]
+        #[case::timestamp_ms_utc(
+            Arc::new(TimestampMillisecondArray::from(vec![Some(1704164645123), None]).with_timezone("UTC")),
+            vec!["TIMESTAMP '2024-01-02 03:04:05.123 UTC'", "CAST(NULL AS TIMESTAMP(3) WITH TIME ZONE)"]
+        )]
+        #[case::timestamp_us_tokyo_is_rendered_as_its_utc_instant(
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(1704164645123456)]).with_timezone("Asia/Tokyo")),
+            vec!["TIMESTAMP '2024-01-02 03:04:05.123456 UTC'"]
+        )]
         #[case::null(Arc::new(NullArray::new(2)), vec!["NULL", "NULL"])]
         #[case::dictionary(
             Arc::new(vec![Some("a"), None, Some("a"), Some("b")].into_iter().collect::<DictionaryArray<Int8Type>>()),
@@ -347,6 +485,10 @@ mod tests {
         }
 
         #[rstest]
+        #[case::timestamp_ms_utc(
+            Arc::new(TimestampMillisecondArray::from(vec![Some(1704164645123), None]).with_timezone("UTC")),
+            vec!["TIMESTAMPTZ '2024-01-02 03:04:05.123+00'", "CAST(NULL AS TIMESTAMPTZ)"]
+        )]
         #[case::float32(Arc::new(Float32Array::from(vec![Some(1.5)])), vec!["REAL '1.5'"])]
         #[case::decimal(decimal(vec![Some(150)], 3, 2), vec!["CAST('1.50' AS DECIMAL(3,2))"])]
         #[case::int64(Arc::new(Int64Array::from(vec![Some(3000000000), None])), vec!["BIGINT '3000000000'", "CAST(NULL AS BIGINT)"])]
@@ -372,6 +514,7 @@ mod tests {
         )]
         #[case::decimal256(new_null_array(&DataType::Decimal256(40, 2), 1), "Decimal256(40, 2)")]
         #[case::decimal_with_negative_scale(decimal(vec![Some(12)], 5, -2), "Decimal128(5, -2)")]
+        #[case::duration(new_null_array(&DataType::Duration(TimeUnit::Millisecond), 1), "Duration(ms)")]
         #[case::struct_(new_null_array(&DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()), 1), "Struct")]
         fn test_refuses_an_unsupported_type_as_not_implemented(
             #[case] array: ArrayRef,
@@ -414,6 +557,31 @@ mod tests {
                         ends_with(
                             "parameter 1 renders to 1025 characters; Athena accepts at most 1024"
                         )
+                    ),
+                ])
+            );
+        }
+
+        #[rstest]
+        #[case::date_year_10000(Arc::new(Date32Array::from(vec![Some(2932897)])) as ArrayRef, "Date32")]
+        #[case::date_year_0(Arc::new(Date32Array::from(vec![Some(-719163)])), "Date32")]
+        #[case::timestamp_year_10000(Arc::new(TimestampSecondArray::from(vec![Some(253402300800)])), "Timestamp(s)")]
+        #[case::timestamp_before_year_1(Arc::new(TimestampSecondArray::from(vec![Some(-62135596801)])), "Timestamp(s)")]
+        fn test_refuses_a_date_outside_the_sql_year_range(
+            #[case] array: ArrayRef,
+            #[case] type_name: &str,
+        ) {
+            let actual = rendered_column(trino(), array);
+
+            assert_that!(
+                actual,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        contains_substring(format!(
+                            "a {type_name} value is out of the range the driver can render"
+                        ))
                     ),
                 ])
             );
