@@ -42,12 +42,20 @@ pub(crate) trait SqlDialect: Sync {
         LexingRules::default()
     }
 
+    fn binary_literal(&self, value: &[u8]) -> String {
+        format!("X'{}'", hex::encode(value))
+    }
+
     fn zoned_timestamp_literal(&self, utc: &str) -> String {
         format!("TIMESTAMP '{utc} UTC'")
     }
 
     fn sql_type_name(&self, data_type: &DataType) -> Option<String> {
         match data_type {
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_) => Some("VARBINARY".to_string()),
             DataType::Time32(unit) | DataType::Time64(unit) => {
                 Some(format!("TIME({})", fraction_precision(unit)))
             }
@@ -78,12 +86,21 @@ impl SqlDialect for DuckDbDialect {
         }
     }
 
+    fn binary_literal(&self, value: &[u8]) -> String {
+        let escaped: String = value.iter().map(|byte| format!("\\x{byte:02x}")).collect();
+        format!("BLOB '{escaped}'")
+    }
+
     fn zoned_timestamp_literal(&self, utc: &str) -> String {
         format!("TIMESTAMPTZ '{utc}+00'")
     }
 
     fn sql_type_name(&self, data_type: &DataType) -> Option<String> {
         match data_type {
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_) => Some("BLOB".to_string()),
             DataType::Time32(_) | DataType::Time64(_) => Some("TIME".to_string()),
             DataType::Timestamp(_, None) => Some("TIMESTAMP".to_string()),
             DataType::Timestamp(_, Some(_)) => Some("TIMESTAMPTZ".to_string()),
@@ -147,12 +164,21 @@ mod tests {
         }
 
         #[rstest]
+        #[case(&[0x01, 0x02, 0xff], "X'0102ff'")]
+        #[case(&[], "X''")]
+        fn test_renders_binary_as_a_hex_string(#[case] value: &[u8], #[case] expected: &str) {
+            assert_that!(TrinoDialect.binary_literal(value), eq(expected));
+        }
+
+        #[rstest]
+        #[case(DataType::Binary, "VARBINARY")]
+        #[case(DataType::FixedSizeBinary(4), "VARBINARY")]
         #[case(DataType::Time32(TimeUnit::Second), "TIME(0)")]
         #[case(DataType::Time32(TimeUnit::Millisecond), "TIME(3)")]
         #[case(DataType::Time64(TimeUnit::Nanosecond), "TIME(9)")]
         #[case(DataType::Timestamp(TimeUnit::Microsecond, None), "TIMESTAMP(6)")]
         #[case(DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), "TIMESTAMP(3) WITH TIME ZONE")]
-        fn test_names_temporal_types_with_their_precision(
+        fn test_names_binary_and_temporal_types_with_their_precision(
             #[case] data_type: DataType,
             #[case] expected: &str,
         ) {
@@ -189,11 +215,23 @@ mod tests {
         }
 
         #[rstest]
+        #[case(&[0x01, 0x02, 0xff], "BLOB '\\x01\\x02\\xff'")]
+        #[case(&[], "BLOB ''")]
+        fn test_renders_binary_as_a_blob_escape_string(
+            #[case] value: &[u8],
+            #[case] expected: &str,
+        ) {
+            assert_that!(DuckDbDialect.binary_literal(value), eq(expected));
+        }
+
+        #[rstest]
+        #[case(DataType::Binary, "BLOB")]
+        #[case(DataType::LargeBinary, "BLOB")]
         #[case(DataType::Time32(TimeUnit::Millisecond), "TIME")]
         #[case(DataType::Time64(TimeUnit::Nanosecond), "TIME")]
         #[case(DataType::Timestamp(TimeUnit::Nanosecond, None), "TIMESTAMP")]
         #[case(DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), "TIMESTAMPTZ")]
-        fn test_names_temporal_types_without_precision(
+        fn test_names_binary_and_temporal_types_without_precision(
             #[case] data_type: DataType,
             #[case] expected: &str,
         ) {

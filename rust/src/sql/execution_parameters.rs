@@ -152,6 +152,22 @@ fn render_column(sql_dialect: &dyn SqlDialect, array: &dyn Array) -> Result<Vec<
             let values = array.as_string_view();
             Box::new(move |i| Ok(sql_dialect.quote_string(values.value(i))))
         }
+        DataType::Binary => {
+            let values = array.as_binary::<i32>();
+            Box::new(move |i| Ok(sql_dialect.binary_literal(values.value(i))))
+        }
+        DataType::LargeBinary => {
+            let values = array.as_binary::<i64>();
+            Box::new(move |i| Ok(sql_dialect.binary_literal(values.value(i))))
+        }
+        DataType::BinaryView => {
+            let values = array.as_binary_view();
+            Box::new(move |i| Ok(sql_dialect.binary_literal(values.value(i))))
+        }
+        DataType::FixedSizeBinary(_) => {
+            let values = array.as_fixed_size_binary();
+            Box::new(move |i| Ok(sql_dialect.binary_literal(values.value(i))))
+        }
         DataType::Date32 => {
             let values = array.as_primitive::<Date32Type>();
             Box::new(move |i| date(array, date32_to_datetime(values.value(i))))
@@ -311,10 +327,11 @@ mod tests {
     use adbc_core::error::{Error, Result, Status};
     use arrow_array::types::Int8Type;
     use arrow_array::{
-        ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array, DictionaryArray,
-        Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        LargeStringArray, ListArray, NullArray, StringArray, StringViewArray,
-        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+        Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Float32Array, Float64Array,
+        Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray,
+        ListArray, NullArray, StringArray, StringViewArray, Time32MillisecondArray,
+        Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
     };
@@ -452,6 +469,13 @@ mod tests {
         #[case::utf8(Arc::new(StringArray::from(vec![Some("it's"), Some(""), None])), vec!["'it''s'", "''", "CAST(NULL AS VARCHAR)"])]
         #[case::large_utf8(Arc::new(LargeStringArray::from(vec![Some("a"), None])), vec!["'a'", "CAST(NULL AS VARCHAR)"])]
         #[case::utf8_view(Arc::new(StringViewArray::from(vec![Some("a"), None])), vec!["'a'", "CAST(NULL AS VARCHAR)"])]
+        #[case::binary(Arc::new(BinaryArray::from(vec![Some(&[1u8, 2, 255][..]), Some(&[][..]), None])), vec!["X'0102ff'", "X''", "CAST(NULL AS VARBINARY)"])]
+        #[case::large_binary(Arc::new(LargeBinaryArray::from(vec![Some(&[1u8][..]), None])), vec!["X'01'", "CAST(NULL AS VARBINARY)"])]
+        #[case::binary_view(Arc::new(BinaryViewArray::from(vec![Some(&[1u8][..]), None])), vec!["X'01'", "CAST(NULL AS VARBINARY)"])]
+        #[case::fixed_size_binary(
+            Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(vec![Some([1u8, 2]), None].into_iter(), 2).unwrap_or_else(|e| panic!("{e}"))),
+            vec!["X'0102'", "CAST(NULL AS VARBINARY)"]
+        )]
         #[case::date32(Arc::new(Date32Array::from(vec![Some(19724), Some(-719162), None])), vec!["DATE '2024-01-02'", "DATE '0001-01-01'", "CAST(NULL AS DATE)"])]
         #[case::date64(Arc::new(Date64Array::from(vec![Some(1704153600000), None])), vec!["DATE '2024-01-02'", "CAST(NULL AS DATE)"])]
         #[case::time32_s(Arc::new(Time32SecondArray::from(vec![Some(3723), None])), vec!["TIME '01:02:03'", "CAST(NULL AS TIME(0))"])]
@@ -485,6 +509,7 @@ mod tests {
         }
 
         #[rstest]
+        #[case::binary(Arc::new(BinaryArray::from(vec![Some(&[1u8, 2, 255][..]), None])), vec!["BLOB '\\x01\\x02\\xff'", "CAST(NULL AS BLOB)"])]
         #[case::timestamp_ms_utc(
             Arc::new(TimestampMillisecondArray::from(vec![Some(1704164645123), None]).with_timezone("UTC")),
             vec!["TIMESTAMPTZ '2024-01-02 03:04:05.123+00'", "CAST(NULL AS TIMESTAMPTZ)"]
