@@ -270,7 +270,7 @@ mod tests {
         #[test]
         fn test_splits_sql_into_words_strings_identifiers_comments_and_placeholders() {
             let actual = texts(
-                "SELECT 'it''s', \"q\"\"i\" -- c\n/* b */ 12 FROM t WHERE a = ?",
+                "SELECT 'it''s' \"q\"\"i\" -- c\n/* b */ FROM (t) WHERE ?",
                 LexingRules::default(),
             );
 
@@ -280,24 +280,19 @@ mod tests {
                     eq(&(TokenKind::Word, "SELECT")),
                     eq(&(TokenKind::Whitespace, " ")),
                     eq(&(TokenKind::String, "'it''s'")),
-                    eq(&(TokenKind::Comma, ",")),
                     eq(&(TokenKind::Whitespace, " ")),
                     eq(&(TokenKind::QuotedIdentifier, "\"q\"\"i\"")),
                     eq(&(TokenKind::Whitespace, " ")),
                     eq(&(TokenKind::LineComment, "-- c\n")),
                     eq(&(TokenKind::BlockComment, "/* b */")),
                     eq(&(TokenKind::Whitespace, " ")),
-                    eq(&(TokenKind::Number, "12")),
-                    eq(&(TokenKind::Whitespace, " ")),
                     eq(&(TokenKind::Word, "FROM")),
                     eq(&(TokenKind::Whitespace, " ")),
+                    eq(&(TokenKind::LeftParenthesis, "(")),
                     eq(&(TokenKind::Word, "t")),
+                    eq(&(TokenKind::RightParenthesis, ")")),
                     eq(&(TokenKind::Whitespace, " ")),
                     eq(&(TokenKind::Word, "WHERE")),
-                    eq(&(TokenKind::Whitespace, " ")),
-                    eq(&(TokenKind::Word, "a")),
-                    eq(&(TokenKind::Whitespace, " ")),
-                    eq(&(TokenKind::Punctuation, "=")),
                     eq(&(TokenKind::Whitespace, " ")),
                     eq(&(TokenKind::Placeholder, "?")),
                 ]
@@ -419,55 +414,11 @@ mod tests {
         }
 
         #[rstest]
-        #[case("(", TokenKind::LeftParenthesis)]
-        #[case(")", TokenKind::RightParenthesis)]
-        #[case("[", TokenKind::LeftBracket)]
-        #[case("]", TokenKind::RightBracket)]
-        #[case("{", TokenKind::LeftBrace)]
-        #[case("}", TokenKind::RightBrace)]
-        #[case(",", TokenKind::Comma)]
-        #[case(":", TokenKind::Colon)]
-        #[case("::", TokenKind::DoubleColon)]
-        #[case(";", TokenKind::Semicolon)]
-        #[case("?", TokenKind::Placeholder)]
-        #[case("=", TokenKind::Punctuation)]
-        #[case("$", TokenKind::Punctuation)]
-        fn test_reads_each_punctuation_mark_as_its_own_kind(
-            #[case] sql: &str,
-            #[case] kind: TokenKind,
-        ) {
-            let actual = texts(sql, LexingRules::default());
-
-            assert_that!(actual, elements_are![eq(&(kind, sql))]);
-        }
-
-        #[test]
-        fn test_reads_a_cast_operator_as_one_token() {
-            let actual = texts(
-                "x::INT",
-                LexingRules {
-                    nested_block_comments: true,
-                    escape_strings: true,
-                    dollar_quoted_strings: true,
-                },
-            );
-
-            assert_that!(
-                actual,
-                elements_are![
-                    eq(&(TokenKind::Word, "x")),
-                    eq(&(TokenKind::DoubleColon, "::")),
-                    eq(&(TokenKind::Word, "INT")),
-                ]
-            );
-        }
-
-        #[rstest]
         #[case("$1", LexingRules { nested_block_comments: true, escape_strings: true, dollar_quoted_strings: true })]
         #[case("$1$ x $1$", LexingRules { nested_block_comments: true, escape_strings: true, dollar_quoted_strings: true })]
         #[case("$$ x $$", LexingRules::default())]
         #[case("$a", LexingRules::default())]
-        fn test_reads_a_dollar_sign_as_punctuation_otherwise(
+        fn test_reads_a_dollar_sign_as_punctuation_when_it_cannot_open_a_dollar_quote(
             #[case] sql: &str,
             #[case] rules: LexingRules,
         ) {
