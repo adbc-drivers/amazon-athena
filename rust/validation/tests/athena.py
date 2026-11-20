@@ -59,7 +59,10 @@ class AthenaQuirks(model.DriverQuirks):
         secondary_catalog="s3tablescatalog/columnar-test-ghatestcatalog",
         secondary_schema="myschema",
         metadata_type_name=True,
+        statement_bind=True,
         statement_execute_schema=True,
+        statement_get_parameter_schema=True,
+        statement_prepare=True,
     )
     setup = model.DriverSetup(
         database={
