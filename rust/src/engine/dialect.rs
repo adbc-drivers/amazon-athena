@@ -40,7 +40,15 @@ impl SqlDialect for TrinoDialect {}
 
 pub(super) struct DuckDbDialect;
 
-impl SqlDialect for DuckDbDialect {}
+impl SqlDialect for DuckDbDialect {
+    fn lexing_rules(&self) -> LexingRules {
+        LexingRules {
+            nested_block_comments: true,
+            escape_strings: true,
+            dollar_quoted_strings: true,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -99,6 +107,18 @@ mod tests {
 
     mod duck_db_dialect {
         use super::*;
+
+        #[test]
+        fn test_lexes_nested_comments_escape_strings_and_dollar_strings() {
+            assert_that!(
+                DuckDbDialect.lexing_rules(),
+                eq(LexingRules {
+                    nested_block_comments: true,
+                    escape_strings: true,
+                    dollar_quoted_strings: true,
+                })
+            );
+        }
 
         #[test]
         fn test_quotes_identifiers_by_doubling_embedded_double_quotes() {
