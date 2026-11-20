@@ -41,7 +41,6 @@ impl EngineProfile {
         match version_string {
             "Athena engine version 3" => Some(&V3),
             "DuckDB" => Some(&DUCKDB),
-            "Athena DuckDB" => Some(&DUCKDB),
             _ => None,
         }
     }
@@ -80,16 +79,8 @@ mod tests {
         }
 
         #[rstest]
-        fn test_maps_athena_duckdb_to_the_duckdb_engine() {
-            assert_that!(
-                EngineProfile::from_version_string("Athena DuckDB")
-                    .map(EngineProfile::version_string),
-                some(eq("DuckDB"))
-            );
-        }
-
-        #[rstest]
         #[case("Athena engine version 4")]
+        #[case("Athena DuckDB")]
         #[case("AthenaDuckDB")]
         #[case("duckdb")]
         #[case("athena duckdb")]
