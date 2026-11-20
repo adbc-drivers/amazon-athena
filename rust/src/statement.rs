@@ -671,8 +671,8 @@ mod tests {
     }
 
     fn athena_duckdb() -> &'static EngineProfile {
-        EngineProfile::from_version_string("Athena DuckDB")
-            .unwrap_or_else(|| panic!("Athena DuckDB is not a recognized engine"))
+        EngineProfile::from_version_string("DuckDB")
+            .unwrap_or_else(|| panic!("DuckDB is not a recognized engine"))
     }
 
     fn offline_state(
