@@ -14,7 +14,7 @@
 
 // part: metadata
 
-skip = "Athena has no TIME column type to insert into"
+skip = "TIME is a query-only type in Athena, not a DDL column type"
 [setup]
 drop = "test_time"
 

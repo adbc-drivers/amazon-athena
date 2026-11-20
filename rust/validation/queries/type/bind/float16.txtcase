@@ -20,6 +20,7 @@ drop = "test_bind_float16"
 [tags]
 sql-type-name = "FLOAT"
 field-type-name = "FLOAT"
+broken-driver = "the driver refuses Float16 parameters as not implemented"
 
 // part: setup_query
 
