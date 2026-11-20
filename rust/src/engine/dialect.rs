@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sql::LexingRules;
+
 pub(crate) trait SqlDialect: Sync {
     #[allow(dead_code)]
     fn quote_identifier(&self, name: &str) -> String {
@@ -25,6 +27,10 @@ pub(crate) trait SqlDialect: Sync {
 
     fn schema_only_query(&self, body: &str) -> String {
         format!("SELECT * FROM (\n{body}\n) AS _adbc_schema_only LIMIT 0")
+    }
+
+    fn lexing_rules(&self) -> LexingRules {
+        LexingRules::default()
     }
 }
 
@@ -76,6 +82,18 @@ mod tests {
             #[case] expected: &str,
         ) {
             assert_that!(TrinoDialect.schema_only_query(body), eq(expected));
+        }
+
+        #[test]
+        fn test_lexes_without_nested_comments_escape_strings_or_dollar_strings() {
+            assert_that!(
+                TrinoDialect.lexing_rules(),
+                eq(LexingRules {
+                    nested_block_comments: false,
+                    escape_strings: false,
+                    dollar_quoted_strings: false,
+                })
+            );
         }
     }
 

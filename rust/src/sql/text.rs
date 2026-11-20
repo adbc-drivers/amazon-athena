@@ -12,26 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::lexer::{LexingRules, TokenKind};
+use super::tokenizer::tokenize;
 use crate::engine::SqlDialect;
 use crate::error::ErrorHelper;
 use adbc_core::error::{Error, Result};
 use driverbase::error::ErrorHelper as _;
 
-fn split_at_leading_keyword(sql: &str) -> (String, &str) {
-    let mut rest = sql;
-    let head = loop {
-        let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-        rest = if let Some(after) = trimmed.strip_prefix("--") {
-            after.find(['\r', '\n']).map_or("", |i| &after[i..])
-        } else if let Some(after) = trimmed.strip_prefix("/*") {
-            after.find("*/").map_or("", |i| &after[i + 2..])
-        } else {
-            break trimmed;
+pub(crate) fn placeholder_count(sql: &str, rules: LexingRules) -> Result<usize> {
+    let tokenized = tokenize(sql, rules);
+    if let Some(open) = tokenized.first_unterminated() {
+        let what = match open.kind {
+            TokenKind::String => "string literal",
+            TokenKind::QuotedIdentifier => "quoted identifier",
+            _ => "block comment",
         };
-    };
-    let keyword: String = head.chars().take_while(char::is_ascii_alphabetic).collect();
-    let after_keyword = &head[keyword.len()..];
-    (keyword.to_ascii_uppercase(), after_keyword)
+        return Err(ErrorHelper::invalid_argument()
+            .context("count the parameter placeholders")
+            .message(format!(
+                "unterminated {what} at offset {}",
+                tokenized.char_offset(open)
+            ))
+            .to_adbc());
+    }
+    if tokenized.leading_keyword().0 == "PREPARE" {
+        return Ok(0);
+    }
+    Ok(tokenized.placeholder_count())
 }
 
 fn trim_statement(sql: &str) -> &str {
@@ -55,12 +62,18 @@ fn would_run_statement(statement_type: &str) -> Error {
     )
 }
 
-pub(crate) fn schema_only_statement(sql: &dyn SqlDialect, query: &str) -> Result<Option<String>> {
+pub(crate) fn schema_only_statement(
+    sql_dialect: &dyn SqlDialect,
+    query: &str,
+) -> Result<Option<String>> {
     let body = trim_statement(query);
-    let (keyword, after_keyword) = split_at_leading_keyword(body);
+    let rules = sql_dialect.lexing_rules();
+    let (keyword, after_keyword) = tokenize(body, rules).leading_keyword();
     match keyword.as_str() {
-        "SELECT" | "WITH" | "VALUES" | "TABLE" | "USING" => Ok(Some(sql.schema_only_query(body))),
-        "EXPLAIN" if split_at_leading_keyword(after_keyword).0 == "ANALYZE" => {
+        "SELECT" | "WITH" | "VALUES" | "TABLE" | "USING" => {
+            Ok(Some(sql_dialect.schema_only_query(body)))
+        }
+        "EXPLAIN" if tokenize(after_keyword, rules).leading_keyword().0 == "ANALYZE" => {
             Err(would_run_statement("EXPLAIN ANALYZE"))
         }
         "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" => Err(not_supported(
@@ -90,6 +103,7 @@ pub(crate) fn schema_only_statement(sql: &dyn SqlDialect, query: &str) -> Result
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{DUCKDB, TRINO};
     use super::*;
     use adbc_core::error::Error;
     use adbc_core::error::Status;
@@ -111,6 +125,64 @@ mod tests {
             *dst = src as c_char;
         }
         sqlstate
+    }
+
+    mod placeholder_count {
+        use super::*;
+
+        #[rstest]
+        #[case("SELECT 1", 0)]
+        #[case("SELECT ?", 1)]
+        #[case("SELECT ?, ?", 2)]
+        #[case("??", 2)]
+        #[case("a?b", 1)]
+        #[case("SELECT '?'", 0)]
+        #[case("SELECT \"?\"", 0)]
+        #[case("DROP TABLE `a?b`", 0)]
+        #[case("PREPARE p FROM SELECT * FROM t WHERE x = ? AND y = ?", 0)]
+        #[case("-- c\nprepare p from select ?", 0)]
+        #[case("SELECT 1 -- ?", 0)]
+        #[case("SELECT /* ? */ 1", 0)]
+        #[case("-- ?\rSELECT ?", 1)]
+        #[case("SELECT 'it''s ?', ?", 1)]
+        fn test_counts_bare_question_marks(#[case] sql: &str, #[case] expected: usize) {
+            let actual = placeholder_count(sql, TRINO);
+
+            assert_that!(actual, ok(eq(&expected)));
+        }
+
+        #[rstest]
+        #[case("/* a /* ? */ ? */", DUCKDB, 0)]
+        #[case("/* a /* ? */ ? */", TRINO, 1)]
+        #[case("SELECT E'\\'?'", DUCKDB, 0)]
+        #[case("SELECT $$?$$", DUCKDB, 0)]
+        #[case("SELECT $$?$$", TRINO, 1)]
+        fn test_applies_the_dialect_lexing_rules(
+            #[case] sql: &str,
+            #[case] rules: LexingRules,
+            #[case] expected: usize,
+        ) {
+            let actual = placeholder_count(sql, rules);
+
+            assert_that!(actual, ok(eq(&expected)));
+        }
+
+        #[rstest]
+        #[case("SELECT '?", "unterminated string literal at offset 7")]
+        #[case("SELECT \"?", "unterminated quoted identifier at offset 7")]
+        #[case("SELECT /* ?", "unterminated block comment at offset 7")]
+        #[case("é /* ?", "unterminated block comment at offset 2")]
+        fn test_rejects_an_unterminated_token(#[case] sql: &str, #[case] message: &str) {
+            let actual = placeholder_count(sql, TRINO);
+
+            assert_that!(
+                actual,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, ends_with(message)),
+                ])
+            );
+        }
     }
 
     mod schema_only_statement {

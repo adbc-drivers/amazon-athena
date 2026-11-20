@@ -16,13 +16,13 @@ use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
 use crate::results::{GetQueryResults, ResultFetcher, is_update_count_statement, select_fetcher};
-use crate::sql::schema_only_statement;
+use crate::sql::{placeholder_count, schema_only_statement};
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::RecordBatchReader;
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Field, Schema};
 use aws_sdk_athena::Client;
 use driverbase::error::ErrorHelper as _;
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 pub struct AthenaStatement {
     state: AthenaState,
     query: Option<String>,
+    prepared_placeholders: Option<usize>,
     last_execution_mode: Option<ExecutionMode>,
     cancel_token: CancellationToken,
     current_query_id: Arc<Mutex<Option<String>>>,
@@ -41,6 +42,7 @@ impl AthenaStatement {
         Self {
             state,
             query: None,
+            prepared_placeholders: None,
             last_execution_mode: None,
             cancel_token: CancellationToken::new(),
             current_query_id: Arc::new(Mutex::new(None)),
@@ -343,19 +345,37 @@ impl Statement for AthenaStatement {
     }
 
     fn get_parameter_schema(&self) -> Result<Schema> {
-        Err(ErrorHelper::not_implemented()
-            .message("get_parameter_schema not implemented")
-            .to_adbc())
+        let placeholders = self.prepared_placeholders.ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .context("get the parameter schema")
+                .message("the statement is not prepared")
+                .to_adbc()
+        })?;
+        Ok(Schema::new(
+            (0..placeholders)
+                .map(|_| Field::new("", DataType::Null, true))
+                .collect::<Vec<_>>(),
+        ))
     }
 
     fn prepare(&mut self) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("prepare not implemented")
-            .to_adbc())
+        let query = self.require_query()?;
+        let placeholders =
+            placeholder_count(&query, self.state.engine.sql_dialect().lexing_rules()).map_err(
+                |e| {
+                    ErrorHelper::not_supported()
+                        .context("prepare the statement")
+                        .message(e.message)
+                        .to_adbc()
+                },
+            )?;
+        self.prepared_placeholders = Some(placeholders);
+        Ok(())
     }
 
     fn set_sql_query(&mut self, query: impl AsRef<str>) -> Result<()> {
         self.query = Some(query.as_ref().to_string());
+        self.prepared_placeholders = None;
         Ok(())
     }
 
@@ -1603,6 +1623,104 @@ mod tests {
                 ])
             );
             Ok(())
+        }
+    }
+
+    mod prepared_statements {
+        use super::*;
+
+        mod prepare {
+            use super::*;
+
+            #[rstest]
+            #[case("SELECT 1", Schema::empty())]
+            #[case(
+                "SELECT ?, '?', ?",
+                Schema::new(vec![
+                    Field::new("", DataType::Null, true),
+                    Field::new("", DataType::Null, true),
+                ])
+            )]
+            fn test_counts_the_placeholders_without_starting_a_query(
+                #[case] sql: &str,
+                #[case] expected: Schema,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query(sql)?;
+
+                statement.prepare()?;
+
+                assert_that!(statement.get_parameter_schema(), ok(eq(&expected)));
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_fails_without_a_query() {
+                let mut statement = offline_statement(&[]);
+
+                let result = statement.prepare();
+
+                assert_that!(result, err(field!(&Error.status, eq(Status::InvalidState))));
+            }
+
+            #[rstest]
+            fn test_fails_on_an_unterminated_token() -> Result<()> {
+                let mut statement = offline_statement(&[]);
+                statement.set_sql_query("SELECT /* ?")?;
+
+                let result = statement.prepare();
+
+                assert_that!(
+                    result,
+                    err(all![
+                        field!(&Error.status, eq(Status::NotImplemented)),
+                        displays_as(contains_substring("unterminated block comment at offset 7")),
+                    ])
+                );
+                Ok(())
+            }
+        }
+
+        mod get_parameter_schema {
+            use super::*;
+
+            #[rstest]
+            fn test_fails_before_prepare() -> Result<()> {
+                let mut statement = offline_statement(&[]);
+                statement.set_sql_query("SELECT ?")?;
+
+                let schema = statement.get_parameter_schema();
+
+                assert_that!(
+                    schema,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidState)),
+                        displays_as(contains_substring("the statement is not prepared")),
+                    ])
+                );
+                Ok(())
+            }
+        }
+
+        mod set_sql_query {
+            use super::*;
+
+            #[rstest]
+            fn test_clears_the_prepared_state() -> Result<()> {
+                let mut statement = offline_statement(&[]);
+                statement.set_sql_query("SELECT ?")?;
+                statement.prepare()?;
+
+                statement.set_sql_query("SELECT ?, ?")?;
+
+                assert_that!(
+                    statement.get_parameter_schema(),
+                    err(field!(&Error.status, eq(Status::InvalidState)))
+                );
+                Ok(())
+            }
         }
     }
 }

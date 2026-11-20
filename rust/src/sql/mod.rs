@@ -12,6 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod lexer;
 mod text;
+mod tokenizer;
 
-pub(crate) use text::schema_only_statement;
+pub(crate) use lexer::LexingRules;
+pub(crate) use text::{placeholder_count, schema_only_statement};
+
+#[cfg(test)]
+mod test_support {
+    use super::lexer::LexingRules;
+
+    pub(super) const TRINO: LexingRules = LexingRules {
+        nested_block_comments: false,
+        escape_strings: false,
+        dollar_quoted_strings: false,
+    };
+
+    pub(super) const DUCKDB: LexingRules = LexingRules {
+        nested_block_comments: true,
+        escape_strings: true,
+        dollar_quoted_strings: true,
+    };
+}
