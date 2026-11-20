@@ -298,6 +298,13 @@ impl AthenaStatement {
         Ok((result, fetcher))
     }
 
+    fn placeholder_count(&self, query: &str) -> Result<usize> {
+        match self.prepared_placeholders {
+            Some(count) => Ok(count),
+            None => placeholder_count(query, self.state.engine.sql_dialect().lexing_rules()),
+        }
+    }
+
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
         let (result, _) = self.runner().run(
             query,
@@ -373,8 +380,10 @@ impl Statement for AthenaStatement {
         let query = self.require_query()?;
         match schema_only_statement(self.state.engine.sql_dialect(), &query)? {
             Some(schema_only) => {
+                let placeholders = self.placeholder_count(&query).unwrap_or(0);
+                let parameters = vec!["NULL".to_string(); placeholders];
                 let (result, fetcher) =
-                    self.run_query_and_select_fetcher(&schema_only, &[], false)?;
+                    self.run_query_and_select_fetcher(&schema_only, &parameters, false)?;
                 let schema =
                     fetcher.schema(&self.state, &result.query_id, self.cancel_token.clone())?;
                 Ok(schema.as_ref().clone())
@@ -993,6 +1002,41 @@ mod tests {
             OptionStatement::Other("athena.statement.result_fetcher".to_string()),
             OptionValue::String("GetQueryResultStream".to_string()),
         )
+    }
+
+    type RecordedRequests = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+    fn recorded_start_query_execution(requests: &RecordedRequests) -> Rule {
+        let requests = Arc::clone(requests);
+        mock!(Client::start_query_execution)
+            .match_requests(move |request| {
+                if let Ok(mut recorded) = requests.lock() {
+                    recorded.push((
+                        request.query_string().unwrap_or_default().to_string(),
+                        request.execution_parameters().to_vec(),
+                    ));
+                }
+                true
+            })
+            .sequence()
+            .output(|| {
+                StartQueryExecutionOutput::builder()
+                    .query_execution_id("query-1")
+                    .build()
+            })
+            .repeatedly()
+            .build()
+    }
+
+    fn recorded(requests: &RecordedRequests) -> Vec<(String, Vec<String>)> {
+        requests
+            .lock()
+            .map(|recorded| recorded.clone())
+            .unwrap_or_else(|e| panic!("recorded requests poisoned: {e}"))
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
     }
 
     mod execute {
@@ -1681,8 +1725,37 @@ mod tests {
         }
     }
 
-    mod prepared_statements {
+    mod bound_parameters {
         use super::*;
+
+        mod execute_schema {
+            use super::*;
+
+            #[rstest]
+            fn test_sends_null_for_every_placeholder(text_results_one_row: Rule) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ? + ? AS n")?;
+
+                statement.execute_schema()?;
+
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![eq(&(
+                        "SELECT * FROM (\nSELECT ? + ? AS n\n) AS _adbc_schema_only LIMIT 0"
+                            .to_string(),
+                        strings(&["NULL", "NULL"])
+                    ))]
+                );
+                Ok(())
+            }
+        }
 
         mod prepare {
             use super::*;
