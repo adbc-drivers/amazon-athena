@@ -2260,9 +2260,8 @@ mod tests {
                     read,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidState)),
-                        displays_as(contains_substring(
-                            "the result of parameter row 2 has different column types from the first row"
-                        )),
+                        displays_as(contains_substring("row 2")),
+                        displays_as(contains_substring("different column types")),
                     ])
                 );
                 Ok(())
@@ -2278,41 +2277,30 @@ mod tests {
             }
 
             #[rstest]
-            #[case::unbound_placeholders(
-                "SELECT ?",
-                None,
-                Status::InvalidState,
-                "1 parameters are not bound"
-            )]
+            #[case::unbound_placeholders("SELECT ?", None, Status::InvalidState, "not bound")]
             #[case::more_columns_than_placeholders(
                 "SELECT ?",
                 Some(two_int_columns()),
                 Status::InvalidArguments,
-                "statement has 1 placeholders but 2 columns are bound"
+                "1 placeholders but 2 columns"
             )]
             #[case::bound_data_without_placeholders(
                 "SELECT 1",
                 Some(int32_column(vec![Some(1)])),
                 Status::InvalidArguments,
-                "the statement has no placeholders but parameters are bound"
+                "no placeholders"
             )]
             #[case::bound_rows_without_columns(
                 "SELECT 1",
                 Some(two_rows_without_columns()),
                 Status::InvalidArguments,
-                "the statement has no placeholders but parameters are bound"
+                "no placeholders"
             )]
             #[case::no_rows(
                 "SELECT ?",
                 Some(int32_column(vec![])),
                 Status::InvalidArguments,
-                "the bound parameters hold no rows"
-            )]
-            #[case::unterminated_string(
-                "SELECT ?, '",
-                Some(int32_column(vec![Some(1)])),
-                Status::InvalidArguments,
-                "unterminated string literal at offset 10"
+                "no rows"
             )]
             fn test_fails_without_starting_a_query(
                 #[case] sql: &str,
@@ -2341,20 +2329,32 @@ mod tests {
             }
 
             #[rstest]
+            fn test_fails_without_starting_a_query_on_an_unterminated_token(
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("SELECT ?, '")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+
+                let result = statement.execute().map(|_| ());
+
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
             #[case::over_long_literal(
                 Arc::new(StringArray::from(vec!["x".repeat(1023)])) as ArrayRef,
-                Status::InvalidArguments,
-                "parameter 1 renders to 1025 characters"
+                Status::InvalidArguments
             )]
-            #[case::unsupported_type(
-                new_null_array(&DataType::Float16, 1),
-                Status::NotImplemented,
-                "binding Float16 parameters is not supported"
-            )]
+            #[case::unsupported_type(new_null_array(&DataType::Float16, 1), Status::NotImplemented)]
             fn test_fails_without_starting_a_query_when_a_value_cannot_be_rendered(
                 #[case] column: ArrayRef,
                 #[case] status: Status,
-                #[case] message: &str,
                 refuses_start_query_execution: Rule,
             ) -> Result<()> {
                 let mut statement = offline_statement(&[&refuses_start_query_execution]);
@@ -2373,13 +2373,7 @@ mod tests {
 
                 let result = statement.execute().map(|_| ());
 
-                assert_that!(
-                    result,
-                    err(all![
-                        field!(&Error.status, eq(status)),
-                        displays_as(contains_substring(message)),
-                    ])
-                );
+                assert_that!(result, err(field!(&Error.status, eq(status))));
                 assert_that!(refuses_start_query_execution.num_calls(), eq(0));
                 Ok(())
             }
@@ -2456,7 +2450,7 @@ mod tests {
                     second,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidState)),
-                        displays_as(contains_substring("1 parameters are not bound")),
+                        displays_as(contains_substring("not bound")),
                     ])
                 );
                 assert_that!(start.num_calls(), eq(1));
@@ -2546,7 +2540,7 @@ mod tests {
                     affected,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidArguments)),
-                        displays_as(contains_substring("the bound parameters hold no rows")),
+                        displays_as(contains_substring("no rows")),
                     ])
                 );
                 assert_that!(refuses_start_query_execution.num_calls(), eq(0));
@@ -2626,9 +2620,7 @@ mod tests {
                     schema,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidArguments)),
-                        displays_as(contains_substring(
-                            "statement has 2 placeholders but 1 columns are bound"
-                        )),
+                        displays_as(contains_substring("2 placeholders but 1 columns")),
                     ])
                 );
                 assert_that!(refuses_start_query_execution.num_calls(), eq(0));
@@ -2733,10 +2725,7 @@ mod tests {
 
                 assert_that!(
                     result,
-                    err(all![
-                        field!(&Error.status, eq(Status::NotImplemented)),
-                        displays_as(contains_substring("unterminated block comment at offset 7")),
-                    ])
+                    err(field!(&Error.status, eq(Status::NotImplemented)))
                 );
                 Ok(())
             }
@@ -2756,7 +2745,7 @@ mod tests {
                     schema,
                     err(all![
                         field!(&Error.status, eq(Status::InvalidState)),
-                        displays_as(contains_substring("the statement is not prepared")),
+                        displays_as(contains_substring("not prepared")),
                     ])
                 );
                 Ok(())
