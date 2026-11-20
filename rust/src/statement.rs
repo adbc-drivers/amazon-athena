@@ -16,7 +16,7 @@ use crate::backoff::Backoff;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
 use crate::results::{GetQueryResults, ResultFetcher, is_update_count_statement, select_fetcher};
-use crate::sql_text::schema_only_statement;
+use crate::sql::schema_only_statement;
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
