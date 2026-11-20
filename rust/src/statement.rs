@@ -17,7 +17,7 @@ use crate::engine::SqlDialect;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
 use crate::results::{GetQueryResults, ResultFetcher, is_update_count_statement, select_fetcher};
-use crate::sql::{placeholder_count, render_rows, schema_only_statement};
+use crate::sql::{null_literals, placeholder_count, render_rows, schema_only_statement};
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -591,7 +591,16 @@ impl Statement for AthenaStatement {
         match schema_only_statement(self.state.engine.sql_dialect(), &query)? {
             Some(schema_only) => {
                 let placeholders = self.placeholder_count(&query).unwrap_or(0);
-                let parameters = vec!["NULL".to_string(); placeholders];
+                let parameters = match &self.bound {
+                    Some(reader) => {
+                        let columns = reader.schema().fields().len();
+                        if columns != placeholders {
+                            return Err(column_count_mismatch(placeholders, columns));
+                        }
+                        null_literals(self.state.engine.sql_dialect(), &reader.schema())
+                    }
+                    None => vec!["NULL".to_string(); placeholders],
+                };
                 let (result, fetcher) =
                     self.run_query_and_select_fetcher(&schema_only, &parameters, false)?;
                 let schema =
@@ -2569,6 +2578,86 @@ mod tests {
                             .to_string(),
                         strings(&["NULL", "NULL"])
                     ))]
+                );
+                Ok(())
+            }
+        }
+
+        mod execute_schema_with_bound_parameters {
+            use super::*;
+
+            #[rstest]
+            fn test_sends_a_typed_null_per_bound_column(text_results_one_row: Rule) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ? + ? AS n")?;
+                statement.bind(two_int_columns())?;
+
+                statement.execute_schema()?;
+
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![eq(&(
+                        "SELECT * FROM (\nSELECT ? + ? AS n\n) AS _adbc_schema_only LIMIT 0"
+                            .to_string(),
+                        strings(&["CAST(NULL AS INTEGER)", "CAST(NULL AS INTEGER)"])
+                    ))]
+                );
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_refuses_a_column_count_mismatch_before_any_query(
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("SELECT ? + ? AS n")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+
+                let schema = statement.execute_schema();
+
+                assert_that!(
+                    schema,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidArguments)),
+                        displays_as(contains_substring(
+                            "statement has 2 placeholders but 1 columns are bound"
+                        )),
+                    ])
+                );
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_keeps_the_bound_parameters_bound_for_execute(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(4)]))?;
+                statement.execute_schema()?;
+
+                row_count(&mut statement)?;
+
+                assert_that!(
+                    recorded(&requests)
+                        .last()
+                        .map(|(_, parameters)| parameters.clone()),
+                    some(eq(&strings(&["INTEGER '4'"])))
                 );
                 Ok(())
             }

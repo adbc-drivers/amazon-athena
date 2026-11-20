@@ -26,8 +26,8 @@ use arrow_array::types::{
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, RecordBatch};
-use arrow_schema::{DataType, TimeUnit};
+use arrow_array::{Array, RecordBatch, new_null_array};
+use arrow_schema::{DataType, Schema, TimeUnit};
 use chrono::{Datelike, NaiveDateTime, NaiveTime};
 use driverbase::error::ErrorHelper as _;
 use std::fmt::Display;
@@ -93,6 +93,14 @@ fn null_literal(sql_dialect: &dyn SqlDialect, array: &dyn Array) -> String {
         },
     };
     format!("CAST(NULL AS {sql_type})")
+}
+
+pub(crate) fn null_literals(sql_dialect: &dyn SqlDialect, schema: &Schema) -> Vec<String> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| null_literal(sql_dialect, new_null_array(field.data_type(), 0).as_ref()))
+        .collect()
 }
 
 fn render_column(sql_dialect: &dyn SqlDialect, array: &dyn Array) -> Result<Vec<String>> {
@@ -369,6 +377,62 @@ mod tests {
                 .with_precision_and_scale(precision, scale)
                 .unwrap_or_else(|e| panic!("invalid test decimal: {e}")),
         )
+    }
+
+    mod null_literals {
+        use super::*;
+
+        #[test]
+        fn test_renders_a_typed_null_per_field_of_the_bound_schema() {
+            let schema = Schema::new(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, true),
+                Field::new("c", DataType::Binary, true),
+                Field::new("d", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+                Field::new("e", DataType::UInt64, true),
+                Field::new(
+                    "f",
+                    DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                    true,
+                ),
+            ]);
+
+            let actual = null_literals(trino(), &schema);
+
+            assert_that!(
+                actual,
+                eq(&vec![
+                    "CAST(NULL AS INTEGER)".to_string(),
+                    "CAST(NULL AS VARCHAR)".to_string(),
+                    "CAST(NULL AS VARBINARY)".to_string(),
+                    "CAST(NULL AS TIMESTAMP(6))".to_string(),
+                    "CAST(NULL AS DECIMAL(20,0))".to_string(),
+                    "NULL".to_string(),
+                ])
+            );
+        }
+
+        #[test]
+        fn test_uses_the_dialect_names_on_duckdb() {
+            let schema = Schema::new(vec![
+                Field::new("c", DataType::Binary, true),
+                Field::new(
+                    "d",
+                    DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                    true,
+                ),
+            ]);
+
+            let actual = null_literals(duckdb(), &schema);
+
+            assert_that!(
+                actual,
+                eq(&vec![
+                    "CAST(NULL AS BLOB)".to_string(),
+                    "CAST(NULL AS TIMESTAMPTZ)".to_string()
+                ])
+            );
+        }
     }
 
     mod render_rows {

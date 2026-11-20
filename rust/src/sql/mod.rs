@@ -17,7 +17,7 @@ mod lexer;
 mod text;
 mod tokenizer;
 
-pub(crate) use execution_parameters::render_rows;
+pub(crate) use execution_parameters::{null_literals, render_rows};
 pub(crate) use lexer::LexingRules;
 pub(crate) use text::{placeholder_count, schema_only_statement};
 
