@@ -69,6 +69,7 @@ async fn submit_and_wait(
     client: &Client,
     connection_configuration: &ConnectionConfiguration,
     query: &str,
+    parameters: &[String],
     cancel_token: &CancellationToken,
     current_query_id: &Arc<Mutex<Option<String>>>,
     reuse_results: bool,
@@ -93,6 +94,10 @@ async fn submit_and_wait(
         .work_group(connection_configuration.work_group.clone())
         .query_execution_context(query_context)
         .result_configuration(result_config_builder.build());
+
+    if !parameters.is_empty() {
+        start_query = start_query.set_execution_parameters(Some(parameters.to_vec()));
+    }
 
     if reuse_results {
         let reuse_config = aws_sdk_athena::types::ResultReuseConfiguration::builder()
@@ -128,6 +133,7 @@ async fn submit_and_wait(
     span.record("query_id", &query_id);
     tracing::debug!(
         elapsed_ms = submit_start.elapsed().as_millis(),
+        parameters = parameters.len(),
         "query submitted",
     );
 
@@ -218,6 +224,33 @@ async fn submit_and_wait(
     }
 }
 
+struct QueryRunner {
+    state: AthenaState,
+    cancel_token: CancellationToken,
+    current_query_id: Arc<Mutex<Option<String>>>,
+}
+
+impl QueryRunner {
+    fn run(
+        &self,
+        query: &str,
+        parameters: &[String],
+        reuse_results: bool,
+    ) -> Result<(QueryResult, &'static dyn ResultFetcher)> {
+        let result = self.state.rt.handle().block_on(submit_and_wait(
+            &self.state.client,
+            &self.state.connection_configuration,
+            query,
+            parameters,
+            &self.cancel_token,
+            &self.current_query_id,
+            reuse_results,
+        ))?;
+        let fetcher = select_fetcher(&self.state, result.output_location.as_deref());
+        Ok((result, fetcher))
+    }
+}
+
 impl AthenaStatement {
     fn require_query(&self) -> Result<String> {
         self.query.clone().ok_or_else(|| {
@@ -227,31 +260,32 @@ impl AthenaStatement {
         })
     }
 
+    fn runner(&self) -> QueryRunner {
+        QueryRunner {
+            state: self.state.clone(),
+            cancel_token: self.cancel_token.clone(),
+            current_query_id: Arc::clone(&self.current_query_id),
+        }
+    }
+
     fn run_query_and_select_fetcher(
         &mut self,
         query: &str,
+        parameters: &[String],
         reuse_results: bool,
     ) -> Result<(QueryResult, &'static dyn ResultFetcher)> {
         self.last_execution_mode = None;
-        let result = self.run_query(query, reuse_results)?;
-        let fetcher = select_fetcher(&self.state, result.output_location.as_deref());
+        let (result, fetcher) = self.runner().run(query, parameters, reuse_results)?;
         self.last_execution_mode = Some(fetcher.execution_mode());
         Ok((result, fetcher))
     }
 
-    fn run_query(&self, query: &str, reuse_results: bool) -> Result<QueryResult> {
-        self.state.rt.handle().block_on(submit_and_wait(
-            &self.state.client,
-            &self.state.connection_configuration,
-            query,
-            &self.cancel_token,
-            &self.current_query_id,
-            reuse_results,
-        ))
-    }
-
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
-        let result = self.run_query(query, self.state.connection_configuration.reuse_results)?;
+        let (result, _) = self.runner().run(
+            query,
+            &[],
+            self.state.connection_configuration.reuse_results,
+        )?;
         let csv_location = result.output_location.ok_or_else(|| {
             ErrorHelper::not_supported()
                 .context("partition query results")
@@ -296,6 +330,7 @@ impl Statement for AthenaStatement {
         let query = self.require_query()?;
         let (result, fetcher) = self.run_query_and_select_fetcher(
             &query,
+            &[],
             self.state.connection_configuration.reuse_results,
         )?;
         fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone())
@@ -306,6 +341,7 @@ impl Statement for AthenaStatement {
         let query = self.require_query()?;
         let (result, fetcher) = self.run_query_and_select_fetcher(
             &query,
+            &[],
             self.state.connection_configuration.reuse_results,
         )?;
         if !is_update_count_statement(result.substatement_type.as_deref()) {
@@ -319,7 +355,8 @@ impl Statement for AthenaStatement {
         let query = self.require_query()?;
         match schema_only_statement(self.state.engine.sql_dialect(), &query)? {
             Some(schema_only) => {
-                let (result, fetcher) = self.run_query_and_select_fetcher(&schema_only, false)?;
+                let (result, fetcher) =
+                    self.run_query_and_select_fetcher(&schema_only, &[], false)?;
                 let schema =
                     fetcher.schema(&self.state, &result.query_id, self.cancel_token.clone())?;
                 Ok(schema.as_ref().clone())
