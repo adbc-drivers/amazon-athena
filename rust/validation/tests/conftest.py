@@ -46,6 +46,13 @@ def pytest_collection_modifyitems(
                     strict=False,
                 )
             )
+        if "type/bind/float16" in item.nodeid and "test_lint_query" not in item.nodeid:
+            item.add_marker(
+                pytest.mark.xfail(
+                    reason="NOT_IMPLEMENTED: the driver refuses Float16 parameters",
+                    strict=True,
+                )
+            )
 
 
 def pytest_addoption(parser):
