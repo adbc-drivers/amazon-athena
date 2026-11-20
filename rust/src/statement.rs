@@ -1680,6 +1680,34 @@ mod tests {
         use super::*;
 
         #[rstest]
+        fn test_sends_a_prepare_statement_without_binding_its_placeholders(
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let requests = RecordedRequests::default();
+            let [_, poll] = query_succeeds_with(None, Some("PREPARE"));
+            let start = recorded_start_query_execution(&requests);
+            let page = update_count_result(None);
+            let mut statement = statement(
+                engine_v3(),
+                &[&start, &poll, &page, &text_results_one_row],
+                &offline_stream_stub(vec![]),
+            );
+            statement.set_sql_query("PREPARE p FROM SELECT * FROM t WHERE x = ?")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&None)));
+            assert_that!(
+                recorded(&requests),
+                elements_are![eq(&(
+                    "PREPARE p FROM SELECT * FROM t WHERE x = ?".to_string(),
+                    strings(&[])
+                ))]
+            );
+            Ok(())
+        }
+
+        #[rstest]
         #[case::one_row(vec![vec![Some(2)]], Some(2))]
         #[case::after_an_empty_batch(vec![vec![], vec![Some(3)]], Some(3))]
         #[case::no_rows(vec![], None)]
@@ -2424,34 +2452,6 @@ mod tests {
             }
 
             #[rstest]
-            fn test_sends_a_prepare_statement_without_binding_its_placeholders(
-                text_results_one_row: Rule,
-            ) -> Result<()> {
-                let requests = RecordedRequests::default();
-                let [_, poll] = query_succeeds_with(None, Some("PREPARE"));
-                let start = recorded_start_query_execution(&requests);
-                let page = update_count_result(None);
-                let mut statement = statement(
-                    engine_v3(),
-                    &[&start, &poll, &page, &text_results_one_row],
-                    &offline_stream_stub(vec![]),
-                );
-                statement.set_sql_query("PREPARE p FROM SELECT * FROM t WHERE x = ?")?;
-
-                let affected = statement.execute_update();
-
-                assert_that!(affected, ok(eq(&None)));
-                assert_that!(
-                    recorded(&requests),
-                    elements_are![eq(&(
-                        "PREPARE p FROM SELECT * FROM t WHERE x = ?".to_string(),
-                        strings(&[])
-                    ))]
-                );
-                Ok(())
-            }
-
-            #[rstest]
             fn test_consumes_the_bound_parameters_on_execute(
                 text_results_one_row: Rule,
             ) -> Result<()> {
@@ -2705,15 +2705,15 @@ mod tests {
             use super::*;
 
             #[rstest]
-            #[case("SELECT 1", Schema::empty())]
-            #[case(
+            #[case::no_placeholders("SELECT 1", Schema::empty())]
+            #[case::skips_a_question_mark_inside_a_string(
                 "SELECT ?, '?', ?",
                 Schema::new(vec![
                     Field::new("", DataType::Null, true),
                     Field::new("", DataType::Null, true),
                 ])
             )]
-            fn test_counts_the_placeholders_without_starting_a_query(
+            fn test_reports_one_null_field_per_placeholder(
                 #[case] sql: &str,
                 #[case] expected: Schema,
                 refuses_start_query_execution: Rule,
