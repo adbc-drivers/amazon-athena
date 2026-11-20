@@ -126,13 +126,13 @@ dbapi.connect(
 
   Controls how query results are retrieved. `GetQueryResults` uses the
   standard paginated `GetQueryResults` API. `GetQueryResultStream` reads the
-  result as an Arrow stream through `GetQueryResultStream`; available on
-  DuckDB with managed query results, and requires
+  result as an Arrow stream through `GetQueryResultStream`; available when
+  using Athena with the DuckDB engine and managed query results, and requires
   `athena:GetQueryResultStream`. `auto` uses the stream where it is available
   and `GetQueryResults` otherwise. Values are case-insensitive.
 
   `GetQueryResultStream` is rejected on engine version 3. A stream the service
-  refuses fails the statement; there is no fallback. On DuckDB,
+  refuses fails the statement; there is no fallback. On the DuckDB engine,
   `GetQueryResults` returns every column as a string and the stream returns
   the engine's Arrow types.
 
