@@ -17,8 +17,8 @@ use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowPrimitiveType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowPrimitiveType, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
@@ -72,6 +72,9 @@ fn null_literal(array: &dyn Array) -> String {
         DataType::UInt64 => "DECIMAL(20,0)".to_string(),
         DataType::Float32 => "REAL".to_string(),
         DataType::Float64 => "DOUBLE".to_string(),
+        DataType::Decimal128(precision, scale) if *scale >= 0 => {
+            format!("DECIMAL({precision},{scale})")
+        }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR".to_string(),
         DataType::Dictionary(_, _) => {
             return null_literal(array.as_any_dictionary().values().as_ref());
@@ -114,6 +117,15 @@ fn render_column(sql_dialect: &dyn SqlDialect, array: &dyn Array) -> Result<Vec<
                 Ok(format!(
                     "DOUBLE '{}'",
                     float_text(format!("{:?}", values.value(i)))
+                ))
+            })
+        }
+        DataType::Decimal128(precision, scale) if *scale >= 0 => {
+            let values = array.as_primitive::<Decimal128Type>();
+            Box::new(move |i| {
+                Ok(format!(
+                    "CAST('{}' AS DECIMAL({precision},{scale}))",
+                    values.value_as_string(i)
                 ))
             })
         }
@@ -181,9 +193,10 @@ mod tests {
     use adbc_core::error::{Error, Result, Status};
     use arrow_array::types::Int8Type;
     use arrow_array::{
-        ArrayRef, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int8Array, Int16Array,
-        Int32Array, Int64Array, LargeStringArray, ListArray, NullArray, StringArray,
-        StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
+        ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, Float32Array, Float64Array,
+        Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, ListArray, NullArray,
+        StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        new_null_array,
     };
     use arrow_schema::{Field, Schema};
     use googletest::prelude::*;
@@ -211,6 +224,14 @@ mod tests {
     fn rendered_column(sql_dialect: &dyn SqlDialect, array: ArrayRef) -> Result<Vec<String>> {
         render_rows(sql_dialect, &batch(vec![array]))
             .map(|rows| rows.into_iter().flatten().collect())
+    }
+
+    fn decimal(values: Vec<Option<i128>>, precision: u8, scale: i8) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(precision, scale)
+                .unwrap_or_else(|e| panic!("invalid test decimal: {e}")),
+        )
     }
 
     mod render_rows {
@@ -300,6 +321,14 @@ mod tests {
             Arc::new(Float64Array::from(vec![Some(1.5), Some(0.1), Some(1e-7), Some(100.0), Some(f64::NAN), Some(f64::NEG_INFINITY), None])),
             vec!["DOUBLE '1.5'", "DOUBLE '0.1'", "DOUBLE '1e-7'", "DOUBLE '100.0'", "DOUBLE 'NaN'", "DOUBLE '-Infinity'", "CAST(NULL AS DOUBLE)"]
         )]
+        #[case::decimal(
+            decimal(vec![Some(12345), Some(-1), Some(0), None], 10, 2),
+            vec!["CAST('123.45' AS DECIMAL(10,2))", "CAST('-0.01' AS DECIMAL(10,2))", "CAST('0.00' AS DECIMAL(10,2))", "CAST(NULL AS DECIMAL(10,2))"]
+        )]
+        #[case::decimal_38_digits(
+            decimal(vec![Some(12345678901234567890123456789012345678)], 38, 0),
+            vec!["CAST('12345678901234567890123456789012345678' AS DECIMAL(38,0))"]
+        )]
         #[case::utf8(Arc::new(StringArray::from(vec![Some("it's"), Some(""), None])), vec!["'it''s'", "''", "CAST(NULL AS VARCHAR)"])]
         #[case::large_utf8(Arc::new(LargeStringArray::from(vec![Some("a"), None])), vec!["'a'", "CAST(NULL AS VARCHAR)"])]
         #[case::utf8_view(Arc::new(StringViewArray::from(vec![Some("a"), None])), vec!["'a'", "CAST(NULL AS VARCHAR)"])]
@@ -319,6 +348,7 @@ mod tests {
 
         #[rstest]
         #[case::float32(Arc::new(Float32Array::from(vec![Some(1.5)])), vec!["REAL '1.5'"])]
+        #[case::decimal(decimal(vec![Some(150)], 3, 2), vec!["CAST('1.50' AS DECIMAL(3,2))"])]
         #[case::int64(Arc::new(Int64Array::from(vec![Some(3000000000), None])), vec!["BIGINT '3000000000'", "CAST(NULL AS BIGINT)"])]
         #[case::dictionary_of_int64(
             Arc::new(DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![Some(0), None]), Arc::new(Int64Array::from(vec![7]))).unwrap_or_else(|e| panic!("invalid test dictionary: {e}"))),
@@ -340,6 +370,8 @@ mod tests {
             Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])])),
             "List(Int32)"
         )]
+        #[case::decimal256(new_null_array(&DataType::Decimal256(40, 2), 1), "Decimal256(40, 2)")]
+        #[case::decimal_with_negative_scale(decimal(vec![Some(12)], 5, -2), "Decimal128(5, -2)")]
         #[case::struct_(new_null_array(&DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()), 1), "Struct")]
         fn test_refuses_an_unsupported_type_as_not_implemented(
             #[case] array: ArrayRef,
