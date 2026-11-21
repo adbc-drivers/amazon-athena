@@ -260,12 +260,19 @@ fn float_text(text: String) -> String {
     }
 }
 
-fn fraction_format(unit: TimeUnit) -> &'static str {
+pub(crate) fn fraction_precision(unit: &TimeUnit) -> u8 {
     match unit {
-        TimeUnit::Second => "",
-        TimeUnit::Millisecond => "%.3f",
-        TimeUnit::Microsecond => "%.6f",
-        TimeUnit::Nanosecond => "%.9f",
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    }
+}
+
+fn fraction_format(unit: TimeUnit) -> String {
+    match fraction_precision(&unit) {
+        0 => String::new(),
+        digits => format!("%.{digits}f"),
     }
 }
 

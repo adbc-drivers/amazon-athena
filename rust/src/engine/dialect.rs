@@ -12,17 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::sql::LexingRules;
-use arrow_schema::{DataType, TimeUnit};
-
-fn fraction_precision(unit: &TimeUnit) -> u8 {
-    match unit {
-        TimeUnit::Second => 0,
-        TimeUnit::Millisecond => 3,
-        TimeUnit::Microsecond => 6,
-        TimeUnit::Nanosecond => 9,
-    }
-}
+use crate::sql::{LexingRules, fraction_precision};
+use arrow_schema::DataType;
 
 pub(crate) trait SqlDialect: Sync {
     #[allow(dead_code)]
