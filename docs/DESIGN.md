@@ -36,7 +36,10 @@
 | `results/mod.rs` | `ResultFetcher`: the two ways to read a finished query's results (`GetQueryResults`, `GetQueryResultStream`), their selection from the execution mode, the engine and the query's result storage |
 | `results/stream/mod.rs` | `ResultStreamClient`, the `GetQueryResultStream` call, with the endpoint resolution it needs, built at connect; `open_result_stream`, the entry point the fetcher calls. Everything the public SDK lacks for the stream lives here |
 | `results/stream/ipc_reader.rs` | `IpcReader`, the Arrow IPC stream reader that forwards the schema and batches as served, over `StreamBody`, the blocking `Read` adapter on the response body |
-| `sql_text.rs` | SQL text handling: `schema_only_statement` (the `LIMIT 0` wrapper behind `execute_schema`) |
+| `sql/lexer.rs` | SQL lexer: `tokens` iterates a statement's tokens under the engine's `LexingRules` |
+| `sql/tokenizer.rs` | `tokenize`: a statement's placeholder count, leading keyword and unterminated tokens |
+| `sql/text.rs` | `placeholder_count` and `schema_only_statement` (the `LIMIT 0` wrapper behind `execute_schema`) |
+| `sql/execution_parameters.rs` | `render_rows`: the SQL literals sent as `StartQueryExecution.ExecutionParameters` |
 
 All modules are private (`mod`, not `pub mod`). Only `AthenaDriver` is `pub`;
 everything else is `pub(crate)` at most.
@@ -65,7 +68,9 @@ SDK clients use internal `Arc`s that share the underlying HTTP connection pool.
 Every async call is executed with `self.state.rt.handle().block_on(async { … })`.
 The runtime is created once per connection and shared via `Arc<Runtime>`. The
 result readers hold only a `Handle`, so a reader must not outlive the
-connection that produced it.
+connection that produced it. The one exception is the reader `execute` returns
+for bound parameters: it starts the later rows' queries itself, so it holds a
+clone of the connection state, runtime included, and may outlive the connection.
 
 ### Backoff utility
 
@@ -218,10 +223,9 @@ When using Athena with the DuckDB engine, a finished query's result is one Arrow
 
 ## 3. Bulk Ingestion
 
-Not supported. `bind`, `bind_stream` and the ADBC ingest options return
-`NOT_IMPLEMENTED`. Athena has no `COPY INTO`. Load data with your own
-`CREATE TABLE ... AS SELECT` or `INSERT INTO` statements through
-`execute_update`.
+The ADBC ingest options return `NOT_IMPLEMENTED`. Athena has no `COPY INTO`.
+Load data with `CREATE TABLE ... AS SELECT` or `INSERT INTO` through
+`execute_update`; `bind` supplies `?` parameters (see Prepared Statements).
 
 ---
 
@@ -408,7 +412,7 @@ This returns an empty result set with full column metadata. Used for `AdbcStatem
 
 `execute_schema` runs a query (quotas and billing apply) and reads the schema through the fetcher `athena.statement.result_fetcher` selects. It never uses result reuse.
 
-Handling by statement type (`schema_only_statement` in `sql_text.rs`, keyed on the first keyword after comments and parentheses):
+Handling by statement type (`schema_only_statement` in `sql/text.rs`, keyed on the first keyword after comments and parentheses):
 - `SELECT`, `WITH`, `VALUES`, `TABLE`, `USING`: wrapped as above
 - update-count statements (`INSERT`, `CREATE TABLE AS`, `ALTER TABLE`, `DROP`, ...): empty schema, no query run
 - `SHOW`, `EXPLAIN`, `DESCRIBE`, `DESC`: not supported; they cannot be nested in `FROM`, and engine v3 returns incorrect metadata for them
@@ -422,17 +426,59 @@ Known differences from `execute()`:
 - Athena reports table-backed `FLOAT` columns as `real` under `LIMIT 0`; the driver folds it back to `FLOAT`
 - `INSERT` reports a `rows` BIGINT column through `execute()`; `execute_schema` returns an empty schema
 
-Bound parameters are not sent on either path; a `?` placeholder fails in Athena (`INVALID_PARAMETER_USAGE`). Statement routing and the `real` fold are verified against Athena engine v3.
+The schema-only query sends one parameter per `?`: a typed null from the bound schema when data is bound, else `NULL`. Statement routing and the `real` fold are verified against Athena engine v3.
 
 ### Prepared Statements
 
-Athena supports prepared statements via `PREPARE` / `EXECUTE` [source: Athena prepared statements docs]:
-- Supported for `SELECT`, `INSERT INTO`, `CTAS`, and `UNLOAD`
-- Parameters are positional (`?`) and **may only appear in `WHERE` clauses**
-- Prepared statements are scoped to a **workgroup** and must have unique names within it
-- No named parameters
+`?` placeholders are filled by Athena from `StartQueryExecution.ExecutionParameters`:
+one list of SQL literals per bound row, one query per row, the SQL text sent
+unchanged. Athena documents parameters for `SELECT`, `INSERT INTO`, CTAS and
+`UNLOAD`; elsewhere the engine's error is passed through.
 
-The driver does not implement `AdbcStatementPrepare`; `prepare` and `get_parameter_schema` return `NOT_IMPLEMENTED`.
+| ADBC call | Behaviour |
+|---|---|
+| `set_sql_query` | Stores the text; clears the prepared count and bound data. |
+| `prepare` | Counts the `?` placeholders; a `PREPARE` statement's own markers do not count. `NOT_IMPLEMENTED` on an unterminated string, identifier or comment; `INVALID_STATE` without SQL. |
+| `get_parameter_schema` | One nullable `Null` field with an empty name per placeholder; `INVALID_STATE` before `prepare`. |
+| `bind` / `bind_stream` | Holds the data until the next `execute` or `execute_update`, which consumes it; a stream is rendered batch by batch. |
+| `execute` | One query per row, started when the previous result is exhausted; one reader with the first query's schema. A later row with different column types fails the read with `INVALID_STATE`; a failed row ends the reader. |
+| `execute_update` | One query per row; counts summed (`None` if any row has none or the sum overflows). The first failing row stops the loop; earlier rows stay applied. |
+| `execute_schema` | The `LIMIT 0` query runs once with a typed null per placeholder from the bound schema, or `NULL` when nothing is bound. |
+| `execute_partitions` | `NOT_IMPLEMENTED` with bound data. |
+
+Checks before the first query: placeholders with nothing bound `INVALID_STATE`;
+bound data with no placeholders or a column count that differs from the
+placeholder count `INVALID_ARGUMENT`, both leaving the bound data bound; no rows
+`INVALID_ARGUMENT`, which has read the stream to find out, so the bound data is
+gone. Checks per
+rendered batch, so a later batch of a stream fails after earlier rows ran: a
+literal over 1024 code points (Athena's limit) `INVALID_ARGUMENT`, an unsupported
+Arrow type `NOT_IMPLEMENTED`.
+
+Literal forms (`sql/execution_parameters.rs`; engine spellings on `SqlDialect`):
+
+| Arrow type | Trino (engine version 3) | DuckDB |
+|---|---|---|
+| null | `CAST(NULL AS <type>)` using the column's type below; `VARBINARY`, `TIME(p)`, `TIMESTAMP(p)`, `TIMESTAMP(p) WITH TIME ZONE` with `p` from the unit | `BLOB`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ` |
+| `Null` type | `NULL` | same |
+| `Boolean` | `TRUE` / `FALSE` | same |
+| `Int8` / `Int16` / `Int32` / `Int64` | `TINYINT 'n'` / `SMALLINT 'n'` / `INTEGER 'n'` / `BIGINT 'n'` | same |
+| `UInt8` / `UInt16` / `UInt32` | `SMALLINT 'n'` / `INTEGER 'n'` / `BIGINT 'n'` | same |
+| `UInt64` | `CAST('n' AS DECIMAL(20,0))` | same |
+| `Float32` / `Float64` | `REAL '1.5'` / `DOUBLE '1.5'`, `'NaN'`, `'Infinity'`, `'-Infinity'` | same |
+| `Decimal128(p, s)`, `s >= 0` | `CAST('1.50' AS DECIMAL(p,s))` | same |
+| `Utf8`, `LargeUtf8`, `Utf8View` | `'it''s'` | same |
+| `Binary`, `LargeBinary`, `BinaryView`, `FixedSizeBinary` | `X'0102ff'` | `BLOB '\x01\x02\xff'` |
+| `Date32`, `Date64` | `DATE '2024-01-02'` | same |
+| `Time32`, `Time64` | `TIME '01:02:03.123'`, fraction digits from the unit | same |
+| `Timestamp(unit, None)` | `TIMESTAMP '2024-01-02 03:04:05.123456'`, fraction digits from the unit | same |
+| `Timestamp(unit, Some(tz))` | `TIMESTAMP '… UTC'`, the instant in UTC | `TIMESTAMPTZ '…+00'` |
+| `Dictionary` | the referenced value | same |
+
+Dates and timestamps outside years 1 to 9999 and every other type (`List`,
+`Struct`, `Map`, `Union`, `Decimal256`, negative scale, `Float16`, `Interval`,
+`Duration`) are refused before any query. The driver logs parameter and row
+counts, never values.
 
 ### Multiple Catalogs and Schemas
 
@@ -503,7 +549,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 
 ### Phase 4: Prepared Statements and Schema Inference
 
-12. Implement `AdbcStatementPrepare` using `PREPARE` / `EXECUTE`
+12. Implement `AdbcStatementPrepare` and `bind` through `StartQueryExecution.ExecutionParameters`
 13. Implement `AdbcStatementExecuteSchema` using `LIMIT 0` probe query
 14. Implement `AdbcConnectionGetInfo`
 
@@ -523,7 +569,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | Complex types (`ARRAY`, `MAP`, `STRUCT`) returned as text by `GetQueryResults` | Returned as `Utf8`; document behavior |
 | No transaction support | Document; return `ADBC_STATUS_NOT_IMPLEMENTED` for `SetAutoCommit(false)` |
 | Athena query latency (seconds to minutes) | Implement cancellation via `StopQueryExecution` |
-| Prepared statement parameters limited to `WHERE` clause | Document limitation clearly; surface as error with helpful message for unsupported placements |
+| Athena has no batch form of execution parameters | One query per bound row; the cost is documented |
 
 ---
 

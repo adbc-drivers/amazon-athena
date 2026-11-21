@@ -13,24 +13,28 @@
 // limitations under the License.
 
 use crate::backoff::Backoff;
+use crate::engine::SqlDialect;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
 use crate::results::{GetQueryResults, ResultFetcher, is_update_count_statement, select_fetcher};
-use crate::sql_text::schema_only_statement;
+use crate::sql::{null_literals, placeholder_count, render_rows, schema_only_statement};
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
-use adbc_core::error::Result;
+use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
-use arrow_array::RecordBatchReader;
-use arrow_schema::Schema;
+use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use aws_sdk_athena::Client;
 use driverbase::error::ErrorHelper as _;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 pub struct AthenaStatement {
     state: AthenaState,
     query: Option<String>,
+    prepared_placeholders: Option<usize>,
+    bound: Option<Box<dyn RecordBatchReader + Send>>,
     last_execution_mode: Option<ExecutionMode>,
     cancel_token: CancellationToken,
     current_query_id: Arc<Mutex<Option<String>>>,
@@ -41,6 +45,8 @@ impl AthenaStatement {
         Self {
             state,
             query: None,
+            prepared_placeholders: None,
+            bound: None,
             last_execution_mode: None,
             cancel_token: CancellationToken::new(),
             current_query_id: Arc::new(Mutex::new(None)),
@@ -63,10 +69,25 @@ struct QueryResult {
 }
 
 /// Submit a query to Athena and poll until it completes.
+fn cancelled_by_caller(context: &str) -> Error {
+    ErrorHelper::cancelled()
+        .context(context)
+        .message("cancelled")
+        .to_adbc()
+}
+
+fn cancelled_by_athena() -> Error {
+    ErrorHelper::cancelled()
+        .context("execute query")
+        .message("query cancelled by Athena")
+        .to_adbc()
+}
+
 async fn submit_and_wait(
     client: &Client,
     connection_configuration: &ConnectionConfiguration,
     query: &str,
+    parameters: &[String],
     cancel_token: &CancellationToken,
     current_query_id: &Arc<Mutex<Option<String>>>,
     reuse_results: bool,
@@ -92,6 +113,10 @@ async fn submit_and_wait(
         .query_execution_context(query_context)
         .result_configuration(result_config_builder.build());
 
+    if !parameters.is_empty() {
+        start_query = start_query.set_execution_parameters(Some(parameters.to_vec()));
+    }
+
     if reuse_results {
         let reuse_config = aws_sdk_athena::types::ResultReuseConfiguration::builder()
             .result_reuse_by_age_configuration(
@@ -102,6 +127,10 @@ async fn submit_and_wait(
             )
             .build();
         start_query = start_query.result_reuse_configuration(reuse_config);
+    }
+
+    if cancel_token.is_cancelled() {
+        return Err(cancelled_by_caller("start query execution"));
     }
 
     let start_resp = start_query.send().await.map_err(|e| {
@@ -123,9 +152,18 @@ async fn submit_and_wait(
     if let Ok(mut guard) = current_query_id.lock() {
         *guard = Some(query_id.clone());
     }
+    if cancel_token.is_cancelled() {
+        let _ = client
+            .stop_query_execution()
+            .query_execution_id(&query_id)
+            .send()
+            .await;
+        return Err(cancelled_by_caller("start query execution"));
+    }
     span.record("query_id", &query_id);
     tracing::debug!(
         elapsed_ms = submit_start.elapsed().as_millis(),
+        parameters = parameters.len(),
         "query submitted",
     );
 
@@ -195,25 +233,191 @@ async fn submit_and_wait(
                     .to_adbc());
             }
             aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                return Err(ErrorHelper::cancelled()
-                    .context("execute query")
-                    .message("query cancelled by Athena")
-                    .to_adbc());
+                return Err(cancelled_by_athena());
             }
             _ => {
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
-                        return Err(ErrorHelper::cancelled()
-                            .context("execute query")
-                            .message("cancelled")
-                            .to_adbc());
+                        return Err(cancelled_by_caller("execute query"));
                     }
                     _ = tokio::time::sleep(backoff.next_delay()) => {}
                 }
             }
         }
     }
+}
+
+struct QueryRunner {
+    state: AthenaState,
+    cancel_token: CancellationToken,
+    current_query_id: Arc<Mutex<Option<String>>>,
+}
+
+impl QueryRunner {
+    fn run(
+        &self,
+        query: &str,
+        parameters: &[String],
+        reuse_results: bool,
+    ) -> Result<(QueryResult, &'static dyn ResultFetcher)> {
+        let result = self.state.rt.handle().block_on(submit_and_wait(
+            &self.state.client,
+            &self.state.connection_configuration,
+            query,
+            parameters,
+            &self.cancel_token,
+            &self.current_query_id,
+            reuse_results,
+        ))?;
+        let fetcher = select_fetcher(&self.state, result.output_location.as_deref());
+        Ok((result, fetcher))
+    }
+
+    fn fetch(
+        &self,
+        query: &str,
+        parameters: &[String],
+        reuse_results: bool,
+    ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        let (result, fetcher) = self.run(query, parameters, reuse_results)?;
+        fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone())
+    }
+}
+
+struct BoundRows {
+    reader: Box<dyn RecordBatchReader + Send>,
+    sql_dialect: &'static dyn SqlDialect,
+    pending: VecDeque<Vec<String>>,
+}
+
+impl Iterator for BoundRows {
+    type Item = Result<Vec<String>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(row) = self.pending.pop_front() {
+                return Some(Ok(row));
+            }
+            let batch = match self.reader.next()? {
+                Ok(batch) => batch,
+                Err(e) => {
+                    return Some(Err(ErrorHelper::io()
+                        .context("read the bound parameters")
+                        .message(e.to_string())
+                        .to_adbc()));
+                }
+            };
+            match render_rows(self.sql_dialect, &batch) {
+                Ok(rows) => self.pending = rows.into(),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+struct ChainedResults {
+    runner: QueryRunner,
+    query: String,
+    reuse_results: bool,
+    rows: BoundRows,
+    current: Box<dyn RecordBatchReader + Send>,
+    schema: SchemaRef,
+    row_index: usize,
+    finished: bool,
+}
+
+impl ChainedResults {
+    fn open_next(&mut self) -> Result<bool> {
+        let Some(parameters) = self.rows.next().transpose()? else {
+            return Ok(false);
+        };
+        self.row_index += 1;
+        let next = self
+            .runner
+            .fetch(&self.query, &parameters, self.reuse_results)?;
+        let same_types = next
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.data_type())
+            .eq(self.schema.fields().iter().map(|field| field.data_type()));
+        if !same_types {
+            return Err(self.schema_mismatch("different column types"));
+        }
+        self.current = next;
+        Ok(true)
+    }
+
+    fn schema_mismatch(&self, difference: &str) -> Error {
+        ErrorHelper::invalid_state()
+            .context("read the results of the bound parameter rows")
+            .message(format!(
+                "the result of parameter row {} has {difference} from the first row",
+                self.row_index + 1
+            ))
+            .to_adbc()
+    }
+}
+
+impl Iterator for ChainedResults {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        loop {
+            if let Some(batch) = self.current.next() {
+                let stamped = batch.and_then(|batch| {
+                    RecordBatch::try_new(Arc::clone(&self.schema), batch.columns().to_vec())
+                        .map_err(|e| {
+                            ArrowError::ExternalError(Box::new(
+                                ErrorHelper::internal(driverbase::location!())
+                                    .context("read the results of the bound parameter rows")
+                                    .message(e.to_string())
+                                    .to_adbc(),
+                            ))
+                        })
+                });
+                self.finished = stamped.is_err();
+                return Some(stamped);
+            }
+            match self.open_next() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.finished = true;
+                    return None;
+                }
+                Err(e) => {
+                    self.finished = true;
+                    return Some(Err(ArrowError::ExternalError(Box::new(e))));
+                }
+            }
+        }
+    }
+}
+
+impl RecordBatchReader for ChainedResults {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+fn column_count_mismatch(placeholders: usize, columns: usize) -> Error {
+    ErrorHelper::invalid_argument()
+        .context("execute the bound parameters")
+        .message(format!(
+            "statement has {placeholders} placeholders but {columns} columns are bound"
+        ))
+        .to_adbc()
+}
+
+fn no_bound_rows() -> Error {
+    ErrorHelper::invalid_argument()
+        .context("execute the bound parameters")
+        .message("the bound parameters hold no rows")
+        .to_adbc()
 }
 
 impl AthenaStatement {
@@ -225,31 +429,68 @@ impl AthenaStatement {
         })
     }
 
+    fn runner(&self) -> QueryRunner {
+        QueryRunner {
+            state: self.state.clone(),
+            cancel_token: self.cancel_token.clone(),
+            current_query_id: Arc::clone(&self.current_query_id),
+        }
+    }
+
     fn run_query_and_select_fetcher(
         &mut self,
         query: &str,
+        parameters: &[String],
         reuse_results: bool,
     ) -> Result<(QueryResult, &'static dyn ResultFetcher)> {
         self.last_execution_mode = None;
-        let result = self.run_query(query, reuse_results)?;
-        let fetcher = select_fetcher(&self.state, result.output_location.as_deref());
+        let (result, fetcher) = self.runner().run(query, parameters, reuse_results)?;
         self.last_execution_mode = Some(fetcher.execution_mode());
         Ok((result, fetcher))
     }
 
-    fn run_query(&self, query: &str, reuse_results: bool) -> Result<QueryResult> {
-        self.state.rt.handle().block_on(submit_and_wait(
-            &self.state.client,
-            &self.state.connection_configuration,
-            query,
-            &self.cancel_token,
-            &self.current_query_id,
-            reuse_results,
-        ))
+    fn placeholder_count(&self, query: &str) -> Result<usize> {
+        match self.prepared_placeholders {
+            Some(count) => Ok(count),
+            None => placeholder_count(query, self.state.engine.sql_dialect().lexing_rules()),
+        }
+    }
+
+    fn take_bound_rows(&mut self, query: &str) -> Result<Option<BoundRows>> {
+        let Some(reader) = self.bound.as_ref() else {
+            let placeholders = self.placeholder_count(query).unwrap_or(0);
+            if placeholders > 0 {
+                return Err(ErrorHelper::invalid_state()
+                    .context("execute the statement")
+                    .message(format!("{placeholders} parameters are not bound"))
+                    .to_adbc());
+            }
+            return Ok(None);
+        };
+        let placeholders = self.placeholder_count(query)?;
+        if placeholders == 0 {
+            return Err(ErrorHelper::invalid_argument()
+                .context("execute the bound parameters")
+                .message("the statement has no placeholders but parameters are bound")
+                .to_adbc());
+        }
+        let columns = reader.schema().fields().len();
+        if columns != placeholders {
+            return Err(column_count_mismatch(placeholders, columns));
+        }
+        Ok(self.bound.take().map(|reader| BoundRows {
+            reader,
+            sql_dialect: self.state.engine.sql_dialect(),
+            pending: VecDeque::new(),
+        }))
     }
 
     fn execute_partitions_csv(&self, query: &str) -> Result<PartitionedResult> {
-        let result = self.run_query(query, self.state.connection_configuration.reuse_results)?;
+        let (result, _) = self.runner().run(
+            query,
+            &[],
+            self.state.connection_configuration.reuse_results,
+        )?;
         let csv_location = result.output_location.ok_or_else(|| {
             ErrorHelper::not_supported()
                 .context("partition query results")
@@ -277,39 +518,73 @@ impl AthenaStatement {
 }
 
 impl Statement for AthenaStatement {
-    fn bind(&mut self, _batch: arrow_array::RecordBatch) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("bind not implemented")
-            .to_adbc())
+    fn bind(&mut self, batch: RecordBatch) -> Result<()> {
+        let schema = batch.schema();
+        self.bound = Some(Box::new(RecordBatchIterator::new([Ok(batch)], schema)));
+        Ok(())
     }
 
-    fn bind_stream(&mut self, _reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("bind_stream not implemented")
-            .to_adbc())
+    fn bind_stream(&mut self, reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
+        self.bound = Some(reader);
+        Ok(())
     }
 
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         self.reset_cancel_state();
         let query = self.require_query()?;
-        let (result, fetcher) = self.run_query_and_select_fetcher(
-            &query,
-            self.state.connection_configuration.reuse_results,
-        )?;
-        fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone())
+        let reuse_results = self.state.connection_configuration.reuse_results;
+        let Some(mut rows) = self.take_bound_rows(&query)? else {
+            let (result, fetcher) =
+                self.run_query_and_select_fetcher(&query, &[], reuse_results)?;
+            return fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone());
+        };
+        let first = rows.next().ok_or_else(no_bound_rows)??;
+        let (result, fetcher) = self.run_query_and_select_fetcher(&query, &first, reuse_results)?;
+        let current = fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone())?;
+        Ok(Box::new(ChainedResults {
+            runner: self.runner(),
+            query,
+            reuse_results,
+            rows,
+            schema: current.schema(),
+            current,
+            row_index: 0,
+            finished: false,
+        }))
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
         self.reset_cancel_state();
         let query = self.require_query()?;
-        let (result, fetcher) = self.run_query_and_select_fetcher(
-            &query,
-            self.state.connection_configuration.reuse_results,
-        )?;
-        if !is_update_count_statement(result.substatement_type.as_deref()) {
-            return Ok(None);
+        let reuse_results = self.state.connection_configuration.reuse_results;
+        let Some(rows) = self.take_bound_rows(&query)? else {
+            let (result, fetcher) =
+                self.run_query_and_select_fetcher(&query, &[], reuse_results)?;
+            if !is_update_count_statement(result.substatement_type.as_deref()) {
+                return Ok(None);
+            }
+            return fetcher.update_count(&self.state, &result.query_id, self.cancel_token.clone());
+        };
+        let mut total: Option<i64> = Some(0);
+        let mut executed = 0;
+        for parameters in rows {
+            let (result, fetcher) =
+                self.run_query_and_select_fetcher(&query, &parameters?, reuse_results)?;
+            executed += 1;
+            let count = if is_update_count_statement(result.substatement_type.as_deref()) {
+                fetcher.update_count(&self.state, &result.query_id, self.cancel_token.clone())?
+            } else {
+                None
+            };
+            total = total
+                .zip(count)
+                .and_then(|(total, count)| total.checked_add(count));
         }
-        fetcher.update_count(&self.state, &result.query_id, self.cancel_token.clone())
+        if executed == 0 {
+            return Err(no_bound_rows());
+        }
+        tracing::debug!(rows = executed, "executed the bound parameter rows");
+        Ok(total)
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
@@ -317,7 +592,19 @@ impl Statement for AthenaStatement {
         let query = self.require_query()?;
         match schema_only_statement(self.state.engine.sql_dialect(), &query)? {
             Some(schema_only) => {
-                let (result, fetcher) = self.run_query_and_select_fetcher(&schema_only, false)?;
+                let placeholders = self.placeholder_count(&query).unwrap_or(0);
+                let parameters = match &self.bound {
+                    Some(reader) => {
+                        let columns = reader.schema().fields().len();
+                        if columns != placeholders {
+                            return Err(column_count_mismatch(placeholders, columns));
+                        }
+                        null_literals(self.state.engine.sql_dialect(), &reader.schema())
+                    }
+                    None => vec!["NULL".to_string(); placeholders],
+                };
+                let (result, fetcher) =
+                    self.run_query_and_select_fetcher(&schema_only, &parameters, false)?;
                 let schema =
                     fetcher.schema(&self.state, &result.query_id, self.cancel_token.clone())?;
                 Ok(schema.as_ref().clone())
@@ -330,6 +617,12 @@ impl Statement for AthenaStatement {
         self.reset_cancel_state();
         let query = self.require_query()?;
 
+        if self.bound.is_some() {
+            return Err(ErrorHelper::not_supported()
+                .context("partition query results")
+                .message("partitioned reads are not supported with bound parameters")
+                .to_adbc());
+        }
         if self.state.connection_configuration.execution_mode == ExecutionMode::GetQueryResultStream
         {
             return Err(ErrorHelper::not_supported()
@@ -343,19 +636,38 @@ impl Statement for AthenaStatement {
     }
 
     fn get_parameter_schema(&self) -> Result<Schema> {
-        Err(ErrorHelper::not_implemented()
-            .message("get_parameter_schema not implemented")
-            .to_adbc())
+        let placeholders = self.prepared_placeholders.ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .context("get the parameter schema")
+                .message("the statement is not prepared")
+                .to_adbc()
+        })?;
+        Ok(Schema::new(
+            (0..placeholders)
+                .map(|_| Field::new("", DataType::Null, true))
+                .collect::<Vec<_>>(),
+        ))
     }
 
     fn prepare(&mut self) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("prepare not implemented")
-            .to_adbc())
+        let query = self.require_query()?;
+        let placeholders =
+            placeholder_count(&query, self.state.engine.sql_dialect().lexing_rules()).map_err(
+                |e| {
+                    ErrorHelper::not_supported()
+                        .context("prepare the statement")
+                        .message(e.message)
+                        .to_adbc()
+                },
+            )?;
+        self.prepared_placeholders = Some(placeholders);
+        Ok(())
     }
 
     fn set_sql_query(&mut self, query: impl AsRef<str>) -> Result<()> {
         self.query = Some(query.as_ref().to_string());
+        self.prepared_placeholders = None;
+        self.bound = None;
         Ok(())
     }
 
@@ -440,7 +752,10 @@ mod tests {
     use adbc_core::error::{Error, Result, Status};
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
-    use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{
+        ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchIterator, RecordBatchOptions,
+        StringArray, new_null_array,
+    };
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::Schema;
     use arrow_schema::{DataType, Field};
@@ -455,6 +770,7 @@ mod tests {
     use aws_sdk_athena::operation::start_query_execution::{
         StartQueryExecutionError, StartQueryExecutionOutput,
     };
+    use aws_sdk_athena::operation::stop_query_execution::StopQueryExecutionOutput;
     use aws_sdk_athena::types::error::{InternalServerException, InvalidRequestException};
     use aws_sdk_athena::types::{
         ColumnInfo, Datum, QueryExecution, QueryExecutionState, QueryExecutionStatus,
@@ -828,11 +1144,11 @@ mod tests {
             .build()
     }
 
-    fn text_result(name: &str, athena_type: &str, value: &str) -> Rule {
+    fn text_result_set(name: &str, athena_type: &str, value: &str) -> ResultSet {
         let metadata = ResultSetMetadata::builder()
             .column_info(column_info(name, athena_type))
             .build();
-        let result_set = ResultSet::builder()
+        ResultSet::builder()
             .result_set_metadata(metadata)
             .rows(
                 Row::builder()
@@ -844,7 +1160,24 @@ mod tests {
                     .data(Datum::builder().var_char_value(value).build())
                     .build(),
             )
-            .build();
+            .build()
+    }
+
+    fn text_results_in_order(result_sets: &[ResultSet]) -> Rule {
+        let mut results = mock!(Client::get_query_results).sequence();
+        for result_set in result_sets {
+            let result_set = result_set.clone();
+            results = results.output(move || {
+                GetQueryResultsOutput::builder()
+                    .result_set(result_set.clone())
+                    .build()
+            });
+        }
+        results.build()
+    }
+
+    fn text_result(name: &str, athena_type: &str, value: &str) -> Rule {
+        let result_set = text_result_set(name, athena_type, value);
         mock!(Client::get_query_results)
             .sequence()
             .output(move || {
@@ -895,16 +1228,26 @@ mod tests {
         statement
     }
 
+    fn driver_error(e: ArrowError) -> Error {
+        match e {
+            ArrowError::ExternalError(source) => match source.downcast::<Error>() {
+                Ok(driver) => *driver,
+                Err(source) => ErrorHelper::internal(driverbase::location!())
+                    .message(source.to_string())
+                    .to_adbc(),
+            },
+            other => ErrorHelper::internal(driverbase::location!())
+                .message(other.to_string())
+                .to_adbc(),
+        }
+    }
+
     fn row_count(statement: &mut AthenaStatement) -> Result<usize> {
         let reader = statement.execute()?;
         reader
             .map(|b| b.map(|b| b.num_rows()))
-            .sum::<std::result::Result<usize, arrow_schema::ArrowError>>()
-            .map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
-                    .message(e.to_string())
-                    .to_adbc()
-            })
+            .sum::<std::result::Result<usize, ArrowError>>()
+            .map_err(driver_error)
     }
 
     fn last_execution_mode(statement: &AthenaStatement) -> Result<String> {
@@ -918,6 +1261,71 @@ mod tests {
             OptionStatement::Other("athena.statement.result_fetcher".to_string()),
             OptionValue::String("GetQueryResultStream".to_string()),
         )
+    }
+
+    type RecordedRequests = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+    fn recorded_start_query_execution(requests: &RecordedRequests) -> Rule {
+        let requests = Arc::clone(requests);
+        mock!(Client::start_query_execution)
+            .match_requests(move |request| {
+                if let Ok(mut recorded) = requests.lock() {
+                    recorded.push((
+                        request.query_string().unwrap_or_default().to_string(),
+                        request.execution_parameters().to_vec(),
+                    ));
+                }
+                true
+            })
+            .sequence()
+            .output(|| {
+                StartQueryExecutionOutput::builder()
+                    .query_execution_id("query-1")
+                    .build()
+            })
+            .repeatedly()
+            .build()
+    }
+
+    fn recorded(requests: &RecordedRequests) -> Vec<(String, Vec<String>)> {
+        requests
+            .lock()
+            .map(|recorded| recorded.clone())
+            .unwrap_or_else(|e| panic!("recorded requests poisoned: {e}"))
+    }
+
+    fn int32_column(values: Vec<Option<i32>>) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("0", DataType::Int32, true)])),
+            vec![Arc::new(Int32Array::from(values))],
+        )
+        .unwrap_or_else(|e| panic!("could not build the parameter batch: {e}"))
+    }
+
+    fn parameter_stream(batches: Vec<RecordBatch>) -> Box<dyn RecordBatchReader + Send> {
+        let schema = int32_column(vec![]).schema();
+        Box::new(RecordBatchIterator::new(
+            batches.into_iter().map(Ok),
+            schema,
+        ))
+    }
+
+    fn two_int_columns() -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("0", DataType::Int32, true),
+                Field::new("1", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![2])),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("could not build the parameter batch: {e}"))
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
     }
 
     mod execute {
@@ -1274,6 +1682,34 @@ mod tests {
         use super::*;
 
         #[rstest]
+        fn test_sends_a_prepare_statement_without_binding_its_placeholders(
+            text_results_one_row: Rule,
+        ) -> Result<()> {
+            let requests = RecordedRequests::default();
+            let [_, poll] = query_succeeds_with(None, Some("PREPARE"));
+            let start = recorded_start_query_execution(&requests);
+            let page = update_count_result(None);
+            let mut statement = statement(
+                engine_v3(),
+                &[&start, &poll, &page, &text_results_one_row],
+                &offline_stream_stub(vec![]),
+            );
+            statement.set_sql_query("PREPARE p FROM SELECT * FROM t WHERE x = ?")?;
+
+            let affected = statement.execute_update();
+
+            assert_that!(affected, ok(eq(&None)));
+            assert_that!(
+                recorded(&requests),
+                elements_are![eq(&(
+                    "PREPARE p FROM SELECT * FROM t WHERE x = ?".to_string(),
+                    strings(&[])
+                ))]
+            );
+            Ok(())
+        }
+
+        #[rstest]
         #[case::one_row(vec![vec![Some(2)]], Some(2))]
         #[case::after_an_empty_batch(vec![vec![], vec![Some(3)]], Some(3))]
         #[case::no_rows(vec![], None)]
@@ -1603,6 +2039,782 @@ mod tests {
                 ])
             );
             Ok(())
+        }
+    }
+
+    mod bound_parameters {
+        use super::*;
+
+        mod execute {
+            use super::*;
+
+            #[rstest]
+            fn test_starts_one_query_per_bound_row_after_prepare(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT 1 + ?")?;
+                statement.bind(int32_column(vec![Some(1), None]))?;
+                statement.prepare()?;
+
+                row_count(&mut statement)?;
+
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![
+                        eq(&("SELECT 1 + ?".to_string(), strings(&["INTEGER '1'"]))),
+                        eq(&(
+                            "SELECT 1 + ?".to_string(),
+                            strings(&["CAST(NULL AS INTEGER)"])
+                        )),
+                    ]
+                );
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_concatenates_the_results_of_the_bound_rows(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let [start, poll] = query_succeeds_with(None, None);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT 1 + ?")?;
+                statement.bind(int32_column(vec![Some(1), None]))?;
+
+                let read = row_count(&mut statement);
+
+                assert_that!(read, ok(eq(&2)));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_reads_each_bound_row_through_the_result_stream_on_duckdb(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let [start, poll] = query_succeeds_with(None, None);
+                let stream = offline_stream_stub(vec![
+                    arrow_response(two_row_body()),
+                    arrow_response(two_row_body()),
+                ]);
+                let mut statement = statement(
+                    athena_duckdb(),
+                    &[&start, &poll, &text_results_one_row],
+                    &stream,
+                );
+                statement.set_sql_query("SELECT 1 + ?")?;
+                statement.bind(int32_column(vec![Some(1), Some(2)]))?;
+
+                let read = row_count(&mut statement);
+
+                assert_that!(read, ok(eq(&4)));
+                assert_that!(request_count(&stream), eq(2));
+                assert_that!(text_results_one_row.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_skips_empty_batches_in_a_bound_stream(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind_stream(parameter_stream(vec![
+                    int32_column(vec![]),
+                    int32_column(vec![Some(7)]),
+                    int32_column(vec![]),
+                    int32_column(vec![Some(8)]),
+                    int32_column(vec![]),
+                ]))?;
+
+                let read = row_count(&mut statement);
+
+                assert_that!(read, ok(eq(&2)));
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![
+                        eq(&("SELECT ?".to_string(), strings(&["INTEGER '7'"]))),
+                        eq(&("SELECT ?".to_string(), strings(&["INTEGER '8'"]))),
+                    ]
+                );
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_starts_the_next_rows_query_only_after_the_previous_result_is_exhausted(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(1), Some(2)]))?;
+
+                let mut reader = statement.execute()?;
+                let first = reader.next().map(|batch| batch.map(|b| b.num_rows()));
+
+                assert_that!(first, some(ok(eq(&1))));
+                assert_that!(recorded(&requests), len(eq(1)));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_keeps_the_first_rows_column_names_when_a_later_row_renames_them() -> Result<()>
+            {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let first = text_result_set("(1 + 1)", "integer", "2");
+                let second = text_result_set("(1 + 2)", "integer", "3");
+                let results =
+                    text_results_in_order(&[first.clone(), first, second.clone(), second]);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &results],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT 1 + ?")?;
+                statement.bind(int32_column(vec![Some(1), Some(2)]))?;
+
+                let reader = statement.execute()?;
+                let schema = reader.schema();
+                let names = reader
+                    .map(|batch| batch.map(|b| b.schema().field(0).name().clone()))
+                    .collect::<std::result::Result<Vec<_>, ArrowError>>();
+
+                assert_that!(schema.field(0).name(), eq("(1 + 1)"));
+                assert_that!(names, ok(elements_are![eq("(1 + 1)"), eq("(1 + 1)")]));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_does_not_start_the_next_rows_query_after_cancel(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let [start, poll] = query_succeeds_with(None, None);
+                let stop = mock!(Client::stop_query_execution)
+                    .then_output(|| StopQueryExecutionOutput::builder().build());
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row, &stop],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(1), Some(2)]))?;
+
+                let mut reader = statement.execute()?;
+                reader.next();
+                statement.cancel()?;
+                let rest = reader.next().map(|batch| batch.map(|_| ()));
+
+                assert_that!(
+                    rest,
+                    some(err(displays_as(contains_substring("cancelled"))))
+                );
+                assert_that!(start.num_calls(), eq(1));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_ends_the_reader_after_a_failed_rows_query() -> Result<()> {
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = mock!(Client::start_query_execution)
+                    .sequence()
+                    .output(|| {
+                        StartQueryExecutionOutput::builder()
+                            .query_execution_id("query-1")
+                            .build()
+                    })
+                    .error(|| {
+                        StartQueryExecutionError::InvalidRequestException(
+                            InvalidRequestException::builder()
+                                .message("bad parameter")
+                                .meta(
+                                    ErrorMetadata::builder()
+                                        .code("InvalidRequestException")
+                                        .message("bad parameter")
+                                        .build(),
+                                )
+                                .build(),
+                        )
+                    })
+                    .build();
+                let first = text_result_set("n", "integer", "1");
+                let results = text_results_in_order(&[first.clone(), first]);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &results],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(1), Some(2), Some(3)]))?;
+
+                let mut reader = statement.execute()?;
+                let first_row = reader.next().map(|batch| batch.map(|b| b.num_rows()));
+                let failure = reader
+                    .next()
+                    .map(|batch| batch.map(|_| ()).map_err(driver_error));
+                let after = reader.next().map(|batch| batch.map(|_| ()));
+
+                assert_that!(first_row, some(ok(eq(&1))));
+                assert_that!(
+                    failure,
+                    some(err(field!(&Error.status, eq(Status::InvalidArguments))))
+                );
+                assert_that!(after, none());
+                assert_that!(start.num_calls(), eq(2));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_fails_when_a_later_row_returns_a_different_schema() -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let first = text_result_set("n", "integer", "1");
+                let second = text_result_set("s", "varchar", "a");
+                let results =
+                    text_results_in_order(&[first.clone(), first, second.clone(), second]);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &results],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(1), Some(2)]))?;
+
+                let read = row_count(&mut statement);
+
+                assert_that!(
+                    read,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidState)),
+                        displays_as(contains_substring("row 2")),
+                        displays_as(contains_substring("different column types")),
+                    ])
+                );
+                Ok(())
+            }
+
+            fn two_rows_without_columns() -> RecordBatch {
+                RecordBatch::try_new_with_options(
+                    Arc::new(Schema::empty()),
+                    vec![],
+                    &RecordBatchOptions::new().with_row_count(Some(2)),
+                )
+                .unwrap_or_else(|e| panic!("could not build the parameter batch: {e}"))
+            }
+
+            #[rstest]
+            #[case::unbound_placeholders("SELECT ?", None, Status::InvalidState, "not bound")]
+            #[case::more_columns_than_placeholders(
+                "SELECT ?",
+                Some(two_int_columns()),
+                Status::InvalidArguments,
+                "1 placeholders but 2 columns"
+            )]
+            #[case::bound_data_without_placeholders(
+                "SELECT 1",
+                Some(int32_column(vec![Some(1)])),
+                Status::InvalidArguments,
+                "no placeholders"
+            )]
+            #[case::bound_rows_without_columns(
+                "SELECT 1",
+                Some(two_rows_without_columns()),
+                Status::InvalidArguments,
+                "no placeholders"
+            )]
+            #[case::no_rows(
+                "SELECT ?",
+                Some(int32_column(vec![])),
+                Status::InvalidArguments,
+                "no rows"
+            )]
+            fn test_fails_without_starting_a_query(
+                #[case] sql: &str,
+                #[case] bound: Option<RecordBatch>,
+                #[case] status: Status,
+                #[case] message: &str,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query(sql)?;
+                if let Some(batch) = bound {
+                    statement.bind(batch)?;
+                }
+
+                let result = statement.execute().map(|_| ());
+
+                assert_that!(
+                    result,
+                    err(all![
+                        field!(&Error.status, eq(status)),
+                        displays_as(contains_substring(message)),
+                    ])
+                );
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_fails_without_starting_a_query_on_an_unterminated_token(
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("SELECT ?, '")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+
+                let result = statement.execute().map(|_| ());
+
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            #[case::over_long_literal(
+                Arc::new(StringArray::from(vec!["x".repeat(1023)])) as ArrayRef,
+                Status::InvalidArguments
+            )]
+            #[case::unsupported_type(new_null_array(&DataType::Float16, 1), Status::NotImplemented)]
+            fn test_fails_without_starting_a_query_when_a_value_cannot_be_rendered(
+                #[case] column: ArrayRef,
+                #[case] status: Status,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![Field::new(
+                            "0",
+                            column.data_type().clone(),
+                            true,
+                        )])),
+                        vec![column],
+                    )
+                    .unwrap_or_else(|e| panic!("could not build the parameter batch: {e}")),
+                )?;
+
+                let result = statement.execute().map(|_| ());
+
+                assert_that!(result, err(field!(&Error.status, eq(status))));
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_keeps_the_bound_parameters_when_a_check_fails(
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("SELECT ?, ?")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+                let refused = statement.execute().map(|_| ());
+
+                let partitions = statement.execute_partitions().map(|_| ());
+
+                assert_that!(
+                    refused,
+                    err(field!(&Error.status, eq(Status::InvalidArguments)))
+                );
+                assert_that!(
+                    partitions,
+                    err(displays_as(contains_substring(
+                        "not supported with bound parameters"
+                    )))
+                );
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_consumes_the_bound_parameters_on_execute(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let [start, poll] = query_succeeds_with(None, None);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+                row_count(&mut statement)?;
+
+                let second = statement.execute().map(|_| ());
+
+                assert_that!(
+                    second,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidState)),
+                        displays_as(contains_substring("not bound")),
+                    ])
+                );
+                assert_that!(start.num_calls(), eq(1));
+                Ok(())
+            }
+        }
+
+        mod execute_update {
+            use super::*;
+
+            #[rstest]
+            fn test_sums_the_update_counts_of_the_bound_rows() -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] =
+                    query_succeeds_with(Some("s3://bucket/results/query-1.csv"), Some("INSERT"));
+                let start = recorded_start_query_execution(&requests);
+                let page = update_count_result(Some(2));
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &page],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("INSERT INTO t VALUES (?)")?;
+                statement.bind(int32_column(vec![Some(1), Some(2), Some(3)]))?;
+
+                let affected = statement.execute_update();
+
+                assert_that!(affected, ok(eq(&Some(6))));
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![
+                        eq(&(
+                            "INSERT INTO t VALUES (?)".to_string(),
+                            strings(&["INTEGER '1'"])
+                        )),
+                        eq(&(
+                            "INSERT INTO t VALUES (?)".to_string(),
+                            strings(&["INTEGER '2'"])
+                        )),
+                        eq(&(
+                            "INSERT INTO t VALUES (?)".to_string(),
+                            strings(&["INTEGER '3'"])
+                        )),
+                    ]
+                );
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_reports_no_count_when_any_row_has_no_count() -> Result<()> {
+                let [start, poll] =
+                    query_succeeds_with(Some("s3://bucket/results/query-1.csv"), Some("INSERT"));
+                let page = mock!(Client::get_query_results)
+                    .sequence()
+                    .output(|| GetQueryResultsOutput::builder().update_count(2).build())
+                    .output(|| GetQueryResultsOutput::builder().build())
+                    .build();
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &page],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("INSERT INTO t VALUES (?)")?;
+                statement.bind(int32_column(vec![Some(1), Some(2)]))?;
+
+                let affected = statement.execute_update();
+
+                assert_that!(affected, ok(eq(&None)));
+                assert_that!(start.num_calls(), eq(2));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_fails_without_starting_a_query_when_no_rows_are_bound(
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("INSERT INTO t VALUES (?)")?;
+                statement.bind_stream(parameter_stream(vec![
+                    int32_column(vec![]),
+                    int32_column(vec![]),
+                ]))?;
+
+                let affected = statement.execute_update();
+
+                assert_that!(
+                    affected,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidArguments)),
+                        displays_as(contains_substring("no rows")),
+                    ])
+                );
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+        }
+
+        mod execute_schema {
+            use super::*;
+
+            #[rstest]
+            fn test_sends_null_for_every_placeholder(text_results_one_row: Rule) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ? + ? AS n")?;
+
+                statement.execute_schema()?;
+
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![eq(&(
+                        "SELECT * FROM (\nSELECT ? + ? AS n\n) AS _adbc_schema_only LIMIT 0"
+                            .to_string(),
+                        strings(&["NULL", "NULL"])
+                    ))]
+                );
+                Ok(())
+            }
+        }
+
+        mod execute_schema_with_bound_parameters {
+            use super::*;
+
+            #[rstest]
+            fn test_sends_a_typed_null_per_bound_column(text_results_one_row: Rule) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ? + ? AS n")?;
+                statement.bind(two_int_columns())?;
+
+                statement.execute_schema()?;
+
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![eq(&(
+                        "SELECT * FROM (\nSELECT ? + ? AS n\n) AS _adbc_schema_only LIMIT 0"
+                            .to_string(),
+                        strings(&["CAST(NULL AS INTEGER)", "CAST(NULL AS INTEGER)"])
+                    ))]
+                );
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_refuses_a_column_count_mismatch_before_any_query(
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("SELECT ? + ? AS n")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+
+                let schema = statement.execute_schema();
+
+                assert_that!(
+                    schema,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidArguments)),
+                        displays_as(contains_substring("2 placeholders but 1 columns")),
+                    ])
+                );
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_keeps_the_bound_parameters_bound_for_execute(
+                text_results_one_row: Rule,
+            ) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(4)]))?;
+                statement.execute_schema()?;
+
+                row_count(&mut statement)?;
+
+                assert_that!(
+                    recorded(&requests)
+                        .last()
+                        .map(|(_, parameters)| parameters.clone()),
+                    some(eq(&strings(&["INTEGER '4'"])))
+                );
+                Ok(())
+            }
+        }
+
+        mod execute_partitions {
+            use super::*;
+
+            #[rstest]
+            fn test_fails_as_not_supported_with_bound_parameters(
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+
+                let result = statement.execute_partitions().map(|_| ());
+
+                assert_that!(
+                    result,
+                    err(all![
+                        field!(&Error.status, eq(Status::NotImplemented)),
+                        displays_as(contains_substring("not supported with bound parameters")),
+                    ])
+                );
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+        }
+
+        mod prepare {
+            use super::*;
+
+            #[rstest]
+            #[case::no_placeholders("SELECT 1", Schema::empty())]
+            #[case::skips_a_question_mark_inside_a_string(
+                "SELECT ?, '?', ?",
+                Schema::new(vec![
+                    Field::new("", DataType::Null, true),
+                    Field::new("", DataType::Null, true),
+                ])
+            )]
+            fn test_reports_one_null_field_per_placeholder(
+                #[case] sql: &str,
+                #[case] expected: Schema,
+                refuses_start_query_execution: Rule,
+            ) -> Result<()> {
+                let mut statement = offline_statement(&[&refuses_start_query_execution]);
+                statement.set_sql_query(sql)?;
+
+                statement.prepare()?;
+
+                assert_that!(statement.get_parameter_schema(), ok(eq(&expected)));
+                assert_that!(refuses_start_query_execution.num_calls(), eq(0));
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_fails_without_a_query() {
+                let mut statement = offline_statement(&[]);
+
+                let result = statement.prepare();
+
+                assert_that!(result, err(field!(&Error.status, eq(Status::InvalidState))));
+            }
+
+            #[rstest]
+            fn test_fails_on_an_unterminated_token() -> Result<()> {
+                let mut statement = offline_statement(&[]);
+                statement.set_sql_query("SELECT /* ?")?;
+
+                let result = statement.prepare();
+
+                assert_that!(
+                    result,
+                    err(field!(&Error.status, eq(Status::NotImplemented)))
+                );
+                Ok(())
+            }
+        }
+
+        mod get_parameter_schema {
+            use super::*;
+
+            #[rstest]
+            fn test_fails_before_prepare() -> Result<()> {
+                let mut statement = offline_statement(&[]);
+                statement.set_sql_query("SELECT ?")?;
+
+                let schema = statement.get_parameter_schema();
+
+                assert_that!(
+                    schema,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidState)),
+                        displays_as(contains_substring("not prepared")),
+                    ])
+                );
+                Ok(())
+            }
+        }
+
+        mod set_sql_query {
+            use super::*;
+
+            #[rstest]
+            fn test_clears_the_prepared_state() -> Result<()> {
+                let mut statement = offline_statement(&[]);
+                statement.set_sql_query("SELECT ?")?;
+                statement.prepare()?;
+
+                statement.set_sql_query("SELECT ?, ?")?;
+
+                assert_that!(
+                    statement.get_parameter_schema(),
+                    err(field!(&Error.status, eq(Status::InvalidState)))
+                );
+                Ok(())
+            }
+
+            #[rstest]
+            fn test_clears_the_bound_parameters(text_results_one_row: Rule) -> Result<()> {
+                let requests = RecordedRequests::default();
+                let [_, poll] = query_succeeds_with(None, None);
+                let start = recorded_start_query_execution(&requests);
+                let mut statement = statement(
+                    engine_v3(),
+                    &[&start, &poll, &text_results_one_row],
+                    &offline_stream_stub(vec![]),
+                );
+                statement.set_sql_query("SELECT ?")?;
+                statement.bind(int32_column(vec![Some(1)]))?;
+
+                statement.set_sql_query("SELECT 1")?;
+                row_count(&mut statement)?;
+
+                assert_that!(
+                    recorded(&requests),
+                    elements_are![eq(&("SELECT 1".to_string(), strings(&[])))]
+                );
+                Ok(())
+            }
         }
     }
 }

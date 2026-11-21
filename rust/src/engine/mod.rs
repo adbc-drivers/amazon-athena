@@ -16,6 +16,8 @@ mod dialect;
 mod routing;
 
 pub(crate) use dialect::SqlDialect;
+#[cfg(test)]
+pub(crate) use dialect::{DuckDbDialect, TrinoDialect};
 pub(crate) use routing::ResultRouting;
 
 pub(crate) struct EngineProfile {
