@@ -33,7 +33,7 @@ static V3: EngineProfile = EngineProfile {
 };
 
 static DUCKDB: EngineProfile = EngineProfile {
-    version_string: "Athena DuckDB",
+    version_string: "DuckDB",
     sql_dialect: &dialect::DuckDbDialect,
     result_routing: &routing::DUCKDB_ROUTING,
 };
@@ -42,7 +42,7 @@ impl EngineProfile {
     pub(crate) fn from_version_string(version_string: &str) -> Option<&'static Self> {
         match version_string {
             "Athena engine version 3" => Some(&V3),
-            "Athena DuckDB" => Some(&DUCKDB),
+            "DuckDB" => Some(&DUCKDB),
             _ => None,
         }
     }
@@ -71,7 +71,7 @@ mod tests {
 
         #[rstest]
         #[case("Athena engine version 3")]
-        #[case("Athena DuckDB")]
+        #[case("DuckDB")]
         fn test_recognizes_the_version_string_of_each_engine(#[case] version_string: &str) {
             assert_that!(
                 EngineProfile::from_version_string(version_string)
@@ -82,7 +82,9 @@ mod tests {
 
         #[rstest]
         #[case("Athena engine version 4")]
+        #[case("Athena DuckDB")]
         #[case("AthenaDuckDB")]
+        #[case("duckdb")]
         #[case("athena duckdb")]
         #[case("Athena DuckDB version 2.0")]
         #[case("")]
