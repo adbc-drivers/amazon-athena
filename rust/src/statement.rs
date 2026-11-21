@@ -69,6 +69,20 @@ struct QueryResult {
 }
 
 /// Submit a query to Athena and poll until it completes.
+fn cancelled_by_caller(context: &str) -> Error {
+    ErrorHelper::cancelled()
+        .context(context)
+        .message("cancelled")
+        .to_adbc()
+}
+
+fn cancelled_by_athena() -> Error {
+    ErrorHelper::cancelled()
+        .context("execute query")
+        .message("query cancelled by Athena")
+        .to_adbc()
+}
+
 async fn submit_and_wait(
     client: &Client,
     connection_configuration: &ConnectionConfiguration,
@@ -116,10 +130,7 @@ async fn submit_and_wait(
     }
 
     if cancel_token.is_cancelled() {
-        return Err(ErrorHelper::cancelled()
-            .context("start query execution")
-            .message("cancelled")
-            .to_adbc());
+        return Err(cancelled_by_caller("start query execution"));
     }
 
     let start_resp = start_query.send().await.map_err(|e| {
@@ -147,10 +158,7 @@ async fn submit_and_wait(
             .query_execution_id(&query_id)
             .send()
             .await;
-        return Err(ErrorHelper::cancelled()
-            .context("start query execution")
-            .message("cancelled")
-            .to_adbc());
+        return Err(cancelled_by_caller("start query execution"));
     }
     span.record("query_id", &query_id);
     tracing::debug!(
@@ -225,19 +233,13 @@ async fn submit_and_wait(
                     .to_adbc());
             }
             aws_sdk_athena::types::QueryExecutionState::Cancelled => {
-                return Err(ErrorHelper::cancelled()
-                    .context("execute query")
-                    .message("query cancelled by Athena")
-                    .to_adbc());
+                return Err(cancelled_by_athena());
             }
             _ => {
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
-                        return Err(ErrorHelper::cancelled()
-                            .context("execute query")
-                            .message("cancelled")
-                            .to_adbc());
+                        return Err(cancelled_by_caller("execute query"));
                     }
                     _ = tokio::time::sleep(backoff.next_delay()) => {}
                 }
