@@ -667,12 +667,12 @@ mod tests {
 
     fn engine_v3() -> &'static EngineProfile {
         EngineProfile::from_version_string("Athena engine version 3")
-            .unwrap_or_else(|| panic!("engine version 3 is not a recognized engine"))
+            .expect("a known engine version is not recognized")
     }
 
     fn athena_duckdb() -> &'static EngineProfile {
-        EngineProfile::from_version_string("Athena DuckDB")
-            .unwrap_or_else(|| panic!("Athena DuckDB is not a recognized engine"))
+        EngineProfile::from_version_string("DuckDB")
+            .expect("a known engine version is not recognized")
     }
 
     fn offline_state(
