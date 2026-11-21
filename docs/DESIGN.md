@@ -68,7 +68,9 @@ SDK clients use internal `Arc`s that share the underlying HTTP connection pool.
 Every async call is executed with `self.state.rt.handle().block_on(async { … })`.
 The runtime is created once per connection and shared via `Arc<Runtime>`. The
 result readers hold only a `Handle`, so a reader must not outlive the
-connection that produced it.
+connection that produced it. The one exception is the reader `execute` returns
+for bound parameters: it starts the later rows' queries itself, so it holds a
+clone of the connection state, runtime included, and may outlive the connection.
 
 ### Backoff utility
 
@@ -444,9 +446,11 @@ unchanged. Athena documents parameters for `SELECT`, `INSERT INTO`, CTAS and
 | `execute_schema` | The `LIMIT 0` query runs once with a typed null per placeholder from the bound schema, or `NULL` when nothing is bound. |
 | `execute_partitions` | `NOT_IMPLEMENTED` with bound data. |
 
-Checks before the first query (bound data stays bound): placeholders with nothing
-bound `INVALID_STATE`; bound data with no placeholders, a column count that
-differs from the placeholder count, or no rows `INVALID_ARGUMENT`. Checks per
+Checks before the first query: placeholders with nothing bound `INVALID_STATE`;
+bound data with no placeholders or a column count that differs from the
+placeholder count `INVALID_ARGUMENT`, both leaving the bound data bound; no rows
+`INVALID_ARGUMENT`, which has read the stream to find out, so the bound data is
+gone. Checks per
 rendered batch, so a later batch of a stream fails after earlier rows ran: a
 literal over 1024 code points (Athena's limit) `INVALID_ARGUMENT`, an unsupported
 Arrow type `NOT_IMPLEMENTED`.
