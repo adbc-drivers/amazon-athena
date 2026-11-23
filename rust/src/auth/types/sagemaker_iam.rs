@@ -14,9 +14,11 @@
 
 use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, invalid, required, unchanged_base};
-use crate::auth::select::select;
-use crate::auth::stages::CREDENTIAL_STAGES;
+use crate::auth::select::{Entry, select};
 use crate::auth::stages::datazone_vending::DataZoneVending;
+use crate::auth::stages::default_chain::DefaultChain;
+use crate::auth::stages::profile_chain::ProfileChain;
+use crate::auth::stages::static_keys::StaticKeys;
 use adbc_core::error::Result;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use iref::Uri;
@@ -35,6 +37,13 @@ pub(in crate::auth) const SECRET_ACCESS_KEY: &str =
 pub(in crate::auth) const SESSION_TOKEN: &str =
     "athena.auth.sagemaker_iam.access_key.session_token";
 pub(in crate::auth) const PROFILE_NAME: &str = "athena.auth.sagemaker_iam.profile.profile_name";
+
+/// The credential sources `athena.auth.sagemaker_iam.type` can select.
+static CREDENTIAL_SOURCES: &[Entry<SharedCredentialsProvider>] = &[
+    Entry::of::<DefaultChain>(),
+    Entry::of::<StaticKeys>(),
+    Entry::of::<ProfileChain>(),
+];
 
 pub(in crate::auth) static SAGEMAKER_IAM: AuthType = AuthType {
     name: "sagemaker_iam",
@@ -116,7 +125,7 @@ fn data_zone_vending<'a>(inputs: &AuthInputs<'a>) -> Result<DataZoneVending<'a>>
 }
 
 fn build_sagemaker_iam(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
-    let source = select(PREFIX, CREDENTIAL_STAGES, &inputs)?;
+    let source = select(PREFIX, CREDENTIAL_SOURCES, &inputs)?;
     data_zone_vending(&inputs)?.run(source)
 }
 
@@ -393,7 +402,7 @@ mod tests {
                 profile_files: &files,
                 work_group: "primary",
             };
-            select(PREFIX, CREDENTIAL_STAGES, &inputs).map(|provider| {
+            select(PREFIX, CREDENTIAL_SOURCES, &inputs).map(|provider| {
                 let credentials = resolve(provider);
                 format!(
                     "{} {} {:?}",
@@ -406,7 +415,7 @@ mod tests {
 
         #[test]
         fn test_covers_every_credential_source() {
-            let names: Vec<&str> = CREDENTIAL_STAGES.iter().map(|entry| entry.name).collect();
+            let names: Vec<&str> = CREDENTIAL_SOURCES.iter().map(|entry| entry.name).collect();
             let expected: Vec<&str> = EXPECTED.iter().map(|(name, _)| *name).collect();
 
             assert_that!(names, eq(&expected));
@@ -421,7 +430,7 @@ mod tests {
 
         #[gtest]
         fn test_declares_nested_options_only_under_a_source() {
-            let names: Vec<&str> = CREDENTIAL_STAGES.iter().map(|entry| entry.name).collect();
+            let names: Vec<&str> = CREDENTIAL_SOURCES.iter().map(|entry| entry.name).collect();
             for spec in SAGEMAKER_IAM.options {
                 let below = spec
                     .key

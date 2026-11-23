@@ -79,8 +79,8 @@ connection of a SageMaker Unified Studio (DataZone) project. Its build runs
 two stages, handing the first one's provider to the second:
 
 1. `select` builds and runs the credential stage
-   `athena.auth.sagemaker_iam.type` names in `CREDENTIAL_STAGES`
-   (`auth/stages/mod.rs`): `DefaultChain`, `StaticKeys` or `ProfileChain`,
+   `athena.auth.sagemaker_iam.type` names in the auth type's own
+   `CREDENTIAL_SOURCES`: `DefaultChain`, `StaticKeys` or `ProfileChain`,
    built from the options under `athena.auth.sagemaker_iam.<type>.`. A
    `profile` source supplies credentials only; `configure_base` leaves the
    base config unchanged.
@@ -152,8 +152,9 @@ segment its options sit under, and `from_options(&Scoped, &AuthInputs)` builds
 it from the options below that prefix. `DefaultChain` (`iam`), `StaticKeys`
 (`access_key`) and `ProfileChain` (`profile`) implement it and own their
 fields; `access_key` and `profile` build theirs under `athena.auth.access_key`
-and `athena.auth.profile`. `CREDENTIAL_STAGES` lists them as
-`Entry::of::<S>()`. `select(prefix, registry, inputs)` builds and runs the
+and `athena.auth.profile`. An auth type with a `type` option declares the
+stages it supports as a private list of `Entry::of::<S>()`, such as
+`sagemaker_iam`'s `CREDENTIAL_SOURCES`. `select(prefix, registry, inputs)` builds and runs the
 entry `{prefix}.type` names (the first when it is unset or empty), reading
 its options under `{prefix}.{name}`, and rejects options set under another
 entry's `{prefix}.{name}.`. A stage that is not selectable, such as
