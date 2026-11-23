@@ -518,7 +518,7 @@ mod tests {
         #[case("athena.catalog", "my_catalog")]
         #[case("athena.schema", "my_schema")]
         #[case("athena.auth.type", "profile")]
-        #[case("athena.output_location", "s3://bucket/prefix/")]
+        #[case("athena.statement.output_location", "s3://bucket/prefix/")]
         fn test_can_get_a_set_option(#[case] key: &str, #[case] value: &str) {
             let mut db = AthenaDatabase::default();
             db.set_option(
