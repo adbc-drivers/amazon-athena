@@ -97,7 +97,7 @@ handling for the options shared by database, connection and statement; each
 
 | Option | Levels | Notes |
 |---|---|---|
-| `athena.output_location` | database, connection, statement | Must start with `s3://` |
+| `athena.statement.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
 | `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, or `"profile"`; case-insensitive |
 | `athena.auth.profile.profile_name` | database only | Named profile (required for `"profile"`) |
@@ -586,7 +586,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.work_group` | string | `primary` | Athena workgroup |
 | `athena.catalog` | string | `AwsDataCatalog` | Default data catalog (query execution context) |
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |
-| `athena.output_location` | string | — | S3 URI for query results (e.g. `s3://bucket/prefix/`) |
+| `athena.statement.output_location` | string | — | S3 URI for query results (e.g. `s3://bucket/prefix/`) |
 | `athena.statement.result_fetcher` | string | `auto` | `auto`, `GetQueryResults` or `GetQueryResultStream`: controls result retrieval method |
 
 ---

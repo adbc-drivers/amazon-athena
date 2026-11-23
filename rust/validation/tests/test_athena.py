@@ -42,52 +42,54 @@ def pytest_generate_tests(metafunc) -> None:
 def test_output_location_database(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """athena.output_location set on the database should be retrievable."""
+    """athena.statement.output_location set on the database should be retrievable."""
     location = "s3://example-bucket/prefix/"
     params = {
         **db_kwargs,
-        "athena.output_location": location,
+        "athena.statement.output_location": location,
     }
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        got = db.get_option("athena.output_location")
+        got = db.get_option("athena.statement.output_location")
         assert got == location
 
 
 def test_output_location_connection(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """athena.output_location set on the connection should be retrievable."""
+    """athena.statement.output_location set on the connection should be retrievable."""
     location = "s3://example-bucket/connection-prefix/"
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
     ):
-        conn.set_options(**{"athena.output_location": location})
-        got = conn.get_option("athena.output_location")
+        conn.set_options(**{"athena.statement.output_location": location})
+        got = conn.get_option("athena.statement.output_location")
         assert got == location
 
 
 def test_output_location_statement(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """athena.output_location set on a statement should be retrievable."""
+    """athena.statement.output_location set on a statement should be retrievable."""
     location = "s3://example-bucket/statement-prefix/"
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
-        stmt.set_options(**{"athena.output_location": location})
-        got = stmt.get_option("athena.output_location")
+        stmt.set_options(**{"athena.statement.output_location": location})
+        got = stmt.get_option("athena.statement.output_location")
         assert got == location
 
 
 def test_output_location_validation(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Setting athena.output_location to a non-s3:// value should fail."""
-    params = {k: v for k, v in db_kwargs.items() if k != "athena.output_location"}
-    params["athena.output_location"] = "not-s3://bucket/"
+    """Setting athena.statement.output_location to a non-s3:// value should fail."""
+    params = {
+        k: v for k, v in db_kwargs.items() if k != "athena.statement.output_location"
+    }
+    params["athena.statement.output_location"] = "not-s3://bucket/"
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
 

@@ -130,11 +130,11 @@ pub(crate) fn validate_execution_mode(
         .to_adbc())
 }
 
-/// Validate a value for `athena.output_location`.
+/// Validate a value for `athena.statement.output_location`.
 pub(crate) fn validate_output_location(value: &str) -> Result<()> {
     if !value.starts_with("s3://") {
         return Err(ErrorHelper::invalid_argument()
-            .context("set athena.output_location")
+            .context("set athena.statement.output_location")
             .message("value must start with s3://")
             .to_adbc());
     }
@@ -156,7 +156,7 @@ impl ConnectionConfiguration {
     /// or an error if the key is recognised but the value is invalid.
     pub(crate) fn try_set_option(&mut self, key: &str, value: &OptionValue) -> Result<bool> {
         match key {
-            "athena.output_location" => {
+            "athena.statement.output_location" => {
                 let v = ErrorHelper::option_as_string(&key, value)?;
                 validate_output_location(v)?;
                 self.output_location = Some(v.to_string());
@@ -203,7 +203,7 @@ impl ConnectionConfiguration {
         // TODO(lidavidm): implement generic converter for OptionValue in
         // driverbase so we don't have to stringify here
         match key {
-            "athena.output_location" => self.output_location.clone().map(Ok),
+            "athena.statement.output_location" => self.output_location.clone().map(Ok),
             "athena.statement.result_fetcher" => Some(Ok(self.execution_mode.to_string())),
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
