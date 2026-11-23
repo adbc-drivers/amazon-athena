@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Read the arrow-array version from Cargo.lock so we can report it at runtime.
-    let lock_contents = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
-        .expect("failed to read Cargo.lock");
+    let lock_path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock");
+    let lock_contents = std::fs::read_to_string(lock_path)
+        .map_err(|e| format!("could not read {lock_path}: {e}"))?;
     let mut found_arrow_array = false;
     for line in lock_contents.lines() {
         if line.contains("name = \"arrow-array\"") {
@@ -25,8 +26,9 @@ fn main() {
                 .trim_start_matches("version = \"")
                 .trim_end_matches('"');
             println!("cargo:rustc-env=DEP_ARROW_VERSION={version}");
-            return;
+            return Ok(());
         }
     }
     println!("cargo:rustc-env=DEP_ARROW_VERSION=unknown");
+    Ok(())
 }
