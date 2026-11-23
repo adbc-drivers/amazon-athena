@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sql::{LexingRules, fraction_precision};
+use arrow_schema::DataType;
+
 pub(crate) trait SqlDialect: Sync {
     #[allow(dead_code)]
     fn quote_identifier(&self, name: &str) -> String {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
-    #[allow(dead_code)]
     fn quote_string(&self, value: &str) -> String {
         format!("'{}'", value.replace('\'', "''"))
     }
@@ -26,15 +28,77 @@ pub(crate) trait SqlDialect: Sync {
     fn schema_only_query(&self, body: &str) -> String {
         format!("SELECT * FROM (\n{body}\n) AS _adbc_schema_only LIMIT 0")
     }
+
+    fn lexing_rules(&self) -> LexingRules {
+        LexingRules::default()
+    }
+
+    fn binary_literal(&self, value: &[u8]) -> String {
+        format!("X'{}'", hex::encode(value))
+    }
+
+    fn zoned_timestamp_literal(&self, utc: &str) -> String {
+        format!("TIMESTAMP '{utc} UTC'")
+    }
+
+    fn sql_type_name(&self, data_type: &DataType) -> Option<String> {
+        match data_type {
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_) => Some("VARBINARY".to_string()),
+            DataType::Time32(unit) | DataType::Time64(unit) => {
+                Some(format!("TIME({})", fraction_precision(unit)))
+            }
+            DataType::Timestamp(unit, None) => {
+                Some(format!("TIMESTAMP({})", fraction_precision(unit)))
+            }
+            DataType::Timestamp(unit, Some(_)) => Some(format!(
+                "TIMESTAMP({}) WITH TIME ZONE",
+                fraction_precision(unit)
+            )),
+            _ => None,
+        }
+    }
 }
 
-pub(super) struct TrinoDialect;
+pub(crate) struct TrinoDialect;
 
 impl SqlDialect for TrinoDialect {}
 
-pub(super) struct DuckDbDialect;
+pub(crate) struct DuckDbDialect;
 
-impl SqlDialect for DuckDbDialect {}
+impl SqlDialect for DuckDbDialect {
+    fn lexing_rules(&self) -> LexingRules {
+        LexingRules {
+            nested_block_comments: true,
+            escape_strings: true,
+            dollar_quoted_strings: true,
+        }
+    }
+
+    fn binary_literal(&self, value: &[u8]) -> String {
+        let escaped: String = value.iter().map(|byte| format!("\\x{byte:02x}")).collect();
+        format!("BLOB '{escaped}'")
+    }
+
+    fn zoned_timestamp_literal(&self, utc: &str) -> String {
+        format!("TIMESTAMPTZ '{utc}+00'")
+    }
+
+    fn sql_type_name(&self, data_type: &DataType) -> Option<String> {
+        match data_type {
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_) => Some("BLOB".to_string()),
+            DataType::Time32(_) | DataType::Time64(_) => Some("TIME".to_string()),
+            DataType::Timestamp(_, None) => Some("TIMESTAMP".to_string()),
+            DataType::Timestamp(_, Some(_)) => Some("TIMESTAMPTZ".to_string()),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -77,10 +141,43 @@ mod tests {
         ) {
             assert_that!(TrinoDialect.schema_only_query(body), eq(expected));
         }
+
+        #[rstest]
+        #[case(&[0x01, 0x02, 0xff], "X'0102ff'")]
+        #[case(&[], "X''")]
+        fn test_renders_binary_as_a_hex_string(#[case] value: &[u8], #[case] expected: &str) {
+            assert_that!(TrinoDialect.binary_literal(value), eq(expected));
+        }
+
+        #[test]
+        fn test_renders_a_zoned_timestamp_with_the_utc_zone_name() {
+            assert_that!(
+                TrinoDialect.zoned_timestamp_literal("2024-01-02 03:04:05.123"),
+                eq("TIMESTAMP '2024-01-02 03:04:05.123 UTC'")
+            );
+        }
     }
 
     mod duck_db_dialect {
         use super::*;
+
+        #[rstest]
+        #[case(&[0x01, 0x02, 0xff], "BLOB '\\x01\\x02\\xff'")]
+        #[case(&[], "BLOB ''")]
+        fn test_renders_binary_as_a_blob_escape_string(
+            #[case] value: &[u8],
+            #[case] expected: &str,
+        ) {
+            assert_that!(DuckDbDialect.binary_literal(value), eq(expected));
+        }
+
+        #[test]
+        fn test_renders_a_zoned_timestamp_as_timestamptz_with_a_zero_offset() {
+            assert_that!(
+                DuckDbDialect.zoned_timestamp_literal("2024-01-02 03:04:05.123"),
+                eq("TIMESTAMPTZ '2024-01-02 03:04:05.123+00'")
+            );
+        }
 
         #[test]
         fn test_quotes_identifiers_by_doubling_embedded_double_quotes() {

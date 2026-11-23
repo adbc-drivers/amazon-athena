@@ -23,7 +23,7 @@ mod error;
 mod get_objects;
 mod partition;
 mod results;
-mod sql_text;
+mod sql;
 mod state;
 mod statement;
 
