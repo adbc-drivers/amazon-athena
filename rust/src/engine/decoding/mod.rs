@@ -238,18 +238,22 @@ fn time_decoder(unit: TimeUnit, parse: fn(&str) -> Result<TimeDelta>) -> CellDec
                 .to_adbc()
         })
     };
-    let data_type = DataType::Time64(unit);
-    let cells: Box<dyn CellDecoder + Send> = match unit {
-        TimeUnit::Nanosecond => Box::new(PrimitiveAppender::<Time64NanosecondType>::new(
-            data_type.clone(),
-            since_midnight,
-        )),
-        _ => Box::new(PrimitiveAppender::<Time64MicrosecondType>::new(
-            data_type.clone(),
-            since_midnight,
-        )),
-    };
-    (data_type, cells)
+    match unit {
+        TimeUnit::Nanosecond => (
+            Time64NanosecondType::DATA_TYPE,
+            Box::new(PrimitiveAppender::<Time64NanosecondType>::new(
+                Time64NanosecondType::DATA_TYPE,
+                since_midnight,
+            )),
+        ),
+        _ => (
+            Time64MicrosecondType::DATA_TYPE,
+            Box::new(PrimitiveAppender::<Time64MicrosecondType>::new(
+                Time64MicrosecondType::DATA_TYPE,
+                since_midnight,
+            )),
+        ),
+    }
 }
 
 fn clock_time(text: &str) -> Result<TimeDelta> {
