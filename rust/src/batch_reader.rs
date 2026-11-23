@@ -15,7 +15,7 @@
 use crate::engine::ResultDecoding;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
-use arrow_array::types::Decimal128Type;
+use arrow_array::types::{Decimal128Type, validate_decimal_precision_and_scale};
 use arrow_array::{
     Array, ArrowPrimitiveType, BinaryArray, BooleanArray, PrimitiveArray, RecordBatch,
     RecordBatchReader, StringArray,
@@ -56,10 +56,6 @@ impl<T: ArrowPrimitiveType> PrimitiveAppender<T> {
             parse: Box::new(parse),
         }
     }
-
-    fn array(&mut self) -> PrimitiveArray<T> {
-        std::mem::take(&mut self.values).into_iter().collect()
-    }
 }
 
 impl<T: ArrowPrimitiveType> CellDecoder for PrimitiveAppender<T> {
@@ -70,9 +66,8 @@ impl<T: ArrowPrimitiveType> CellDecoder for PrimitiveAppender<T> {
     }
 
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        Ok(Arc::new(
-            self.array().with_data_type(self.data_type.clone()),
-        ))
+        let array: PrimitiveArray<T> = std::mem::take(&mut self.values).into_iter().collect();
+        Ok(Arc::new(array.with_data_type(self.data_type.clone())))
     }
 }
 
@@ -100,17 +95,14 @@ impl CellDecoder for DecimalAppender {
     }
 
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = self
-            .cells
-            .array()
-            .with_precision_and_scale(self.precision, self.scale)
+        validate_decimal_precision_and_scale::<Decimal128Type>(self.precision, self.scale)
             .map_err(|e| {
                 ErrorHelper::internal(driverbase::location!())
                     .context("build decimal array")
                     .message(format!("{e}"))
                     .to_adbc()
             })?;
-        Ok(Arc::new(array))
+        self.cells.finish()
     }
 }
 
