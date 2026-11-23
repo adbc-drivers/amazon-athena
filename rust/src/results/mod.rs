@@ -78,7 +78,7 @@ impl ResultFetcher for GetQueryResults {
         &self,
         state: &AthenaState,
         query_id: &str,
-        _storage: ResultStorage,
+        storage: ResultStorage,
         cancel_token: CancellationToken,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         Ok(Box::new(AthenaBatchReader::try_new(
@@ -86,6 +86,7 @@ impl ResultFetcher for GetQueryResults {
             query_id.to_string(),
             state.rt.handle().clone(),
             state.connection_configuration.read_batch_rows,
+            state.engine.result_decoding(storage),
             cancel_token,
         )?))
     }
@@ -94,13 +95,14 @@ impl ResultFetcher for GetQueryResults {
         &self,
         state: &AthenaState,
         query_id: &str,
-        _storage: ResultStorage,
+        storage: ResultStorage,
         _cancel_token: CancellationToken,
     ) -> Result<SchemaRef> {
-        state
-            .rt
-            .handle()
-            .block_on(fetch_result_set_schema(&state.client, query_id))
+        state.rt.handle().block_on(fetch_result_set_schema(
+            &state.client,
+            query_id,
+            state.engine.result_decoding(storage),
+        ))
     }
 
     fn update_count(

@@ -14,6 +14,7 @@
 
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
+use crate::results::ResultStorage;
 use crate::state::AthenaState;
 use crate::statement::AthenaStatement;
 use adbc_core::error::{Error, Result};
@@ -375,6 +376,9 @@ impl Connection for AthenaConnection {
             desc.query_id,
             self.state.rt.handle().clone(),
             self.state.connection_configuration.read_batch_rows,
+            self.state
+                .engine
+                .result_decoding(ResultStorage::CustomerBucket),
             CancellationToken::new(),
         )?;
         Ok(Box::new(reader))

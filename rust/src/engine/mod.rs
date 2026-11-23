@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod decoding;
 mod dialect;
 mod routing;
 
+use crate::results::ResultStorage;
+pub(crate) use decoding::ResultDecoding;
 pub(crate) use dialect::SqlDialect;
 #[cfg(test)]
 pub(crate) use dialect::{DuckDbDialect, TrinoDialect};
@@ -24,18 +27,21 @@ pub(crate) struct EngineProfile {
     version_string: &'static str,
     sql_dialect: &'static dyn SqlDialect,
     result_routing: &'static ResultRouting,
+    decodings: &'static decoding::StorageDecodings,
 }
 
 static V3: EngineProfile = EngineProfile {
     version_string: "Athena engine version 3",
     sql_dialect: &dialect::TrinoDialect,
     result_routing: &routing::TRINO_ROUTING,
+    decodings: &decoding::TRINO_DECODING,
 };
 
 static DUCKDB: EngineProfile = EngineProfile {
     version_string: "DuckDB",
     sql_dialect: &dialect::DuckDbDialect,
     result_routing: &routing::DUCKDB_ROUTING,
+    decodings: &decoding::DUCKDB_DECODING,
 };
 
 impl EngineProfile {
@@ -57,6 +63,10 @@ impl EngineProfile {
 
     pub(crate) fn result_routing(&self) -> &'static ResultRouting {
         self.result_routing
+    }
+
+    pub(crate) fn result_decoding(&self, storage: ResultStorage) -> &'static dyn ResultDecoding {
+        self.decodings.for_storage(storage)
     }
 }
 
