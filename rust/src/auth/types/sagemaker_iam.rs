@@ -291,6 +291,38 @@ mod tests {
             }
         }
 
+        #[rstest]
+        #[case::unset(&[], "requires: athena.auth.sagemaker_iam.type")]
+        #[case::empty(&[(SOURCE_TYPE, "")], "requires: athena.auth.sagemaker_iam.type")]
+        #[case::unknown(
+            &[(SOURCE_TYPE, "bogus")],
+            "invalid athena.auth.sagemaker_iam.type: \"bogus\""
+        )]
+        #[case::stray(
+            &[
+                (SOURCE_TYPE, "access_key"),
+                (ACCESS_KEY_ID, "AKIA"),
+                (SECRET_ACCESS_KEY, "secret"),
+                (PROFILE_NAME, "dev"),
+            ],
+            "athena.auth.sagemaker_iam.type is \"access_key\", which does not use: \
+             athena.auth.sagemaker_iam.profile.profile_name"
+        )]
+        fn test_reports_a_credential_type_problem(
+            #[case] set: &[(&'static str, &'static str)],
+            #[case] message: &str,
+        ) {
+            let result = build_with(&with_ids(set));
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, eq(&invalid_message(message)))
+                ])
+            );
+        }
+
         #[test]
         fn test_reads_the_credential_source_under_its_own_prefix() {
             let result = build_with(&with_ids(&[(SOURCE_TYPE, "access_key")]));

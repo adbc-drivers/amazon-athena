@@ -99,6 +99,15 @@ handling for the options shared by database, connection and statement; each
 | `athena.auth.access_key.access_key_id` | database only | Access key (required for `"access_key"`) |
 | `athena.auth.access_key.secret_access_key` | database only | Secret key (required for `"access_key"`) |
 | `athena.auth.access_key.session_token` | database only | Session token (optional, `"access_key"`) |
+| `athena.auth.sagemaker_iam.domain_id` | database only | DataZone domain ID (required for `"sagemaker_iam"`) |
+| `athena.auth.sagemaker_iam.project_id` | database only | DataZone project ID (required for `"sagemaker_iam"`) |
+| `athena.auth.sagemaker_iam.domain_region` | database only | Domain region (optional, `"sagemaker_iam"`); default the Athena region |
+| `athena.auth.sagemaker_iam.endpoint` | database only | DataZone endpoint, an `https` URL (optional, `"sagemaker_iam"`) |
+| `athena.auth.sagemaker_iam.type` | database only | Signing source for DataZone: `"iam"`, `"access_key"` or `"profile"` (required for `"sagemaker_iam"`; no default); case-insensitive |
+| `athena.auth.sagemaker_iam.access_key.access_key_id` | database only | Access key (required for type `"access_key"`) |
+| `athena.auth.sagemaker_iam.access_key.secret_access_key` | database only | Secret key (required for type `"access_key"`) |
+| `athena.auth.sagemaker_iam.access_key.session_token` | database only | Session token (optional, type `"access_key"`) |
+| `athena.auth.sagemaker_iam.profile.profile_name` | database only | Named profile, credentials only (required for type `"profile"`) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
@@ -536,6 +545,15 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.auth.access_key.access_key_id` | string | — | AWS access key ID (required for `access_key`) |
 | `athena.auth.access_key.secret_access_key` | string | — | AWS secret access key (required for `access_key`) |
 | `athena.auth.access_key.session_token` | string | — | Session token (optional, `access_key`) |
+| `athena.auth.sagemaker_iam.domain_id` | string | — | DataZone domain ID (required for `sagemaker_iam`) |
+| `athena.auth.sagemaker_iam.project_id` | string | — | DataZone project ID (required for `sagemaker_iam`) |
+| `athena.auth.sagemaker_iam.domain_region` | string | the Athena region | Region of the DataZone domain |
+| `athena.auth.sagemaker_iam.endpoint` | string | — | DataZone endpoint (`https` URL) |
+| `athena.auth.sagemaker_iam.type` | string | — | Signing source for DataZone: `iam`, `access_key` or `profile` (required for `sagemaker_iam`) |
+| `athena.auth.sagemaker_iam.access_key.access_key_id` | string | — | AWS access key ID (required for type `access_key`) |
+| `athena.auth.sagemaker_iam.access_key.secret_access_key` | string | — | AWS secret access key (required for type `access_key`) |
+| `athena.auth.sagemaker_iam.access_key.session_token` | string | — | Session token (optional, type `access_key`) |
+| `athena.auth.sagemaker_iam.profile.profile_name` | string | — | AWS profile; credentials only (required for type `profile`) |
 | `athena.work_group` | string | `primary` | Athena workgroup |
 | `athena.catalog` | string | `AwsDataCatalog` | Default data catalog (query execution context) |
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |
