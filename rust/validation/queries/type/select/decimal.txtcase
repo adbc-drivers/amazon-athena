@@ -16,13 +16,7 @@
 
 [tags]
 sql-type-name = "DECIMAL"
-
-# Query results name the bare type and carry the parameters in
-# ATHENA:type_details, as the stream does; GetTableMetadata still reports
-# the Glue spelling.
-[tags.field-type-name]
-default = "DECIMAL"
-get-table-schema = "DECIMAL(10,2)"
+field-type-name = "DECIMAL"
 
 // part: setup_query
 CREATE EXTERNAL TABLE test_decimal (

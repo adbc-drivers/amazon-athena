@@ -53,6 +53,10 @@ pub(crate) trait ResultDecoding: Sync {
         column.r#type().to_string()
     }
 
+    fn result_type_name(&self, glue_base: &str) -> String {
+        hive_alias(glue_base).to_string()
+    }
+
     fn column_decoder(&self, column: &ColumnInfo) -> ColumnDecoder {
         let type_name = TypeName::parse(column.r#type());
         let scalar = type_name.suffix.is_empty();
@@ -117,7 +121,17 @@ pub(crate) enum Temporal<T> {
     NegativeInfinity,
 }
 
-pub(super) fn bare_type_name(type_name: &TypeName) -> String {
+pub(super) fn hive_alias(glue_base: &str) -> &str {
+    match glue_base {
+        "int" => "integer",
+        "real" => "float",
+        "string" => "varchar",
+        "binary" => "varbinary",
+        other => other,
+    }
+}
+
+pub(crate) fn bare_type_name(type_name: &TypeName) -> String {
     if type_name.suffix.ends_with(']') {
         "ARRAY".to_string()
     } else {

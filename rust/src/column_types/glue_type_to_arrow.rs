@@ -13,37 +13,44 @@
 // limitations under the License.
 
 use super::TypeName;
-use arrow_schema::{DataType, TimeUnit};
+use crate::engine::{ResultDecoding, bare_type_name};
+use crate::error::ErrorHelper;
+use adbc_core::error::Result;
+use arrow_schema::DataType;
+use aws_sdk_athena::types::ColumnInfo;
+use driverbase::error::ErrorHelper as _;
+use std::collections::HashMap;
 
-pub(crate) fn glue_type_to_arrow(raw: &str) -> (DataType, String) {
+pub(crate) fn glue_type_to_arrow(
+    raw: &str,
+    decoding: &dyn ResultDecoding,
+) -> Result<(DataType, HashMap<String, String>)> {
     let type_name = TypeName::parse(raw);
-    let as_text = || (DataType::Utf8, raw.trim().to_ascii_uppercase());
-    if !type_name.suffix.is_empty() {
-        return as_text();
-    }
-    match type_name.base.as_str() {
-        "boolean" => (DataType::Boolean, "BOOLEAN".to_string()),
-        "tinyint" => (DataType::Int8, "TINYINT".to_string()),
-        "smallint" => (DataType::Int16, "SMALLINT".to_string()),
-        "int" | "integer" => (DataType::Int32, "INTEGER".to_string()),
-        "bigint" => (DataType::Int64, "BIGINT".to_string()),
-        "float" | "real" => (DataType::Float32, "FLOAT".to_string()),
-        "double" => (DataType::Float64, "DOUBLE".to_string()),
-        "date" => (DataType::Date32, "DATE".to_string()),
-        "timestamp" => (
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            "TIMESTAMP".to_string(),
-        ),
-        "char" => (DataType::Utf8, "CHAR".to_string()),
-        "varchar" | "string" => (DataType::Utf8, "VARCHAR".to_string()),
-        "binary" | "varbinary" => (DataType::Binary, "VARBINARY".to_string()),
-        "decimal" => {
-            let (precision, scale) = type_name.precision_and_scale().unwrap_or((38, 0));
-            (
-                DataType::Decimal128(precision, scale),
-                format!("DECIMAL({precision},{scale})"),
-            )
-        }
-        _ => as_text(),
-    }
+    let (data_type, mut metadata) = if type_name.suffix.is_empty() {
+        let (precision, scale) = type_name.precision_and_scale().unwrap_or((38, 0));
+        let column = ColumnInfo::builder()
+            .name("")
+            .r#type(decoding.result_type_name(&type_name.base))
+            .precision(i32::from(precision))
+            .scale(i32::from(scale))
+            .build()
+            .map_err(|e| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("describe a Glue column type")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })?;
+        let decoder = decoding.column_decoder(&column);
+        (decoder.data_type, decoder.metadata)
+    } else {
+        (
+            DataType::Utf8,
+            HashMap::from([("ATHENA:type".to_string(), bare_type_name(&type_name))]),
+        )
+    };
+    metadata.insert(
+        "ATHENA:type_details".to_string(),
+        raw.trim().to_ascii_uppercase(),
+    );
+    Ok((data_type, metadata))
 }

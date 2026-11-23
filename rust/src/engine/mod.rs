@@ -17,7 +17,7 @@ mod dialect;
 mod routing;
 
 use crate::results::ResultStorage;
-pub(crate) use decoding::ResultDecoding;
+pub(crate) use decoding::{ResultDecoding, bare_type_name};
 pub(crate) use dialect::SqlDialect;
 #[cfg(test)]
 pub(crate) use dialect::{DuckDbDialect, TrinoDialect};

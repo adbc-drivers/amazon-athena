@@ -24,7 +24,6 @@ use adbc_core::{Connection, Optionable};
 use arrow_array::{RecordBatch, RecordBatchReader, StringArray};
 use arrow_schema::{Field, Schema};
 use driverbase::error::ErrorHelper as _;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -237,16 +236,22 @@ impl Connection for AthenaConnection {
                 .to_adbc()
         })?;
 
-        let fields: Vec<Field> = table_metadata
+        let storage = ResultStorage::from_output_location(
+            self.state
+                .connection_configuration
+                .output_location
+                .as_deref(),
+        );
+        let decoding = self.state.engine.result_decoding(storage);
+        let fields = table_metadata
             .columns()
             .iter()
             .map(|col| {
-                let (data_type, type_name) = glue_type_to_arrow(col.r#type().unwrap_or("string"));
-                let mut meta = HashMap::new();
-                meta.insert("ATHENA:type".to_string(), type_name);
-                Field::new(col.name(), data_type, true).with_metadata(meta)
+                let (data_type, metadata) =
+                    glue_type_to_arrow(col.r#type().unwrap_or("string"), decoding)?;
+                Ok(Field::new(col.name(), data_type, true).with_metadata(metadata))
             })
-            .collect();
+            .collect::<Result<Vec<Field>>>()?;
 
         Ok(Schema::new(fields))
     }
@@ -419,84 +424,122 @@ mod tests {
             .expect("get_table_schema")
     }
 
-    fn field_with_athena_type(data_type: DataType, athena_type: &str) -> Field {
-        Field::new("c", data_type, true).with_metadata(HashMap::from([(
-            "ATHENA:type".to_string(),
-            athena_type.to_string(),
-        )]))
+    fn field_with_metadata(data_type: DataType, metadata: &[(&str, &str)]) -> Field {
+        Field::new("c", data_type, true).with_metadata(
+            metadata
+                .iter()
+                .map(|(key, value)| (format!("ATHENA:{key}"), value.to_string()))
+                .collect(),
+        )
     }
 
     mod get_table_schema {
         use super::*;
 
         #[rstest]
-        #[case::int("int", field_with_athena_type(DataType::Int32, "INTEGER"))]
-        #[case::integer("integer", field_with_athena_type(DataType::Int32, "INTEGER"))]
-        #[case::float("float", field_with_athena_type(DataType::Float32, "FLOAT"))]
-        #[case::real("real", field_with_athena_type(DataType::Float32, "FLOAT"))]
-        #[case::string("string", field_with_athena_type(DataType::Utf8, "VARCHAR"))]
-        #[case::sized_varchar("varchar(255)", field_with_athena_type(DataType::Utf8, "VARCHAR"))]
-        #[case::sized_char("char(3)", field_with_athena_type(DataType::Utf8, "CHAR"))]
-        #[case::binary("binary", field_with_athena_type(DataType::Binary, "VARBINARY"))]
-        #[case::varbinary("varbinary", field_with_athena_type(DataType::Binary, "VARBINARY"))]
+        #[case::int("int", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INT")])]
+        #[case::integer("integer", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INTEGER")])]
+        #[case::float("float", DataType::Float32, &[("type", "FLOAT"), ("type_details", "FLOAT")])]
+        #[case::real("real", DataType::Float32, &[("type", "FLOAT"), ("type_details", "REAL")])]
+        #[case::string("string", DataType::Utf8, &[("type", "VARCHAR"), ("type_details", "STRING")])]
+        #[case::sized_varchar("varchar(255)", DataType::Utf8, &[("type", "VARCHAR"), ("type_details", "VARCHAR(255)")])]
+        #[case::sized_char("char(3)", DataType::Utf8, &[("type", "CHAR"), ("type_details", "CHAR(3)")])]
+        #[case::binary("binary", DataType::Binary, &[("type", "VARBINARY"), ("type_details", "BINARY")])]
+        #[case::varbinary("varbinary", DataType::Binary, &[("type", "VARBINARY"), ("type_details", "VARBINARY")])]
         #[case::timestamp(
             "timestamp",
-            field_with_athena_type(DataType::Timestamp(TimeUnit::Millisecond, None), "TIMESTAMP")
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            &[("type", "TIMESTAMP"), ("type_details", "TIMESTAMP")]
         )]
         #[case::decimal(
             "decimal(10,2)",
-            field_with_athena_type(DataType::Decimal128(10, 2), "DECIMAL(10,2)")
+            DataType::Decimal128(10, 2),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2)"), ("type_precision", "10"), ("type_scale", "2")]
         )]
         #[case::spaced_decimal(
             "decimal(18, 3)",
-            field_with_athena_type(DataType::Decimal128(18, 3), "DECIMAL(18,3)")
+            DataType::Decimal128(18, 3),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(18, 3)"), ("type_precision", "18"), ("type_scale", "3")]
         )]
         #[case::decimal_without_scale(
             "decimal(10)",
-            field_with_athena_type(DataType::Decimal128(10, 0), "DECIMAL(10,0)")
+            DataType::Decimal128(10, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10)"), ("type_precision", "10"), ("type_scale", "0")]
         )]
         #[case::bare_decimal(
             "decimal",
-            field_with_athena_type(DataType::Decimal128(38, 0), "DECIMAL(38,0)")
+            DataType::Decimal128(38, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL"), ("type_precision", "38"), ("type_scale", "0")]
         )]
         #[case::empty_precision(
             "decimal(,2)",
-            field_with_athena_type(DataType::Decimal128(38, 0), "DECIMAL(38,0)")
+            DataType::Decimal128(38, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(,2)"), ("type_precision", "38"), ("type_scale", "0")]
         )]
         #[case::unclosed_decimal(
             "decimal(10,2",
-            field_with_athena_type(DataType::Decimal128(38, 0), "DECIMAL(38,0)")
+            DataType::Decimal128(38, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2"), ("type_precision", "38"), ("type_scale", "0")]
         )]
         #[case::upper_case(
             "DECIMAL(10,2)",
-            field_with_athena_type(DataType::Decimal128(10, 2), "DECIMAL(10,2)")
+            DataType::Decimal128(10, 2),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2)"), ("type_precision", "10"), ("type_scale", "2")]
         )]
-        #[case::surrounding_space(" Int ", field_with_athena_type(DataType::Int32, "INTEGER"))]
-        #[case::array("array<int>", field_with_athena_type(DataType::Utf8, "ARRAY<INT>"))]
+        #[case::surrounding_space(" Int ", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INT")])]
+        #[case::array("array<int>", DataType::Utf8, &[("type", "ARRAY"), ("type_details", "ARRAY<INT>")])]
         #[case::nested_array(
             "array<struct<a:int>>",
-            field_with_athena_type(DataType::Utf8, "ARRAY<STRUCT<A:INT>>")
+            DataType::Utf8,
+            &[("type", "ARRAY"), ("type_details", "ARRAY<STRUCT<A:INT>>")]
         )]
-        #[case::map(
-            "map<string,int>",
-            field_with_athena_type(DataType::Utf8, "MAP<STRING,INT>")
-        )]
+        #[case::map("map<string,int>", DataType::Utf8, &[("type", "MAP"), ("type_details", "MAP<STRING,INT>")])]
         #[case::struct_with_decimal(
             "struct<a:decimal(10,2)>",
-            field_with_athena_type(DataType::Utf8, "STRUCT<A:DECIMAL(10,2)>")
+            DataType::Utf8,
+            &[("type", "STRUCT"), ("type_details", "STRUCT<A:DECIMAL(10,2)>")]
         )]
-        #[case::list_suffix("int[]", field_with_athena_type(DataType::Utf8, "INT[]"))]
+        #[case::list_suffix("int[]", DataType::Utf8, &[("type", "ARRAY"), ("type_details", "INT[]")])]
         #[case::list_suffix_after_parameters(
             "decimal(10,2)[]",
-            field_with_athena_type(DataType::Utf8, "DECIMAL(10,2)[]")
+            DataType::Utf8,
+            &[("type", "ARRAY"), ("type_details", "DECIMAL(10,2)[]")]
         )]
         fn test_maps_a_glue_type_name_to_its_arrow_field_on_engine_version_3(
             #[case] glue_type: &'static str,
-            #[case] expected: Field,
+            #[case] data_type: DataType,
+            #[case] metadata: &[(&str, &str)],
         ) {
             assert_that!(
                 table_schema_field("Athena engine version 3", Some(glue_type)),
-                eq(&expected)
+                eq(&field_with_metadata(data_type, metadata))
+            );
+        }
+
+        #[rstest]
+        #[case::int("int", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INT")])]
+        #[case::real("real", DataType::Float32, &[("type", "FLOAT"), ("type_details", "REAL")])]
+        #[case::string("string", DataType::Utf8, &[("type", "VARCHAR"), ("type_details", "STRING")])]
+        #[case::binary("binary", DataType::Binary, &[("type", "BLOB"), ("type_details", "BINARY")])]
+        #[case::timestamp(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            &[("type", "TIMESTAMP"), ("type_details", "TIMESTAMP")]
+        )]
+        #[case::decimal(
+            "decimal(10,2)",
+            DataType::Decimal128(10, 2),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2)"), ("type_precision", "10"), ("type_scale", "2")]
+        )]
+        #[case::array("array<int>", DataType::Utf8, &[("type", "ARRAY"), ("type_details", "ARRAY<INT>")])]
+        fn test_maps_a_glue_type_name_to_its_arrow_field_on_duckdb(
+            #[case] glue_type: &'static str,
+            #[case] data_type: DataType,
+            #[case] metadata: &[(&str, &str)],
+        ) {
+            assert_that!(
+                table_schema_field("DuckDB", Some(glue_type)),
+                eq(&field_with_metadata(data_type, metadata))
             );
         }
 
@@ -504,7 +547,10 @@ mod tests {
         fn test_maps_a_column_without_a_type_to_varchar() {
             assert_that!(
                 table_schema_field("Athena engine version 3", None),
-                eq(&field_with_athena_type(DataType::Utf8, "VARCHAR"))
+                eq(&field_with_metadata(
+                    DataType::Utf8,
+                    &[("type", "VARCHAR"), ("type_details", "STRING")]
+                ))
             );
         }
     }

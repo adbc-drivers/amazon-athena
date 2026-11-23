@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder, hive_alias,
     scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::{BinaryAppender, DecimalAppender};
@@ -41,6 +41,13 @@ pub(super) struct DuckDbDecoding {
 }
 
 impl ResultDecoding for DuckDbDecoding {
+    fn result_type_name(&self, glue_base: &str) -> String {
+        match glue_base {
+            "binary" | "varbinary" => "blob".to_string(),
+            other => hive_alias(other).to_string(),
+        }
+    }
+
     fn engine_column_decoding(
         &self,
         type_name: &TypeName,
