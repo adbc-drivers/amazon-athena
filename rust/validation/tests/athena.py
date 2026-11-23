@@ -59,7 +59,10 @@ class AthenaQuirks(model.DriverQuirks):
         secondary_catalog="s3tablescatalog/columnar-test-ghatestcatalog",
         secondary_schema="myschema",
         metadata_type_name=True,
+        statement_bind=True,
         statement_execute_schema=True,
+        statement_get_parameter_schema=True,
+        statement_prepare=True,
     )
     setup = model.DriverSetup(
         database={
@@ -83,7 +86,7 @@ class AthenaQuirks(model.DriverQuirks):
         if context == "TestStatement.sample_table":
             return (
                 "CREATE EXTERNAL TABLE `sample_table` (id INT, value VARCHAR(100)) "
-                f"LOCATION '{_athena_tables()}/sample_table/'"
+                f"LOCATION '{_athena_tables()}/sample_table_{uuid.uuid4().hex}/'"
             )
         if context == "TestConnection.test_get_table_schema_schema":
             # The base query is a Trino DML `CREATE TABLE "myschema"."..." (...)`,

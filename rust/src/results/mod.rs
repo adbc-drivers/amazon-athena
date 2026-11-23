@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::batch_reader::{AthenaBatchReader, fetch_result_set_schema};
+use crate::batch_reader::{AthenaBatchReader, fetch_result_set_schema, fetch_update_count};
+use crate::error::ErrorHelper;
 use crate::state::{AthenaState, ExecutionMode};
 use adbc_core::error::Result;
-use arrow_array::RecordBatchReader;
-use arrow_schema::SchemaRef;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use arrow_array::{Array, RecordBatchReader};
+use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
+use driverbase::error::ErrorHelper as _;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod stream;
@@ -37,6 +41,13 @@ pub(crate) trait ResultFetcher {
         query_id: &str,
         cancel_token: CancellationToken,
     ) -> Result<SchemaRef>;
+
+    fn update_count(
+        &self,
+        state: &AthenaState,
+        query_id: &str,
+        cancel_token: CancellationToken,
+    ) -> Result<Option<i64>>;
 }
 
 pub(crate) struct GetQueryResults;
@@ -72,6 +83,18 @@ impl ResultFetcher for GetQueryResults {
             .handle()
             .block_on(fetch_result_set_schema(&state.client, query_id))
     }
+
+    fn update_count(
+        &self,
+        state: &AthenaState,
+        query_id: &str,
+        _cancel_token: CancellationToken,
+    ) -> Result<Option<i64>> {
+        state
+            .rt
+            .handle()
+            .block_on(fetch_update_count(&state.client, query_id))
+    }
 }
 
 pub(crate) struct GetQueryResultStream;
@@ -102,6 +125,15 @@ impl ResultFetcher for GetQueryResultStream {
     ) -> Result<SchemaRef> {
         stream::open_result_stream(state, query_id, cancel_token).map(|reader| reader.schema())
     }
+
+    fn update_count(
+        &self,
+        state: &AthenaState,
+        query_id: &str,
+        cancel_token: CancellationToken,
+    ) -> Result<Option<i64>> {
+        read_update_count(stream::open_result_stream(state, query_id, cancel_token)?)
+    }
 }
 
 pub(crate) fn select_fetcher(
@@ -112,5 +144,119 @@ pub(crate) fn select_fetcher(
         ExecutionMode::GetQueryResultStream => &GetQueryResultStream,
         ExecutionMode::GetQueryResults => &GetQueryResults,
         ExecutionMode::Auto => state.engine.result_routing().auto_fetcher(output_location),
+    }
+}
+
+const NO_RESULTS_SUBSTATEMENT_TYPES: &[&str] = &[
+    "CREATE_TABLE_AS_SELECT",
+    "INSERT",
+    "DELETE",
+    "UPDATE",
+    "MERGE",
+    "CREATE_MATERIALIZED_VIEW",
+    "REFRESH_MATERIALIZED_VIEW",
+    "DROP_MATERIALIZED_VIEW",
+    "PREPARE",
+    "DEALLOCATE",
+    "UNLOAD",
+    "OPTIMIZE_COMPACT",
+    "OPTIMIZE_REWRITE",
+    "VACUUM_TABLE",
+    "ALTER_TABLE_RENAME",
+    "COPY_TO",
+    "COPY_FROM",
+    "LOAD_DATA",
+    "INSERT_OVERWRITE_DIRECTORY",
+    "DELTA_VACUUM",
+    "DELTA_OPTIMIZE",
+    "DELTA_REORG",
+    "HUDI_COMPACTION_TABLE",
+    "HUDI_COMPACTION_PATH",
+];
+
+pub(crate) fn is_update_count_statement(substatement_type: Option<&str>) -> bool {
+    substatement_type.is_some_and(|kind| NO_RESULTS_SUBSTATEMENT_TYPES.contains(&kind))
+}
+
+fn has_count_column(schema: &Schema) -> bool {
+    schema.fields().len() == 1
+        && schema.field(0).name() == "Count"
+        && schema.field(0).data_type() == &DataType::Int64
+}
+
+fn read_update_count(reader: impl RecordBatchReader) -> Result<Option<i64>> {
+    if !has_count_column(&reader.schema()) {
+        return Ok(None);
+    }
+    let mut count = None;
+    let mut rows = 0;
+    for batch in reader {
+        let batch = batch.map_err(read_error)?;
+        rows += batch.num_rows();
+        if rows > 1 {
+            return Err(ErrorHelper::invalid_data()
+                .context("read the update count")
+                .message("the Count result has more than one row")
+                .to_adbc());
+        }
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        count = batch
+            .column(0)
+            .as_primitive_opt::<Int64Type>()
+            .filter(|values| !values.is_null(0))
+            .map(|values| values.value(0));
+    }
+    Ok(count)
+}
+
+fn read_error(e: ArrowError) -> adbc_core::error::Error {
+    let arrow = match e {
+        ArrowError::ExternalError(source) => match source.downcast::<adbc_core::error::Error>() {
+            Ok(driver) => return *driver,
+            Err(source) => ArrowError::ExternalError(source),
+        },
+        other => other,
+    };
+    ErrorHelper::io()
+        .context("read the update count")
+        .message(arrow.to_string())
+        .to_adbc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adbc_core::error::{Error, Status};
+    use arrow_array::RecordBatchIterator;
+    use arrow_schema::{DataType, Field, Schema};
+    use googletest::prelude::*;
+    use rstest::rstest;
+    use std::sync::Arc;
+
+    #[rstest]
+    #[case::driver_error(
+        ArrowError::ExternalError(Box::new(Error::with_message_and_status(
+            "cancelled",
+            Status::Cancelled
+        ))),
+        Status::Cancelled
+    )]
+    #[case::arrow_error(ArrowError::IpcError("truncated".to_string()), Status::IO)]
+    fn test_reports_a_failed_read_with_the_status_of_its_cause(
+        #[case] failure: ArrowError,
+        #[case] expected: Status,
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "Count",
+            DataType::Int64,
+            true,
+        )]));
+        let reader = RecordBatchIterator::new(vec![Err(failure)], schema);
+
+        let count = read_update_count(reader);
+
+        assert_that!(count, err(field!(&Error.status, eq(expected))));
     }
 }

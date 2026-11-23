@@ -126,15 +126,23 @@ dbapi.connect(
 
   Controls how query results are retrieved. `GetQueryResults` uses the
   standard paginated `GetQueryResults` API. `GetQueryResultStream` reads the
-  result as an Arrow stream through `GetQueryResultStream`; available on
-  Athena DuckDB with managed query results, and requires
+  result as an Arrow stream through `GetQueryResultStream`; available when
+  using Athena with the DuckDB engine and managed query results, and requires
   `athena:GetQueryResultStream`. `auto` uses the stream where it is available
   and `GetQueryResults` otherwise. Values are case-insensitive.
 
   `GetQueryResultStream` is rejected on engine version 3. A stream the service
-  refuses fails the statement; there is no fallback. On Athena DuckDB,
+  refuses fails the statement; there is no fallback. On the DuckDB engine,
   `GetQueryResults` returns every column as a string and the stream returns
   the engine's Arrow types.
+
+  `execute_update` reports a row count for update-count statements (the
+  `SubstatementType` values Athena lists as returning no result rows:
+  `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE_TABLE_AS_SELECT`, `COPY_TO`,
+  `COPY_FROM`, `UNLOAD`, `VACUUM_TABLE` and the rest of that set): from
+  `UpdateCount` through `GetQueryResults`, and from the single `Count` row the
+  stream returns. Other statements, and a statement the service keeps no
+  result for (`COPY` on a customer-managed bucket), report no count.
 
   `GetQueryResults` tends to be very slow and is not recommended for more than
   a few thousand rows of data. It returns nested types as text.
@@ -279,6 +287,11 @@ project has several Athena connections, the one whose work group equals
   resolved as for `athena.auth.profile.profile_name`. Unlike with
   `athena.auth.type` `profile`, the profile's region, endpoint and retry
   settings do not apply to the Athena, Glue and DataZone requests.
+
+## Bound Parameters
+
+Set the SQL, bind an Arrow batch or stream with one column per `?`, then
+`execute` or `execute_update`. Each bound row runs as its own Athena query.
 
 ## Compatibility
 
