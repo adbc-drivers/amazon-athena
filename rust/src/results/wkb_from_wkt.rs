@@ -79,35 +79,35 @@ impl Parser<'_> {
         self.header(kind, dimension);
         if self.consume(b"EMPTY") {
             self.empty(kind, dimension);
-            return Ok(());
-        }
-        match kind {
-            POINT => {
-                self.require(b"(")?;
-                let point = self.coordinate(dimension)?;
-                self.write_coordinate(&point);
-                self.require(b")")?;
+        } else {
+            match kind {
+                POINT => {
+                    self.require(b"(")?;
+                    let point = self.coordinate(dimension)?;
+                    self.write_coordinate(&point);
+                    self.require(b")")?;
+                }
+                LINESTRING => {
+                    let line = self.coordinates(dimension)?;
+                    self.write_coordinates(&line);
+                }
+                POLYGON => {
+                    let rings = self.rings(dimension)?;
+                    self.write_polygon(&rings);
+                }
+                MULTIPOINT => self.multi(POINT, dimension, Self::coordinate, |parser, point| {
+                    parser.write_coordinate(point)
+                })?,
+                MULTILINESTRING => {
+                    self.multi(LINESTRING, dimension, Self::coordinates, |parser, line| {
+                        parser.write_coordinates(line)
+                    })?
+                }
+                MULTIPOLYGON => self.multi(POLYGON, dimension, Self::rings, |parser, rings| {
+                    parser.write_polygon(rings)
+                })?,
+                _ => self.collection(dimension, depth)?,
             }
-            LINESTRING => {
-                let line = self.coordinates(dimension)?;
-                self.write_coordinates(&line);
-            }
-            POLYGON => {
-                let rings = self.rings(dimension)?;
-                self.write_polygon(&rings);
-            }
-            MULTIPOINT => self.multi(POINT, dimension, Self::coordinate, |parser, point| {
-                parser.write_coordinate(point)
-            })?,
-            MULTILINESTRING => {
-                self.multi(LINESTRING, dimension, Self::coordinates, |parser, line| {
-                    parser.write_coordinates(line)
-                })?
-            }
-            MULTIPOLYGON => self.multi(POLYGON, dimension, Self::rings, |parser, rings| {
-                parser.write_polygon(rings)
-            })?,
-            _ => self.collection(dimension, depth)?,
         }
         Ok(())
     }
