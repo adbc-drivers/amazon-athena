@@ -115,7 +115,10 @@ impl CellDecoder for DecimalAppender {
 }
 
 fn scaled_integer(text: &str, scale: i8) -> Result<i128> {
-    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (sign, unsigned) = match text.strip_prefix('-') {
+        Some(unsigned) => ("-", unsigned),
+        None => ("", text),
+    };
     let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
 
     let mut digits = String::from(int_part);
@@ -132,10 +135,7 @@ fn scaled_integer(text: &str, scale: i8) -> Result<i128> {
         digits.truncate(digits.len() - (current_scale - scale));
     }
 
-    if unsigned.len() < text.len() {
-        digits.insert(0, '-');
-    }
-    digits
+    format!("{sign}{digits}")
         .parse::<i128>()
         .map_err(|e| decimal_error(e.to_string()))
 }
@@ -524,7 +524,7 @@ pub(crate) mod test_support {
             .precision(precision)
             .scale(scale)
             .build()
-            .unwrap_or_else(|e| panic!("column info fixture: {e}"))
+            .expect("column info fixture")
     }
 }
 
@@ -578,9 +578,9 @@ mod tests {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
-                .unwrap_or_else(|e| panic!("runtime: {e}"));
+                .expect("runtime");
             rt.block_on(fetch_result_set_schema(&client, "query-1", decoding))
-                .unwrap_or_else(|e| panic!("fetch_result_set_schema: {e}"))
+                .expect("fetch_result_set_schema")
         }
 
         #[rstest]
@@ -725,7 +725,7 @@ mod tests {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
-                .unwrap_or_else(|e| panic!("runtime: {e}"));
+                .expect("runtime");
             let reader = AthenaBatchReader::try_new(
                 client,
                 "query-1".to_string(),
@@ -734,7 +734,7 @@ mod tests {
                 trino_result_decoding(),
                 CancellationToken::new(),
             )
-            .unwrap_or_else(|e| panic!("try_new: {e}"));
+            .expect("try_new");
             (rt, reader)
         }
 
@@ -746,10 +746,15 @@ mod tests {
             reader.next()
         }
 
-        fn decoded_decimal(column: ColumnInfo, literal: &str) -> Option<i128> {
+        fn decoded_decimal(column: ColumnInfo, literal: &str) -> Option<String> {
             batch_of_one_cell(column, literal)
                 .and_then(|batch| batch.ok())
-                .map(|batch| batch.column(0).as_primitive::<Decimal128Type>().value(0))
+                .map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Decimal128Type>()
+                        .value_as_string(0)
+                })
         }
 
         #[test]
@@ -775,10 +780,10 @@ mod tests {
         }
 
         #[test]
-        fn test_decodes_a_decimal_cell_to_its_scaled_integer() {
-            let decoded = decoded_decimal(column("decimal", 38, 10), "12345.6789000000");
+        fn test_decodes_a_decimal_cell_at_the_column_scale() {
+            let decoded = decoded_decimal(column("decimal", 38, 10), "12345.6789");
 
-            assert_that!(decoded, some(eq(123456789000000i128)));
+            assert_that!(decoded, some(eq("12345.6789000000")));
         }
 
         #[test]
@@ -786,7 +791,7 @@ mod tests {
             let decoded =
                 decoded_decimal(column("decimal", 38, 2), &format!("1.{}", "0".repeat(128)));
 
-            assert_that!(decoded, some(eq(100i128)));
+            assert_that!(decoded, some(eq("1.00")));
         }
 
         #[rstest]

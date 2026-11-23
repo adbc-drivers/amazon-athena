@@ -93,12 +93,13 @@ impl ResultDecoding for DuckDbDecoding {
 fn duckdb_base_type_name(type_name: &str) -> String {
     let lower = type_name.to_ascii_lowercase();
     if lower.ends_with(']') {
-        return lower;
+        lower
+    } else {
+        lower
+            .split_once('(')
+            .map_or(lower.as_str(), |(base, _)| base)
+            .to_string()
     }
-    lower
-        .split_once('(')
-        .map_or(lower.as_str(), |(base, _)| base)
-        .to_string()
 }
 
 fn duckdb_blob_bytes(text: &str) -> Result<Vec<u8>> {

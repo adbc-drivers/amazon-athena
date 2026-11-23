@@ -340,11 +340,11 @@ mod test_support {
     pub(super) fn decimal_array(value: i128, precision: u8, scale: i8) -> ArrayRef {
         let array = Decimal128Array::from(vec![value])
             .with_precision_and_scale(precision, scale)
-            .unwrap_or_else(|e| panic!("bad decimal fixture: {e}"));
+            .expect("decimal fixture");
         Arc::new(array)
     }
 
     pub(super) fn bytes_from_hex(hex_text: &str) -> Vec<u8> {
-        hex::decode(hex_text.replace(' ', "")).unwrap_or_else(|e| panic!("bad hex fixture: {e}"))
+        hex::decode(hex_text.replace(' ', "")).expect("hex fixture")
     }
 }
