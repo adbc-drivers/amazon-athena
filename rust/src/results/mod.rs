@@ -25,6 +25,21 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod stream;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ResultStorage {
+    ManagedResults,
+    CustomerBucket,
+}
+
+impl ResultStorage {
+    pub(crate) fn from_output_location(output_location: Option<&str>) -> Self {
+        match output_location {
+            Some(_) => ResultStorage::CustomerBucket,
+            None => ResultStorage::ManagedResults,
+        }
+    }
+}
+
 pub(crate) trait ResultFetcher {
     fn execution_mode(&self) -> ExecutionMode;
 
@@ -32,6 +47,7 @@ pub(crate) trait ResultFetcher {
         &self,
         state: &AthenaState,
         query_id: &str,
+        storage: ResultStorage,
         cancel_token: CancellationToken,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>>;
 
@@ -39,6 +55,7 @@ pub(crate) trait ResultFetcher {
         &self,
         state: &AthenaState,
         query_id: &str,
+        storage: ResultStorage,
         cancel_token: CancellationToken,
     ) -> Result<SchemaRef>;
 
@@ -61,6 +78,7 @@ impl ResultFetcher for GetQueryResults {
         &self,
         state: &AthenaState,
         query_id: &str,
+        _storage: ResultStorage,
         cancel_token: CancellationToken,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         Ok(Box::new(AthenaBatchReader::try_new(
@@ -76,6 +94,7 @@ impl ResultFetcher for GetQueryResults {
         &self,
         state: &AthenaState,
         query_id: &str,
+        _storage: ResultStorage,
         _cancel_token: CancellationToken,
     ) -> Result<SchemaRef> {
         state
@@ -108,6 +127,7 @@ impl ResultFetcher for GetQueryResultStream {
         &self,
         state: &AthenaState,
         query_id: &str,
+        _storage: ResultStorage,
         cancel_token: CancellationToken,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         Ok(Box::new(stream::open_result_stream(
@@ -121,6 +141,7 @@ impl ResultFetcher for GetQueryResultStream {
         &self,
         state: &AthenaState,
         query_id: &str,
+        _storage: ResultStorage,
         cancel_token: CancellationToken,
     ) -> Result<SchemaRef> {
         stream::open_result_stream(state, query_id, cancel_token).map(|reader| reader.schema())
@@ -138,12 +159,12 @@ impl ResultFetcher for GetQueryResultStream {
 
 pub(crate) fn select_fetcher(
     state: &AthenaState,
-    output_location: Option<&str>,
+    storage: ResultStorage,
 ) -> &'static dyn ResultFetcher {
     match state.connection_configuration.execution_mode {
         ExecutionMode::GetQueryResultStream => &GetQueryResultStream,
         ExecutionMode::GetQueryResults => &GetQueryResults,
-        ExecutionMode::Auto => state.engine.result_routing().auto_fetcher(output_location),
+        ExecutionMode::Auto => state.engine.result_routing().auto_fetcher(storage),
     }
 }
 
