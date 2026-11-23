@@ -435,9 +435,7 @@ impl Iterator for AthenaBatchReader {
             let data = row.data();
             for (cell, datum) in self.cells.iter_mut().zip(data) {
                 if let Err(e) = cell.append(datum) {
-                    return Some(Err(ArrowError::ExternalError(
-                        format!("Failed to append datum: {:?}", e).into(),
-                    )));
+                    return Some(Err(ArrowError::ExternalError(Box::new(e))));
                 }
             }
         }
@@ -464,11 +462,7 @@ impl Iterator for AthenaBatchReader {
             .collect::<Result<Vec<_>>>()
         {
             Ok(a) => a,
-            Err(e) => {
-                return Some(Err(ArrowError::ExternalError(
-                    format!("Failed to finish batch: {:?}", e).into(),
-                )));
-            }
+            Err(e) => return Some(Err(ArrowError::ExternalError(Box::new(e)))),
         };
 
         match RecordBatch::try_new(self.schema.clone(), arrays) {
@@ -682,6 +676,7 @@ mod tests {
 
     mod next {
         use super::*;
+        use adbc_core::error::{Error, Status};
         use arrow_array::cast::AsArray;
         use arrow_array::types::Decimal128Type;
         use aws_sdk_athena::types::{Datum, Row};
@@ -770,6 +765,21 @@ mod tests {
         fn test_ignores_cells_beyond_the_result_columns() {
             let (_rt, mut reader) =
                 offline_reader(column("varchar", 0, 0), vec![row(&["v", "extra"])]);
+
+        #[test]
+        fn test_keeps_the_decoder_error_status_through_the_reader() {
+            let batch = batch_of_one_cell(column("date", 0, 0), "tomorrow");
+
+            let status = batch.map(|batch| {
+                batch.map_err(|e| match e {
+                    ArrowError::ExternalError(source) => {
+                        source.downcast::<Error>().ok().map(|driver| driver.status)
+                    }
+                    _ => None,
+                })
+            });
+            assert_that!(status, some(err(some(eq(&Status::InvalidData)))));
+        }
 
             let batch = reader.next();
 
