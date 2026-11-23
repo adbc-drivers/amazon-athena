@@ -32,6 +32,7 @@ use aws_sdk_athena::types::ColumnInfo;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 use driverbase::error::ErrorHelper as _;
 pub(super) use duckdb_decoding::DUCKDB_DECODING;
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::str::FromStr;
 pub(super) use trino_decoding::TRINO_DECODING;
@@ -48,6 +49,10 @@ pub(crate) trait ResultDecoding: Sync {
     }
 
     fn athena_type(&self, column: &ColumnInfo) -> String {
+        self.base_type_name(column).to_uppercase()
+    }
+
+    fn type_details(&self, column: &ColumnInfo) -> String {
         column.r#type().to_string()
     }
 
@@ -57,9 +62,20 @@ pub(crate) trait ResultDecoding: Sync {
             .engine_column_decoding(&base_type_name, column)
             .or_else(|| shared_column_decoding(&base_type_name, column))
             .unwrap_or_else(|| (DataType::Utf8, Box::new(StringAppender::new())));
+        let mut metadata = HashMap::from([
+            ("ATHENA:type".to_string(), self.athena_type(column)),
+            ("ATHENA:type_details".to_string(), self.type_details(column)),
+        ]);
+        if base_type_name == "decimal" {
+            metadata.insert(
+                "ATHENA:type_precision".to_string(),
+                column.precision().to_string(),
+            );
+            metadata.insert("ATHENA:type_scale".to_string(), column.scale().to_string());
+        }
         ColumnDecoder {
             data_type,
-            athena_type: self.athena_type(column),
+            metadata,
             cells,
         }
     }
@@ -67,7 +83,7 @@ pub(crate) trait ResultDecoding: Sync {
 
 pub(crate) struct ColumnDecoder {
     pub(crate) data_type: DataType,
-    pub(crate) athena_type: String,
+    pub(crate) metadata: HashMap<String, String>,
     pub(crate) cells: Box<dyn CellDecoder + Send>,
 }
 

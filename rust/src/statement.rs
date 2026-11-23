@@ -883,12 +883,7 @@ mod tests {
     }
 
     fn two_row_body() -> Bytes {
-        let schema = Schema::new(vec![
-            Field::new("c_int", DataType::Int32, true).with_metadata(HashMap::from([(
-                "ATHENA:type".to_string(),
-                "INTEGER".to_string(),
-            )])),
-        ]);
+        let schema = Schema::new(vec![athena_field("c_int", DataType::Int32, "INTEGER")]);
         let batch = RecordBatch::try_new(
             Arc::new(schema.clone()),
             vec![Arc::new(Int32Array::from(vec![Some(3), None]))],
@@ -1010,10 +1005,10 @@ mod tests {
     }
 
     fn athena_field(name: &str, data_type: DataType, athena_type: &str) -> Field {
-        Field::new(name, data_type, true).with_metadata(HashMap::from([(
-            "ATHENA:type".to_string(),
-            athena_type.to_string(),
-        )]))
+        Field::new(name, data_type, true).with_metadata(HashMap::from([
+            ("ATHENA:type".to_string(), athena_type.to_string()),
+            ("ATHENA:type_details".to_string(), athena_type.to_string()),
+        ]))
     }
 
     fn engine_v3() -> &'static EngineProfile {

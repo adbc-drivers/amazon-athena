@@ -27,7 +27,6 @@ use aws_sdk_athena::error::SdkError;
 use aws_sdk_athena::operation::get_query_results::{GetQueryResultsError, GetQueryResultsOutput};
 use aws_sdk_athena::types::{ColumnInfo, Datum};
 use driverbase::error::ErrorHelper as _;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle;
@@ -234,9 +233,8 @@ fn decode_columns(
         .iter()
         .map(|column| {
             let decoder = decoding.column_decoder(column);
-            let metadata = HashMap::from([("ATHENA:type".to_string(), decoder.athena_type)]);
             (
-                Field::new(column.name(), decoder.data_type, true).with_metadata(metadata),
+                Field::new(column.name(), decoder.data_type, true).with_metadata(decoder.metadata),
                 decoder.cells,
             )
         })
@@ -542,6 +540,7 @@ mod tests {
     use aws_smithy_mocks::{mock, mock_client};
     use googletest::prelude::*;
     use rstest::rstest;
+    use std::collections::HashMap;
 
     fn result_decoding(version_string: &str) -> &'static dyn ResultDecoding {
         EngineProfile::from_version_string(version_string)
@@ -599,28 +598,72 @@ mod tests {
         }
 
         #[rstest]
-        #[case::trino_decimal("Athena engine version 3", "decimal", 12, 3, "DECIMAL(12,3)")]
-        #[case::trino_binary("Athena engine version 3", "binary", 0, 0, "VARBINARY")]
-        #[case::trino_real("Athena engine version 3", "real", 0, 0, "FLOAT")]
-        #[case::trino_nested("Athena engine version 3", "array", 0, 0, "ARRAY")]
-        #[case::duckdb_decimal("DuckDB", "DECIMAL(18,3)", 18, 3, "DECIMAL(18,3)")]
-        #[case::duckdb_list("DuckDB", "INTEGER[]", 0, 0, "INTEGER[]")]
-        fn test_records_the_athena_type_in_field_metadata(
+        #[case::trino_decimal(
+            "Athena engine version 3",
+            "decimal",
+            12,
+            3,
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(12,3)"), ("type_precision", "12"), ("type_scale", "3")]
+        )]
+        #[case::trino_binary(
+            "Athena engine version 3",
+            "binary",
+            0,
+            0,
+            &[("type", "VARBINARY"), ("type_details", "VARBINARY")]
+        )]
+        #[case::trino_real(
+            "Athena engine version 3",
+            "real",
+            0,
+            0,
+            &[("type", "FLOAT"), ("type_details", "FLOAT")]
+        )]
+        #[case::trino_nested(
+            "Athena engine version 3",
+            "array",
+            0,
+            0,
+            &[("type", "ARRAY"), ("type_details", "ARRAY")]
+        )]
+        #[case::duckdb_decimal(
+            "DuckDB",
+            "DECIMAL(18,3)",
+            18,
+            3,
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(18,3)"), ("type_precision", "18"), ("type_scale", "3")]
+        )]
+        #[case::duckdb_list(
+            "DuckDB",
+            "INTEGER[]",
+            0,
+            0,
+            &[("type", "ARRAY"), ("type_details", "INTEGER[]")]
+        )]
+        #[case::duckdb_struct(
+            "DuckDB",
+            "STRUCT(a INTEGER, b VARCHAR)",
+            0,
+            0,
+            &[("type", "STRUCT"), ("type_details", "STRUCT(a INTEGER, b VARCHAR)")]
+        )]
+        fn test_records_the_stream_field_metadata_for_each_column(
             #[case] engine: &str,
             #[case] type_name: &str,
             #[case] precision: i32,
             #[case] scale: i32,
-            #[case] expected: &str,
+            #[case] expected: &[(&str, &str)],
         ) {
             let schema = fetch_schema_through(
                 result_decoding(engine),
                 vec![column(type_name, precision, scale)],
             );
 
-            assert_that!(
-                schema.field(0).metadata().get("ATHENA:type"),
-                some(eq(expected))
-            );
+            let expected: HashMap<String, String> = expected
+                .iter()
+                .map(|(key, value)| (format!("ATHENA:{key}"), value.to_string()))
+                .collect();
+            assert_that!(schema.field(0).metadata(), eq(&expected));
         }
 
         #[test]

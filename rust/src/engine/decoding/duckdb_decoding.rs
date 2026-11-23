@@ -44,6 +44,15 @@ impl ResultDecoding for DuckDbDecoding {
         duckdb_base_type_name(column.r#type())
     }
 
+    fn athena_type(&self, column: &ColumnInfo) -> String {
+        let base_type_name = self.base_type_name(column);
+        if base_type_name.ends_with(']') {
+            "ARRAY".to_string()
+        } else {
+            base_type_name.to_uppercase()
+        }
+    }
+
     fn engine_column_decoding(
         &self,
         base_type_name: &str,

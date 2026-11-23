@@ -199,9 +199,9 @@ Results are stored as a CSV file in S3 and then paged back through the `GetQuery
 
 **Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration.
 
-Each column is decoded by the engine's `ResultDecoding` (`engine/decoding/`), selected with `state.engine.result_decoding(storage)`. It maps the `ColumnInfo` type to an Arrow type, sets `ATHENA:type` and supplies the cell decoder. The reader never names an engine.
+Each column is decoded by the engine's `ResultDecoding` (`engine/decoding/`), selected with `state.engine.result_decoding(storage)`. It maps the `ColumnInfo` type to an Arrow type, writes the field metadata the stream fetcher writes (`ATHENA:type` with the bare type name, `ATHENA:type_details` with the full spelling, and `ATHENA:type_precision` and `ATHENA:type_scale` for decimals) and supplies the cell decoder. The reader never names an engine.
 
-Engine version 3 keeps the Trino mapping above and writes the canonical name in `ATHENA:type` (`VARBINARY`, `FLOAT`, `DECIMAL(p,s)`). DuckDB writes the type name as the service sent it (`DECIMAL(18,3)`, `INTEGER[]`; the stream fetcher spells the same columns `DECIMAL` and `ARRAY`) and decodes:
+Engine version 3 keeps the Trino mapping above with the canonical names `VARBINARY` and `FLOAT`. DuckDB writes the service's spelling in `ATHENA:type_details` (`DECIMAL(18,3)`, `INTEGER[]`) and the bare name in `ATHENA:type` (`DECIMAL`, `ARRAY`), as the stream does, and decodes:
 
 | DuckDB type | Arrow type | Text |
 |---|---|---|

@@ -37,8 +37,15 @@ impl ResultDecoding for TrinoDecoding {
         match column.r#type() {
             "binary" | "varbinary" => "VARBINARY".to_string(),
             "float" | "real" => "FLOAT".to_string(),
-            "decimal" => format!("DECIMAL({},{})", column.precision(), column.scale()),
             other => other.to_uppercase(),
+        }
+    }
+
+    fn type_details(&self, column: &ColumnInfo) -> String {
+        if column.r#type() == "decimal" {
+            format!("DECIMAL({},{})", column.precision(), column.scale())
+        } else {
+            self.athena_type(column)
         }
     }
 
