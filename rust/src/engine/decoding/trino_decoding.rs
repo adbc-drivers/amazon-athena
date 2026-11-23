@@ -74,7 +74,7 @@ impl ResultDecoding for TrinoDecoding {
 fn hex_pair_bytes(text: &str) -> Result<Vec<u8>> {
     let clean_str = text.trim_start_matches("0x").replace(" ", "");
     hex::decode(clean_str).map_err(|e| {
-        ErrorHelper::internal(driverbase::location!())
+        ErrorHelper::invalid_data()
             .context("parse binary value")
             .message(format!("{e}"))
             .to_adbc()

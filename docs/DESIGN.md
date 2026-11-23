@@ -220,7 +220,7 @@ Engine version 3 keeps the Trino mapping above with the canonical names `VARBINA
 | `GEOMETRY` | `Binary` (WKB) | customer bucket: WKT; managed results: WKB in `BLOB` escape text |
 | `VARCHAR`, `UUID`, `JSON`, `ENUM`, `INTERVAL`, `TIME WITH TIME ZONE`, `UHUGEINT`, lists, `STRUCT`, `MAP`, `UNION`, `TUPLE` | `Utf8` | passed through |
 
-Only `GEOMETRY` differs by storage, so the decoding is keyed by storage. Text no decoder accepts fails the read: `INVALID_DATA` for temporal, `BLOB` and `GEOMETRY` cells, `INTERNAL` for numeric cells. Years beyond 262142 are rejected (the chrono limit).
+Only `GEOMETRY` differs by storage, so the decoding is keyed by storage. Text no decoder accepts fails the read with `INVALID_DATA`. Years beyond 262142 are rejected (the chrono limit).
 
 #### Method C: `GetQueryResultStream` (the DuckDB engine, the `auto` default)
 

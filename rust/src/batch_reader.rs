@@ -97,7 +97,7 @@ impl CellDecoder for DecimalAppender {
     fn finish(&mut self) -> Result<Arc<dyn Array>> {
         validate_decimal_precision_and_scale::<Decimal128Type>(self.precision, self.scale)
             .map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
+                ErrorHelper::invalid_data()
                     .context("build decimal array")
                     .message(format!("{e}"))
                     .to_adbc()
@@ -133,7 +133,7 @@ fn scaled_integer(text: &str, scale: i8) -> Result<i128> {
 }
 
 fn decimal_error(message: String) -> adbc_core::error::Error {
-    ErrorHelper::internal(driverbase::location!())
+    ErrorHelper::invalid_data()
         .context("parse decimal value")
         .message(message)
         .to_adbc()
@@ -758,6 +758,14 @@ mod tests {
             let (_rt, mut reader) =
                 offline_reader(column("varchar", 0, 0), vec![row(&["v", "extra"])]);
 
+            let batch = reader.next();
+
+            assert_that!(
+                batch.map(|b| b.map(|b| (b.num_columns(), b.num_rows()))),
+                some(ok(eq(&(1, 1))))
+            );
+        }
+
         #[test]
         fn test_keeps_the_decoder_error_status_through_the_reader() {
             let batch = batch_of_one_cell(column("date", 0, 0), "tomorrow");
@@ -771,14 +779,6 @@ mod tests {
                 })
             });
             assert_that!(status, some(err(some(eq(&Status::InvalidData)))));
-        }
-
-            let batch = reader.next();
-
-            assert_that!(
-                batch.map(|b| b.map(|b| (b.num_columns(), b.num_rows()))),
-                some(ok(eq(&(1, 1))))
-            );
         }
 
         #[test]

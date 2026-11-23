@@ -540,7 +540,7 @@ mod tests {
     fn test_rejects_a_negative_unsigned_integer() {
         let decoded = bucket_column("UTINYINT", "-1");
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::Internal))));
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
     }
 
     #[rstest]

@@ -149,7 +149,7 @@ where
     N::Err: Display,
 {
     text.parse().map_err(|e| {
-        ErrorHelper::internal(driverbase::location!())
+        ErrorHelper::invalid_data()
             .context("parse numeric value")
             .message(format!("{e}: {text:?}"))
             .to_adbc()
