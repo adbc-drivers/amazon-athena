@@ -27,7 +27,6 @@ pub(crate) fn required_under<'a>(
         .ok_or_else(|| invalid(format!("requires: {prefix}.{name}")))
 }
 
-/// A first stage a `type` option can select by name and build from its options.
 pub(crate) trait Selectable: AuthStage<()> + Sized {
     /// The `type` value that selects it, and the segment its options sit under.
     const NAME: &'static str;
@@ -36,10 +35,11 @@ pub(crate) trait Selectable: AuthStage<()> + Sized {
     fn from_options(options: &AuthOptions, prefix: &str, inputs: &AuthInputs<'_>) -> Result<Self>;
 }
 
-/// A [`Selectable`] stage in a registry, built by name.
+pub(crate) type BoxedStage<Out> = Box<dyn AuthStage<(), Out = Out>>;
+
 pub(crate) struct StageEntry<Out> {
     pub(crate) name: &'static str,
-    build: fn(&AuthOptions, &str, &AuthInputs<'_>) -> Result<Box<dyn AuthStage<(), Out = Out>>>,
+    build: fn(&AuthOptions, &str, &AuthInputs<'_>) -> Result<BoxedStage<Out>>,
 }
 
 impl<Out> StageEntry<Out> {
@@ -55,12 +55,10 @@ fn build<S: Selectable + AuthStage<(), Out = Out> + 'static, Out>(
     options: &AuthOptions,
     prefix: &str,
     inputs: &AuthInputs<'_>,
-) -> Result<Box<dyn AuthStage<(), Out = Out>>> {
+) -> Result<BoxedStage<Out>> {
     Ok(Box::new(S::from_options(options, prefix, inputs)?))
 }
 
-/// The entry `{prefix}.type` names, ignoring ASCII case. Options set under
-/// another entry's `{prefix}.{name}.` are rejected.
 fn entry_for_type<'r, Out>(
     prefix: &str,
     registry: &'r [StageEntry<Out>],
@@ -88,13 +86,11 @@ fn entry_for_type<'r, Out>(
     Ok(picked)
 }
 
-/// Builds the stage of the entry [`entry_for_type`] selects, reading its options under
-/// `{prefix}.{name}`.
 pub(crate) fn select_stage<Out>(
     prefix: &str,
     registry: &[StageEntry<Out>],
     inputs: &AuthInputs<'_>,
-) -> Result<Box<dyn AuthStage<(), Out = Out>>> {
+) -> Result<BoxedStage<Out>> {
     let entry = entry_for_type(prefix, registry, inputs.options)?;
     let stage_prefix = format!("{prefix}.{}", entry.name);
     (entry.build)(&inputs.options.under(&stage_prefix), &stage_prefix, inputs)
