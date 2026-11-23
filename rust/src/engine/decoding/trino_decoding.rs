@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, clock_time, date_decoder, scalar_decoder,
-    temporal_error, time_decoder, timestamp_decoder,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder,
+    scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::BinaryAppender;
 use crate::error::ErrorHelper;
@@ -74,17 +74,19 @@ fn hex_pair_bytes(text: &str) -> Result<Vec<u8>> {
     })
 }
 
-fn trino_date(text: &str) -> Result<NaiveDate> {
+fn trino_date(text: &str) -> Result<Temporal<NaiveDate>> {
     NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map(Temporal::Finite)
         .map_err(|e| temporal_error("parse date value", text, e))
 }
 
-fn trino_timestamp(text: &str) -> Result<NaiveDateTime> {
+fn trino_timestamp(text: &str) -> Result<Temporal<NaiveDateTime>> {
     NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f UTC"))
         .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S UTC"))
         .or_else(|_| chrono::DateTime::parse_from_rfc3339(text).map(|dt| dt.naive_utc()))
+        .map(Temporal::Finite)
         .map_err(|e| temporal_error("parse timestamp value", text, e))
 }
 
@@ -180,6 +182,20 @@ mod tests {
             "timestamp with time zone",
             "2024-01-02 03:04:05.123 America/Los_Angeles",
         );
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
+    #[case::date("date", "infinity")]
+    #[case::timestamp("timestamp", "infinity")]
+    #[case::time("time", "24:00:00")]
+    #[case::leap_second("time", "23:59:60")]
+    fn test_rejects_duckdb_sentinel_text_as_invalid_data(
+        #[case] type_name: &str,
+        #[case] text: &str,
+    ) {
+        let decoded = trino_column(type_name, text);
 
         assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
     }

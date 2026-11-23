@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, clock_time, date_decoder, scalar_decoder,
-    temporal_error, time_decoder, timestamp_decoder,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder,
+    scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::{BinaryAppender, DecimalAppender};
 use crate::error::ErrorHelper;
@@ -23,7 +23,7 @@ use adbc_core::error::Result;
 use arrow_array::types::{UInt8Type, UInt16Type, UInt32Type, UInt64Type};
 use arrow_schema::{DataType, TimeUnit};
 use aws_sdk_athena::types::ColumnInfo;
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use driverbase::error::ErrorHelper as _;
 
 pub(in crate::engine) static DUCKDB_DECODING: StorageDecodings = StorageDecodings {
@@ -59,8 +59,8 @@ impl ResultDecoding for DuckDbDecoding {
                 Box::new(DecimalAppender::new(38, 0)),
             ),
             "date" => date_decoder(duckdb_date),
-            "time" => time_decoder(TimeUnit::Microsecond, clock_time),
-            "time_ns" => time_decoder(TimeUnit::Nanosecond, clock_time),
+            "time" => time_decoder(TimeUnit::Microsecond, duckdb_time),
+            "time_ns" => time_decoder(TimeUnit::Nanosecond, duckdb_time),
             "timestamp" => timestamp_decoder(TimeUnit::Microsecond, None, duckdb_timestamp),
             "timestamp with time zone" => {
                 timestamp_decoder(TimeUnit::Microsecond, Some("UTC"), duckdb_timestamp)
@@ -139,25 +139,69 @@ fn duckdb_wkb_bytes(text: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn duckdb_date(text: &str) -> Result<NaiveDate> {
-    NaiveDate::parse_from_str(text, "%Y-%m-%d")
-        .map_err(|e| temporal_error("parse date value", text, e))
+fn duckdb_date(text: &str) -> Result<Temporal<NaiveDate>> {
+    match text {
+        "infinity" => Ok(Temporal::Infinity),
+        "-infinity" => Ok(Temporal::NegativeInfinity),
+        _ => NaiveDate::parse_from_str(&duckdb_signed_year(text), "%Y-%m-%d")
+            .map(Temporal::Finite)
+            .map_err(|e| temporal_error("parse date value", text, e)),
+    }
 }
 
-fn duckdb_timestamp(text: &str) -> Result<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
-        .or_else(|_| {
-            chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%#z")
-                .map(|dt| dt.naive_utc())
-        })
-        .map_err(|e| temporal_error("parse timestamp value", text, e))
+fn duckdb_timestamp(text: &str) -> Result<Temporal<NaiveDateTime>> {
+    match text {
+        "infinity" => Ok(Temporal::Infinity),
+        "-infinity" => Ok(Temporal::NegativeInfinity),
+        _ => {
+            let civil = duckdb_signed_year(text);
+            NaiveDateTime::parse_from_str(&civil, "%Y-%m-%d %H:%M:%S%.f")
+                .or_else(|_| {
+                    chrono::DateTime::parse_from_str(&civil, "%Y-%m-%d %H:%M:%S%.f%#z")
+                        .map(|dt| dt.naive_utc())
+                })
+                .map(Temporal::Finite)
+                .map_err(|e| temporal_error("parse timestamp value", text, e))
+        }
+    }
+}
+
+fn duckdb_time(text: &str) -> Result<TimeDelta> {
+    if text == "24:00:00" {
+        Ok(TimeDelta::days(1))
+    } else {
+        clock_time(text)
+    }
+}
+
+fn duckdb_signed_year(text: &str) -> String {
+    let Some((year, rest)) = text.split_once('-') else {
+        return text.to_string();
+    };
+    let Ok(year) = year.parse::<u32>() else {
+        return text.to_string();
+    };
+    let (rest, bc) = match rest.split_once(" (BC)") {
+        Some((month_day, tail))
+            if month_day.len() == 5 && (tail.is_empty() || tail.starts_with(' ')) =>
+        {
+            (format!("{month_day}{tail}"), true)
+        }
+        Some(_) => return text.to_string(),
+        None => (rest.to_string(), false),
+    };
+    if !bc && year <= 9999 {
+        return text.to_string();
+    }
+    let signed = if bc { 1 - year as i64 } else { year as i64 };
+    format!("{signed:+05}-{rest}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
         array, bytes_from_hex, cell_bytes, decimal_array, decoded_array, decoded_column,
-        native_value, value_and_timezone,
+        native_value, value_and_timezone, value_in_column_unit,
     };
     use super::*;
     use crate::batch_reader::test_support::column;
@@ -490,6 +534,9 @@ mod tests {
 
     #[rstest]
     #[case::before_the_epoch("1969-12-31 23:59:59.999999", -1)]
+    #[case::bc("0044-03-15 (BC) 01:02:03", -63517820277000000)]
+    #[case::bc_with_fraction_and_offset("0044-03-15 (BC) 01:02:03.5+00", -63517820276500000)]
+    #[case::five_digit_year("10000-01-01 00:00:00", 253402300800000000)]
     fn test_decodes_a_timestamp_to_microseconds(#[case] text: &str, #[case] micros: i64) {
         assert_that!(
             native_value::<TimestampMicrosecondType>(bucket_column("TIMESTAMP", text)),
@@ -569,7 +616,49 @@ mod tests {
     }
 
     #[rstest]
+    #[case::infinity("infinity", 2147483647)]
+    #[case::negative_infinity("-infinity", -2147483647)]
+    fn test_decodes_an_infinite_date_as_the_duckdb_sentinel(#[case] text: &str, #[case] days: i32) {
+        assert_that!(
+            native_value::<Date32Type>(bucket_column("DATE", text)),
+            ok(eq(&days))
+        );
+    }
+
+    #[rstest]
+    #[case::timestamp("TIMESTAMP", "infinity", 9223372036854775807)]
+    #[case::timestamp_negative("TIMESTAMP", "-infinity", -9223372036854775807)]
+    #[case::zoned("TIMESTAMP WITH TIME ZONE", "infinity", 9223372036854775807)]
+    #[case::seconds("TIMESTAMP_S", "infinity", 9223372036854775807)]
+    #[case::milliseconds("TIMESTAMP_MS", "-infinity", -9223372036854775807)]
+    #[case::nanoseconds("TIMESTAMP_NS", "infinity", 9223372036854775807)]
+    fn test_decodes_an_infinite_timestamp_as_the_duckdb_sentinel(
+        #[case] type_name: &str,
+        #[case] text: &str,
+        #[case] value: i64,
+    ) {
+        assert_that!(
+            value_in_column_unit(bucket_column(type_name, text)),
+            ok(eq(&value))
+        );
+    }
+
+    #[rstest]
+    #[case::microseconds("TIME", 86_400_000_000)]
+    #[case::nanoseconds("TIME_NS", 86_400_000_000_000)]
+    fn test_decodes_the_end_of_day_time_as_86400_seconds_in_the_column_unit(
+        #[case] type_name: &str,
+        #[case] value: i64,
+    ) {
+        assert_that!(
+            value_in_column_unit(bucket_column(type_name, "24:00:00")),
+            ok(eq(&value))
+        );
+    }
+    #[rstest]
     #[case::year_one("0001-01-01", -719162)]
+    #[case::bc("0044-03-15 (BC)", -735160)]
+    #[case::five_digit_year("10000-01-01", 2932897)]
     fn test_decodes_a_date_to_days_since_the_epoch(#[case] text: &str, #[case] days: i32) {
         assert_that!(
             native_value::<Date32Type>(bucket_column("DATE", text)),
@@ -580,8 +669,13 @@ mod tests {
     #[rstest]
     #[case::date_word("DATE", "tomorrow")]
     #[case::date_month_13("DATE", "2024-13-01")]
+    #[case::date_bc_without_space("DATE", "0044-03-15(BC)")]
+    #[case::timestamp_bc_after_the_time("TIMESTAMP", "0044-03-15 01:02:03 (BC)")]
+    #[case::timestamp_bc_glued_to_the_time("TIMESTAMP", "0044-03-15 (BC)01:02:03")]
     #[case::time_leap_second("TIME", "23:59:60")]
+    #[case::timestamp_word("TIMESTAMP", "Infinity")]
     #[case::time_25("TIME", "25:00:00")]
+    #[case::time_past_end_of_day("TIME", "24:00:00.000001")]
     fn test_rejects_temporal_text_outside_the_duckdb_forms_as_invalid_data(
         #[case] type_name: &str,
         #[case] text: &str,

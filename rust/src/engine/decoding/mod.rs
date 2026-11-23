@@ -87,6 +87,12 @@ impl StorageDecodings {
     }
 }
 
+pub(crate) enum Temporal<T> {
+    Finite(T),
+    Infinity,
+    NegativeInfinity,
+}
+
 fn shared_column_decoding(base_type_name: &str, column: &ColumnInfo) -> Option<CellDecoding> {
     Some(match base_type_name {
         "boolean" => (
@@ -134,11 +140,15 @@ where
     })
 }
 
-fn date_decoder(parse: fn(&str) -> Result<NaiveDate>) -> CellDecoding {
+fn date_decoder(parse: fn(&str) -> Result<Temporal<NaiveDate>>) -> CellDecoding {
     let days = move |text: &str| {
-        Ok(parse(text)?
-            .signed_duration_since(NaiveDate::default())
-            .num_days() as i32)
+        Ok(match parse(text)? {
+            Temporal::Finite(date) => {
+                date.signed_duration_since(NaiveDate::default()).num_days() as i32
+            }
+            Temporal::Infinity => i32::MAX,
+            Temporal::NegativeInfinity => -i32::MAX,
+        })
     };
     (
         DataType::Date32,
@@ -149,10 +159,16 @@ fn date_decoder(parse: fn(&str) -> Result<NaiveDate>) -> CellDecoding {
 fn timestamp_decoder(
     unit: TimeUnit,
     tz: Option<&'static str>,
-    parse: fn(&str) -> Result<NaiveDateTime>,
+    parse: fn(&str) -> Result<Temporal<NaiveDateTime>>,
 ) -> CellDecoding {
     let data_type = DataType::Timestamp(unit, tz.map(Into::into));
-    let since_epoch = move |text: &str| epoch_count(text, parse(text)?, unit);
+    let since_epoch = move |text: &str| {
+        Ok(match parse(text)? {
+            Temporal::Finite(dt) => epoch_count(text, dt, unit)?,
+            Temporal::Infinity => i64::MAX,
+            Temporal::NegativeInfinity => -i64::MAX,
+        })
+    };
     let cells: Box<dyn CellDecoder + Send> = match unit {
         TimeUnit::Second => Box::new(PrimitiveAppender::<TimestampSecondType>::new(
             data_type.clone(),
@@ -282,6 +298,10 @@ mod test_support {
         array: Result<ArrayRef>,
     ) -> Result<T::Native> {
         array.map(|array| array.as_primitive::<T>().value(0))
+    }
+
+    pub(super) fn value_in_column_unit(array: Result<ArrayRef>) -> Result<i64> {
+        array.map(|array| array.to_data().buffer::<i64>(0)[0])
     }
 
     pub(super) fn cell_bytes(array: Result<ArrayRef>) -> Result<Vec<u8>> {
