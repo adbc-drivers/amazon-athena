@@ -24,6 +24,7 @@ use driverbase::error::ErrorHelper as _;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod stream;
+pub(crate) mod wkb_from_wkt;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ResultStorage {

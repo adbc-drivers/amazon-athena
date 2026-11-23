@@ -18,6 +18,7 @@ use super::{
 };
 use crate::batch_reader::{BinaryAppender, DecimalAppender};
 use crate::error::ErrorHelper;
+use crate::results::wkb_from_wkt::wkb_from_wkt;
 use adbc_core::error::Result;
 use arrow_array::types::{UInt8Type, UInt16Type, UInt32Type, UInt64Type};
 use arrow_schema::{DataType, TimeUnit};
@@ -26,11 +27,17 @@ use chrono::{NaiveDate, NaiveDateTime};
 use driverbase::error::ErrorHelper as _;
 
 pub(in crate::engine) static DUCKDB_DECODING: StorageDecodings = StorageDecodings {
-    managed_results: &DuckDbDecoding,
-    customer_bucket: &DuckDbDecoding,
+    managed_results: &DuckDbDecoding {
+        geometry_bytes: duckdb_wkb_bytes,
+    },
+    customer_bucket: &DuckDbDecoding {
+        geometry_bytes: wkb_from_wkt,
+    },
 };
 
-pub(super) struct DuckDbDecoding;
+pub(super) struct DuckDbDecoding {
+    geometry_bytes: fn(&str) -> Result<Vec<u8>>,
+}
 
 impl ResultDecoding for DuckDbDecoding {
     fn base_type_name(&self, column: &ColumnInfo) -> String {
@@ -64,6 +71,10 @@ impl ResultDecoding for DuckDbDecoding {
             "blob" => (
                 DataType::Binary,
                 Box::new(BinaryAppender::new(duckdb_blob_bytes)),
+            ),
+            "geometry" => (
+                DataType::Binary,
+                Box::new(BinaryAppender::new(self.geometry_bytes)),
             ),
             _ => return None,
         })
@@ -115,6 +126,19 @@ fn duckdb_blob_bytes(text: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn duckdb_wkb_bytes(text: &str) -> Result<Vec<u8>> {
+    let bytes = duckdb_blob_bytes(text)?;
+    match bytes.first() {
+        Some(0 | 1) => Ok(bytes),
+        _ => Err(ErrorHelper::invalid_data()
+            .context("parse geometry value")
+            .message(format!(
+                "managed results text {text:?} does not start with a WKB byte order marker"
+            ))
+            .to_adbc()),
+    }
+}
+
 fn duckdb_date(text: &str) -> Result<NaiveDate> {
     NaiveDate::parse_from_str(text, "%Y-%m-%d")
         .map_err(|e| temporal_error("parse date value", text, e))
@@ -132,8 +156,8 @@ fn duckdb_timestamp(text: &str) -> Result<NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        array, cell_bytes, decimal_array, decoded_array, decoded_column, native_value,
-        value_and_timezone,
+        array, bytes_from_hex, cell_bytes, decimal_array, decoded_array, decoded_column,
+        native_value, value_and_timezone,
     };
     use super::*;
     use crate::batch_reader::test_support::column;
@@ -183,6 +207,13 @@ mod tests {
     #[case("DOUBLE", "-2.5e-300", array(Float64Array::from(vec![-2.5e-300])))]
     #[case("VARCHAR", "x", array(StringArray::from(vec!["x"])))]
     #[case("BLOB", r"\x01", array(BinaryArray::from(vec![&[1u8][..]])))]
+    #[case(
+        "GEOMETRY",
+        "POINT (1 2)",
+        array(BinaryArray::from(vec![
+            bytes_from_hex("01 01000000 000000000000f03f 0000000000000040").as_slice(),
+        ]))
+    )]
     #[case("DATE", "2024-01-02", array(Date32Array::from(vec![19724])))]
     #[case("TIME", "01:02:03.123456", array(Time64MicrosecondArray::from(vec![3723123456])))]
     #[case(
@@ -259,6 +290,183 @@ mod tests {
     #[case::non_ascii("\u{e9}")]
     fn test_rejects_blob_text_that_is_not_printable_or_an_xhh_escape(#[case] text: &str) {
         let decoded = bucket_column("BLOB", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
+    #[case::point("POINT (1 2)", "01 01000000 000000000000f03f 0000000000000040")]
+    #[case::linestring(
+        "LINESTRING (0 0, 1.5 -2.25)",
+        "01 02000000 02000000 0000000000000000 0000000000000000 000000000000f83f 00000000000002c0"
+    )]
+    #[case::polygon(
+        "POLYGON ((0 0, 1 0, 1 1, 0 0))",
+        "01 03000000 01000000 04000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 000000000000f03f 000000000000f03f 0000000000000000 0000000000000000"
+    )]
+    #[case::multipoint(
+        "MULTIPOINT (1 2, 3 4)",
+        "01 04000000 02000000 01 01000000 000000000000f03f 0000000000000040 01 01000000 0000000000000840 0000000000001040"
+    )]
+    #[case::multilinestring(
+        "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))",
+        "01 05000000 02000000 01 02000000 02000000 0000000000000000 0000000000000000 000000000000f03f 000000000000f03f 01 02000000 02000000 0000000000000040 0000000000000040 0000000000000840 0000000000000840"
+    )]
+    #[case::multipolygon(
+        "MULTIPOLYGON (((0 0, 1 0, 0 1, 0 0)))",
+        "01 06000000 01000000 01 03000000 01000000 04000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000"
+    )]
+    #[case::geometrycollection(
+        "GEOMETRYCOLLECTION (POINT (1 2))",
+        "01 07000000 01000000 01 01000000 000000000000f03f 0000000000000040"
+    )]
+    #[case::scientific_notation(
+        "POINT (1e2 -2.5e-1)",
+        "01 01000000 0000000000005940 000000000000d0bf"
+    )]
+    #[case::positive_exponent(
+        "POINT (1e+300 -1e-300)",
+        "01 01000000 9c7500883ce4377e 59f3f8c21f6ea581"
+    )]
+    #[case::non_finite_coordinates(
+        "POINT (inf -inf)",
+        "01 01000000 000000000000f07f 000000000000f0ff"
+    )]
+    #[case::negative_nan_coordinate(
+        "POINT (-nan 1)",
+        "01 01000000 000000000000f8ff 000000000000f03f"
+    )]
+    fn test_decodes_a_customer_bucket_geometry_from_well_known_text(
+        #[case] wkt: &str,
+        #[case] wkb: &str,
+    ) {
+        assert_that!(
+            cell_bytes(bucket_column("GEOMETRY", wkt)),
+            ok(eq(&bytes_from_hex(wkb)))
+        );
+    }
+
+    #[rstest]
+    #[case::multipoint(
+        "MULTIPOINT (EMPTY, 1 2)",
+        "01 04000000 02000000 01 01000000 000000000000f87f 000000000000f87f 01 01000000 000000000000f03f 0000000000000040"
+    )]
+    #[case::multilinestring_first(
+        "MULTILINESTRING (EMPTY, (0 0, 1 1))",
+        "01 05000000 02000000 01 02000000 00000000 01 02000000 02000000 0000000000000000 0000000000000000 000000000000f03f 000000000000f03f"
+    )]
+    #[case::multilinestring_last(
+        "MULTILINESTRING ((0 0, 1 1), EMPTY)",
+        "01 05000000 02000000 01 02000000 02000000 0000000000000000 0000000000000000 000000000000f03f 000000000000f03f 01 02000000 00000000"
+    )]
+    #[case::multipolygon(
+        "MULTIPOLYGON (((0 0, 1 0, 0 1, 0 0)), EMPTY)",
+        "01 06000000 02000000 01 03000000 01000000 04000000 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000 000000000000f03f 0000000000000000 0000000000000000 01 03000000 00000000"
+    )]
+    fn test_decodes_an_empty_member_of_a_multi_geometry_as_an_empty_shape(
+        #[case] wkt: &str,
+        #[case] wkb: &str,
+    ) {
+        assert_that!(
+            cell_bytes(bucket_column("GEOMETRY", wkt)),
+            ok(eq(&bytes_from_hex(wkb)))
+        );
+    }
+
+    #[rstest]
+    #[case::z("POINT Z (1 2 3)", "01 e9030000")]
+    #[case::m("POINT M (1 2 3)", "01 d1070000")]
+    #[case::zm("POINT ZM (1 2 3 4)", "01 b90b0000")]
+    #[case::inherited_by_a_collection_member("GEOMETRYCOLLECTION Z (POINT (1 2 3))", "01 ef030000")]
+    #[case::repeated_by_a_collection_member(
+        "GEOMETRYCOLLECTION Z (POINT Z (1 2 3))",
+        "01 ef030000"
+    )]
+    fn test_adds_the_geometry_dimension_to_the_shape_code(#[case] wkt: &str, #[case] header: &str) {
+        let decoded = cell_bytes(bucket_column("GEOMETRY", wkt));
+
+        assert_that!(
+            decoded.map(|wkb| wkb[..5].to_vec()),
+            ok(eq(&bytes_from_hex(header)))
+        );
+    }
+
+    #[rstest]
+    #[case::empty("POINT EMPTY")]
+    #[case::nan_coordinates("POINT (nan nan)")]
+    fn test_writes_nan_coordinates_for_an_empty_or_nan_point(#[case] wkt: &str) {
+        assert_that!(
+            cell_bytes(bucket_column("GEOMETRY", wkt)),
+            ok(eq(&bytes_from_hex(
+                "01 01000000 000000000000f87f 000000000000f87f"
+            )))
+        );
+    }
+
+    #[rstest]
+    #[case::linestring("LINESTRING EMPTY", "01 02000000 00000000")]
+    #[case::geometrycollection("GEOMETRYCOLLECTION EMPTY", "01 07000000 00000000")]
+    fn test_writes_an_empty_geometry_with_a_zero_count(#[case] wkt: &str, #[case] wkb: &str) {
+        assert_that!(
+            cell_bytes(bucket_column("GEOMETRY", wkt)),
+            ok(eq(&bytes_from_hex(wkb)))
+        );
+    }
+
+    #[test]
+    fn test_accepts_one_hundred_nested_geometry_collections() {
+        let wkt = format!(
+            "{}POINT (1 2){}",
+            "GEOMETRYCOLLECTION (".repeat(100),
+            ")".repeat(100)
+        );
+
+        let decoded = cell_bytes(bucket_column("GEOMETRY", &wkt));
+
+        assert_that!(decoded.map(|wkb| wkb.len()), ok(eq(&921)));
+    }
+
+    #[rstest]
+    #[case::unknown_shape("CIRCLE (1 2)")]
+    #[case::lowercase_shape("point (1 2)")]
+    #[case::missing_coordinate("POINT (1)")]
+    #[case::trailing_text("POINT (1 2) x")]
+    #[case::double_space("POINT (1  2)")]
+    #[case::overflowing_number("POINT (1e400 2)")]
+    #[case::uppercase_non_finite("POINT (INF 2)")]
+    #[case::leading_dot("POINT (.5 2)")]
+    #[case::plus_sign("POINT (+1 2)")]
+    #[case::conflicting_dimension("GEOMETRYCOLLECTION Z (POINT M (1 2 3))")]
+    #[case::empty("")]
+    #[case::one_hundred_and_one_nested_collections(
+        &format!("{}POINT (1 2){}", "GEOMETRYCOLLECTION (".repeat(101), ")".repeat(101))
+    )]
+    fn test_rejects_malformed_well_known_text_as_invalid_data(#[case] wkt: &str) {
+        let decoded = bucket_column("GEOMETRY", wkt);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[test]
+    fn test_decodes_a_managed_results_geometry_from_escaped_well_known_binary() {
+        let decoded = managed_column(
+            "GEOMETRY",
+            r"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xF0?\x00\x00\x00\x00\x00\x00\x00@",
+        );
+
+        assert_that!(
+            cell_bytes(decoded),
+            ok(eq(&bytes_from_hex(
+                "01 01000000 000000000000f03f 0000000000000040"
+            )))
+        );
+    }
+
+    #[rstest]
+    #[case::well_known_text("POINT (1 2)")]
+    #[case::empty("")]
+    fn test_rejects_managed_results_geometry_text_without_a_byte_order_marker(#[case] text: &str) {
+        let decoded = managed_column("GEOMETRY", text);
 
         assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
     }

@@ -307,4 +307,8 @@ mod test_support {
             .unwrap_or_else(|e| panic!("bad decimal fixture: {e}"));
         Arc::new(array)
     }
+
+    pub(super) fn bytes_from_hex(hex_text: &str) -> Vec<u8> {
+        hex::decode(hex_text.replace(' ', "")).unwrap_or_else(|e| panic!("bad hex fixture: {e}"))
+    }
 }
