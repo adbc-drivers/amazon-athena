@@ -99,3 +99,83 @@ fn top_level_parameters(inner: &[Token], text: &str) -> Vec<String> {
     parameters.push(text[start..last.end].trim().to_string());
     parameters
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use rstest::rstest;
+
+    fn parts(base: &str, parameters: &[&str], suffix: &str) -> (String, Vec<String>, String) {
+        (
+            base.to_string(),
+            parameters.iter().map(|p| p.to_string()).collect(),
+            suffix.to_string(),
+        )
+    }
+
+    mod parse {
+        use super::*;
+
+        #[rstest]
+        #[case::bare("integer", parts("integer", &[], ""))]
+        #[case::upper_case("INTEGER", parts("integer", &[], ""))]
+        #[case::words("timestamp with time zone", parts("timestamp with time zone", &[], ""))]
+        #[case::surrounding_space(" Int ", parts("int", &[], ""))]
+        #[case::precision_and_scale("decimal(10,2)", parts("decimal", &["10", "2"], ""))]
+        #[case::spaced_parameters("DECIMAL(18, 3)", parts("decimal", &["18", "3"], ""))]
+        #[case::one_parameter("varchar(255)", parts("varchar", &["255"], ""))]
+        #[case::empty_parameters("decimal()", parts("decimal", &[], ""))]
+        #[case::angle_brackets("array<int>", parts("array", &["int"], ""))]
+        #[case::nested_angle_brackets(
+            "map<string,array<int>>",
+            parts("map", &["string", "array<int>"], "")
+        )]
+        #[case::nested_parentheses(
+            "STRUCT(a INTEGER, d DECIMAL(18,3))",
+            parts("struct", &["a INTEGER", "d DECIMAL(18,3)"], "")
+        )]
+        #[case::quoted_name_with_a_bracket(
+            r#"STRUCT("a)" INTEGER)"#,
+            parts("struct", &[r#""a)" INTEGER"#], "")
+        )]
+        #[case::list_suffix("INTEGER[]", parts("integer", &[], "[]"))]
+        #[case::list_suffix_after_parameters("DECIMAL(18,3)[]", parts("decimal", &["18", "3"], "[]"))]
+        #[case::sized_list_suffix("DECIMAL(18,3)[2]", parts("decimal", &["18", "3"], "[2]"))]
+        #[case::words_after_parameters(
+            "timestamp(3) with time zone",
+            parts("timestamp", &["3"], "with time zone")
+        )]
+        #[case::unclosed_parameters("decimal(10,2", parts("decimal", &[], ""))]
+        #[case::empty("", parts("", &[], ""))]
+        fn test_splits_a_type_name_into_base_parameters_and_suffix(
+            #[case] text: &str,
+            #[case] expected: (String, Vec<String>, String),
+        ) {
+            let type_name = TypeName::parse(text);
+
+            assert_that!(
+                (type_name.base, type_name.parameters, type_name.suffix),
+                eq(&expected)
+            );
+        }
+    }
+
+    mod precision_and_scale {
+        use super::*;
+
+        #[rstest]
+        #[case::both("decimal(10,2)", Some((10, 2)))]
+        #[case::precision_only("decimal(10)", Some((10, 0)))]
+        #[case::none("decimal", None)]
+        #[case::not_a_number("decimal(abc)", None)]
+        #[case::empty_precision("decimal(,2)", None)]
+        #[case::precision_over_u8("decimal(300,2)", None)]
+        fn test_reads_the_numeric_parameters_of_a_decimal(
+            #[case] text: &str,
+            #[case] expected: Option<(u8, i8)>,
+        ) {
+            assert_that!(TypeName::parse(text).precision_and_scale(), eq(expected));
+        }
+    }
+}
