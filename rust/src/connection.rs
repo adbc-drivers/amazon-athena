@@ -236,13 +236,10 @@ impl Connection for AthenaConnection {
                 .to_adbc()
         })?;
 
-        let storage = ResultStorage::from_output_location(
-            self.state
-                .connection_configuration
-                .output_location
-                .as_deref(),
-        );
-        let decoding = self.state.engine.result_decoding(storage);
+        let decoding = self
+            .state
+            .engine
+            .result_decoding(ResultStorage::ManagedResults);
         let fields = table_metadata
             .columns()
             .iter()
