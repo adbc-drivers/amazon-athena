@@ -14,10 +14,14 @@
 
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
+use arrow_array::types::{
+    Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+};
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
-    Time64MicrosecondArray, TimestampMillisecondArray,
+    Array, ArrowPrimitiveType, BinaryArray, BooleanArray, PrimitiveArray, RecordBatch,
+    RecordBatchReader, StringArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use aws_sdk_athena::Client;
@@ -25,82 +29,171 @@ use aws_sdk_athena::config::http::HttpResponse;
 use aws_sdk_athena::error::SdkError;
 use aws_sdk_athena::operation::get_query_results::{GetQueryResultsError, GetQueryResultsOutput};
 use aws_sdk_athena::types::Datum;
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 use driverbase::error::ErrorHelper as _;
 use std::collections::HashMap;
+use std::fmt::Display;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
-trait JsonResultAppender {
+pub(crate) trait CellDecoder {
     fn append(&mut self, datum: &Datum) -> Result<()>;
     fn finish(&mut self) -> Result<Arc<dyn Array>>;
 }
 
-macro_rules! make_appender {
-    ($name:ident, $type:ty, $array:ty, $parse:expr) => {
-        struct $name {
-            values: Vec<Option<$type>>,
-        }
+type CellParser<N> = Box<dyn Fn(&str) -> Result<N> + Send>;
 
-        impl $name {
-            fn new() -> Self {
-                Self { values: Vec::new() }
-            }
-        }
-
-        impl JsonResultAppender for $name {
-            fn append(&mut self, datum: &Datum) -> Result<()> {
-                if let Some(val_str) = datum.var_char_value() {
-                    let val = $parse(val_str).map_err(|e| {
-                        ErrorHelper::internal(driverbase::location!())
-                            .context(concat!("parse ", stringify!($name), " value"))
-                            .message(format!("{e}"))
-                            .to_adbc()
-                    })?;
-                    self.values.push(Some(val));
-                } else {
-                    self.values.push(None);
-                }
-                Ok(())
-            }
-
-            fn finish(&mut self) -> Result<Arc<dyn Array>> {
-                let array = <$array>::from(self.values.drain(..).collect::<Vec<_>>());
-                Ok(Arc::new(array))
-            }
-        }
-    };
+pub(crate) struct PrimitiveAppender<T: ArrowPrimitiveType> {
+    values: Vec<Option<T::Native>>,
+    data_type: DataType,
+    parse: CellParser<T::Native>,
 }
 
-make_appender!(Int8Appender, i8, Int8Array, |s: &str| s.parse::<i8>());
-make_appender!(Int16Appender, i16, Int16Array, |s: &str| s.parse::<i16>());
-make_appender!(Int32Appender, i32, Int32Array, |s: &str| s.parse::<i32>());
-make_appender!(Int64Appender, i64, Int64Array, |s: &str| s.parse::<i64>());
-make_appender!(Float32Appender, f32, Float32Array, |s: &str| s
-    .parse::<f32>());
-make_appender!(Float64Appender, f64, Float64Array, |s: &str| s
-    .parse::<f64>());
-make_appender!(BooleanAppender, bool, BooleanArray, |s: &str| s
-    .parse::<bool>());
+impl<T: ArrowPrimitiveType> PrimitiveAppender<T> {
+    pub(crate) fn new(
+        data_type: DataType,
+        parse: impl Fn(&str) -> Result<T::Native> + Send + 'static,
+    ) -> Self {
+        Self {
+            values: Vec::new(),
+            data_type,
+            parse: Box::new(parse),
+        }
+    }
 
-struct StringAppender {
+    fn array(&mut self) -> PrimitiveArray<T> {
+        std::mem::take(&mut self.values).into_iter().collect()
+    }
+}
+
+impl<T: ArrowPrimitiveType> CellDecoder for PrimitiveAppender<T> {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        let value = datum.var_char_value().map(&self.parse).transpose()?;
+        self.values.push(value);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
+        Ok(Arc::new(
+            self.array().with_data_type(self.data_type.clone()),
+        ))
+    }
+}
+
+pub(crate) struct DecimalAppender {
+    cells: PrimitiveAppender<Decimal128Type>,
+    precision: u8,
+    scale: i8,
+}
+
+impl DecimalAppender {
+    pub(crate) fn new(precision: u8, scale: i8) -> Self {
+        Self {
+            cells: PrimitiveAppender::new(DataType::Decimal128(precision, scale), move |text| {
+                scaled_integer(text, scale)
+            }),
+            precision,
+            scale,
+        }
+    }
+}
+
+impl CellDecoder for DecimalAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        self.cells.append(datum)
+    }
+
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
+        let array = self
+            .cells
+            .array()
+            .with_precision_and_scale(self.precision, self.scale)
+            .map_err(|e| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("build decimal array")
+                    .message(format!("{e}"))
+                    .to_adbc()
+            })?;
+        Ok(Arc::new(array))
+    }
+}
+
+fn scaled_integer(text: &str, scale: i8) -> Result<i128> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+
+    let mut digits = String::from(int_part);
+    digits.push_str(frac_part);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(decimal_error(format!("invalid decimal literal {text:?}")));
+    }
+
+    let scale = usize::try_from(scale).map_err(|e| decimal_error(e.to_string()))?;
+    let current_scale = frac_part.len();
+    if current_scale < scale {
+        digits.push_str(&"0".repeat(scale - current_scale));
+    } else {
+        digits.truncate(digits.len() - (current_scale - scale));
+    }
+
+    if unsigned.len() < text.len() {
+        digits.insert(0, '-');
+    }
+    digits
+        .parse::<i128>()
+        .map_err(|e| decimal_error(e.to_string()))
+}
+
+fn decimal_error(message: String) -> adbc_core::error::Error {
+    ErrorHelper::internal(driverbase::location!())
+        .context("parse decimal value")
+        .message(message)
+        .to_adbc()
+}
+
+pub(crate) struct BooleanAppender {
+    values: Vec<Option<bool>>,
+    parse: CellParser<bool>,
+}
+
+impl BooleanAppender {
+    pub(crate) fn new(parse: impl Fn(&str) -> Result<bool> + Send + 'static) -> Self {
+        Self {
+            values: Vec::new(),
+            parse: Box::new(parse),
+        }
+    }
+}
+
+impl CellDecoder for BooleanAppender {
+    fn append(&mut self, datum: &Datum) -> Result<()> {
+        let value = datum.var_char_value().map(&self.parse).transpose()?;
+        self.values.push(value);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Arc<dyn Array>> {
+        let array = BooleanArray::from(std::mem::take(&mut self.values));
+        Ok(Arc::new(array))
+    }
+}
+
+pub(crate) struct StringAppender {
     values: Vec<Option<String>>,
 }
 
 impl StringAppender {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { values: Vec::new() }
     }
 }
 
-impl JsonResultAppender for StringAppender {
+impl CellDecoder for StringAppender {
     fn append(&mut self, datum: &Datum) -> Result<()> {
-        if let Some(val_str) = datum.var_char_value() {
-            self.values.push(Some(val_str.to_string()));
-        } else {
-            self.values.push(None);
-        }
+        self.values.push(datum.var_char_value().map(str::to_string));
         Ok(())
     }
 
@@ -110,32 +203,24 @@ impl JsonResultAppender for StringAppender {
     }
 }
 
-struct BinaryAppender {
+pub(crate) struct BinaryAppender {
     values: Vec<Option<Vec<u8>>>,
+    decode: fn(&str) -> Result<Vec<u8>>,
 }
 
 impl BinaryAppender {
-    fn new() -> Self {
-        Self { values: Vec::new() }
+    pub(crate) fn new(decode: fn(&str) -> Result<Vec<u8>>) -> Self {
+        Self {
+            values: Vec::new(),
+            decode,
+        }
     }
 }
 
-impl JsonResultAppender for BinaryAppender {
+impl CellDecoder for BinaryAppender {
     fn append(&mut self, datum: &Datum) -> Result<()> {
-        if let Some(val_str) = datum.var_char_value() {
-            // Athena returns binary as hex string like "68656C6C6F" Wait, Athena format for varbinary?
-            // Usually space separated hex bytes or just hex. Let's try basic decoding.
-            let clean_str = val_str.trim_start_matches("0x").replace(" ", "");
-            let val = hex::decode(clean_str).map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("parse binary value")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })?;
-            self.values.push(Some(val));
-        } else {
-            self.values.push(None);
-        }
+        let value = datum.var_char_value().map(self.decode).transpose()?;
+        self.values.push(value);
         Ok(())
     }
 
@@ -147,223 +232,159 @@ impl JsonResultAppender for BinaryAppender {
     }
 }
 
-struct DateAppender {
-    values: Vec<Option<i32>>,
+fn scalar_decoder<T: ArrowPrimitiveType>() -> Box<dyn CellDecoder + Send>
+where
+    T::Native: FromStr,
+    <T::Native as FromStr>::Err: Display,
+{
+    Box::new(PrimitiveAppender::<T>::new(T::DATA_TYPE, parsed_scalar))
 }
 
-impl DateAppender {
-    fn new() -> Self {
-        Self { values: Vec::new() }
+fn parsed_scalar<N: FromStr>(text: &str) -> Result<N>
+where
+    N::Err: Display,
+{
+    text.parse().map_err(|e| {
+        ErrorHelper::internal(driverbase::location!())
+            .context("parse numeric value")
+            .message(format!("{e}: {text:?}"))
+            .to_adbc()
+    })
+}
+
+fn date_decoder(parse: fn(&str) -> Result<NaiveDate>) -> Box<dyn CellDecoder + Send> {
+    let days = move |text: &str| {
+        Ok(parse(text)?
+            .signed_duration_since(NaiveDate::default())
+            .num_days() as i32)
+    };
+    Box::new(PrimitiveAppender::<Date32Type>::new(DataType::Date32, days))
+}
+
+fn timestamp_decoder(
+    unit: TimeUnit,
+    tz: Option<&'static str>,
+    parse: fn(&str) -> Result<NaiveDateTime>,
+) -> Box<dyn CellDecoder + Send> {
+    let data_type = DataType::Timestamp(unit, tz.map(Into::into));
+    let since_epoch = move |text: &str| epoch_count(text, parse(text)?, unit);
+    match unit {
+        TimeUnit::Second => Box::new(PrimitiveAppender::<TimestampSecondType>::new(
+            data_type,
+            since_epoch,
+        )),
+        TimeUnit::Millisecond => Box::new(PrimitiveAppender::<TimestampMillisecondType>::new(
+            data_type,
+            since_epoch,
+        )),
+        TimeUnit::Microsecond => Box::new(PrimitiveAppender::<TimestampMicrosecondType>::new(
+            data_type,
+            since_epoch,
+        )),
+        TimeUnit::Nanosecond => Box::new(PrimitiveAppender::<TimestampNanosecondType>::new(
+            data_type,
+            since_epoch,
+        )),
     }
 }
 
-impl JsonResultAppender for DateAppender {
-    fn append(&mut self, datum: &Datum) -> Result<()> {
-        if let Some(val_str) = datum.var_char_value() {
-            let date = chrono::NaiveDate::parse_from_str(val_str, "%Y-%m-%d").map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("parse date value")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })?;
-            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).ok_or_else(|| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("parse date value")
-                    .message("could not construct epoch date")
-                    .to_adbc()
-            })?;
-            let days = date.signed_duration_since(epoch).num_days() as i32;
-            self.values.push(Some(days));
-        } else {
-            self.values.push(None);
+fn epoch_count(text: &str, dt: NaiveDateTime, unit: TimeUnit) -> Result<i64> {
+    let dt = dt.and_utc();
+    match unit {
+        TimeUnit::Second => Some(dt.timestamp()),
+        TimeUnit::Millisecond => Some(dt.timestamp_millis()),
+        TimeUnit::Microsecond => Some(dt.timestamp_micros()),
+        TimeUnit::Nanosecond => dt.timestamp_nanos_opt(),
+    }
+    .ok_or_else(|| {
+        ErrorHelper::invalid_data()
+            .context("parse timestamp value")
+            .message(format!(
+                "{text:?} is outside the nanosecond timestamp range"
+            ))
+            .to_adbc()
+    })
+}
+
+fn time_decoder(
+    unit: TimeUnit,
+    parse: fn(&str) -> Result<TimeDelta>,
+) -> Box<dyn CellDecoder + Send> {
+    let since_midnight = move |text: &str| {
+        let elapsed = parse(text)?;
+        match unit {
+            TimeUnit::Nanosecond => elapsed.num_nanoseconds(),
+            _ => elapsed.num_microseconds(),
         }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = Date32Array::from(std::mem::take(&mut self.values));
-        Ok(Arc::new(array))
-    }
-}
-
-struct TimestampAppender {
-    values: Vec<Option<i64>>,
-    tz: Option<String>,
-}
-
-impl TimestampAppender {
-    fn new(tz: Option<String>) -> Self {
-        Self {
-            values: Vec::new(),
-            tz,
-        }
+        .ok_or_else(|| {
+            ErrorHelper::invalid_data()
+                .context("parse time value")
+                .message(format!("{text:?} overflows the time unit"))
+                .to_adbc()
+        })
+    };
+    let data_type = DataType::Time64(unit);
+    match unit {
+        TimeUnit::Nanosecond => Box::new(PrimitiveAppender::<Time64NanosecondType>::new(
+            data_type,
+            since_midnight,
+        )),
+        _ => Box::new(PrimitiveAppender::<Time64MicrosecondType>::new(
+            data_type,
+            since_midnight,
+        )),
     }
 }
 
-impl JsonResultAppender for TimestampAppender {
-    fn append(&mut self, datum: &Datum) -> Result<()> {
-        if let Some(val_str) = datum.var_char_value() {
-            let dt = chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S%.f")
-                .or_else(|_| chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S"))
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S%.f UTC")
-                })
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(val_str, "%Y-%m-%d %H:%M:%S UTC")
-                })
-                .or_else(|_| chrono::DateTime::parse_from_rfc3339(val_str).map(|dt| dt.naive_utc()))
-                .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("parse timestamp value")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
-
-            let millis = dt.and_utc().timestamp_millis();
-            self.values.push(Some(millis));
-        } else {
-            self.values.push(None);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let mut array = TimestampMillisecondArray::from(std::mem::take(&mut self.values));
-        if let Some(tz) = &self.tz {
-            array = array.with_timezone(tz.clone());
-        }
-        Ok(Arc::new(array))
-    }
+fn hex_pair_bytes(text: &str) -> Result<Vec<u8>> {
+    let clean_str = text.trim_start_matches("0x").replace(" ", "");
+    hex::decode(clean_str).map_err(|e| {
+        ErrorHelper::internal(driverbase::location!())
+            .context("parse binary value")
+            .message(format!("{e}"))
+            .to_adbc()
+    })
 }
 
-struct TimeAppender {
-    values: Vec<Option<i64>>,
+fn trino_date(text: &str) -> Result<NaiveDate> {
+    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map_err(|e| temporal_error("parse date value", text, e))
 }
 
-impl TimeAppender {
-    fn new() -> Self {
-        Self { values: Vec::new() }
-    }
+fn trino_timestamp(text: &str) -> Result<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S"))
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f UTC"))
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S UTC"))
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(text).map(|dt| dt.naive_utc()))
+        .map_err(|e| temporal_error("parse timestamp value", text, e))
 }
 
-impl JsonResultAppender for TimeAppender {
-    fn append(&mut self, datum: &Datum) -> Result<()> {
-        if let Some(val_str) = datum.var_char_value() {
-            let t = chrono::NaiveTime::parse_from_str(val_str, "%H:%M:%S%.f")
-                .or_else(|_| chrono::NaiveTime::parse_from_str(val_str, "%H:%M:%S"))
-                .map_err(|e| {
-                    ErrorHelper::internal(driverbase::location!())
-                        .context("parse time value")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
-
-            let epoch = chrono::NaiveTime::from_hms_opt(0, 0, 0).ok_or_else(|| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("parse time value")
-                    .message("could not construct midnight time")
-                    .to_adbc()
-            })?;
-            let duration = t.signed_duration_since(epoch);
-            let micros = duration.num_microseconds().ok_or_else(|| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("parse time value")
-                    .message("duration overflows microseconds")
-                    .to_adbc()
-            })?;
-            self.values.push(Some(micros));
-        } else {
-            self.values.push(None);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = Time64MicrosecondArray::from(std::mem::take(&mut self.values));
-        Ok(Arc::new(array))
-    }
-}
-
-struct DecimalAppender {
-    values: Vec<Option<i128>>,
-    precision: u8,
-    scale: i8,
-}
-
-impl DecimalAppender {
-    fn new(precision: u8, scale: i8) -> Self {
-        Self {
-            values: Vec::new(),
-            precision,
-            scale,
-        }
-    }
-}
-
-impl JsonResultAppender for DecimalAppender {
-    fn append(&mut self, datum: &Datum) -> Result<()> {
-        if let Some(val_str) = datum.var_char_value() {
-            let mut s = val_str.to_string();
-            let is_negative = s.starts_with('-');
-            if is_negative {
-                s.remove(0);
-            }
-
-            let parts: Vec<&str> = s.split('.').collect();
-            let int_part = parts[0];
-            let frac_part = if parts.len() > 1 { parts[1] } else { "" };
-
-            let mut combined = String::from(int_part);
-            combined.push_str(frac_part);
-            if !combined.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(ErrorHelper::internal(driverbase::location!())
-                    .context("parse decimal value")
-                    .message(format!("invalid decimal literal {val_str:?}"))
-                    .to_adbc());
-            }
-
-            let scale = usize::try_from(self.scale).map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("parse decimal value")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })?;
-            let current_scale = frac_part.len();
-            if current_scale < scale {
-                combined.push_str(&"0".repeat(scale - current_scale));
+fn clock_time(text: &str) -> Result<TimeDelta> {
+    NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
+        .or_else(|_| NaiveTime::parse_from_str(text, "%H:%M:%S"))
+        .map_err(|e| temporal_error("parse time value", text, e))
+        .and_then(|time| {
+            if time.nanosecond() < 1_000_000_000 {
+                Ok(time.signed_duration_since(NaiveTime::default()))
             } else {
-                combined.truncate(combined.len() - (current_scale - scale));
+                Err(ErrorHelper::invalid_data()
+                    .context("parse time value")
+                    .message(format!("leap second in {text:?}"))
+                    .to_adbc())
             }
+        })
+}
 
-            let mut val = combined.parse::<i128>().map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("parse decimal value")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })?;
-
-            if is_negative {
-                val = -val;
-            }
-
-            self.values.push(Some(val));
-        } else {
-            self.values.push(None);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Arc<dyn Array>> {
-        let array = Decimal128Array::from(std::mem::take(&mut self.values))
-            .with_precision_and_scale(self.precision, self.scale)
-            .map_err(|e| {
-                ErrorHelper::internal(driverbase::location!())
-                    .context("build decimal array")
-                    .message(format!("{e}"))
-                    .to_adbc()
-            })?;
-        Ok(Arc::new(array))
-    }
+fn temporal_error(
+    context: &'static str,
+    text: &str,
+    e: chrono::ParseError,
+) -> adbc_core::error::Error {
+    ErrorHelper::invalid_data()
+        .context(context)
+        .message(format!("{e}: {text:?}"))
+        .to_adbc()
 }
 
 /// Return the canonical Athena type name for a column, suitable for use as
@@ -481,7 +502,7 @@ pub(crate) struct AthenaBatchReader {
     query_id: String,
     rt_handle: Handle,
     schema: SchemaRef,
-    appenders: Vec<Box<dyn JsonResultAppender + Send>>,
+    appenders: Vec<Box<dyn CellDecoder + Send>>,
     max_results: i32,
     next_token: Option<String>,
     is_done: bool,
@@ -503,24 +524,25 @@ impl AthenaBatchReader {
         let columns = metadata.column_info();
         let schema = column_info_to_schema(columns);
 
-        let mut appenders: Vec<Box<dyn JsonResultAppender + Send>> =
-            Vec::with_capacity(columns.len());
+        let mut appenders: Vec<Box<dyn CellDecoder + Send>> = Vec::with_capacity(columns.len());
 
         for col in columns {
             let col_type = col.r#type();
-            let appender: Box<dyn JsonResultAppender + Send> = match col_type {
-                "boolean" => Box::new(BooleanAppender::new()),
-                "tinyint" => Box::new(Int8Appender::new()),
-                "smallint" => Box::new(Int16Appender::new()),
-                "integer" => Box::new(Int32Appender::new()),
-                "bigint" => Box::new(Int64Appender::new()),
-                "float" | "real" => Box::new(Float32Appender::new()),
-                "double" => Box::new(Float64Appender::new()),
-                "date" => Box::new(DateAppender::new()),
-                "timestamp" => Box::new(TimestampAppender::new(None)),
-                "timestamp with time zone" => Box::new(TimestampAppender::new(Some("UTC".into()))),
-                "time" => Box::new(TimeAppender::new()),
-                "binary" | "varbinary" => Box::new(BinaryAppender::new()),
+            let appender: Box<dyn CellDecoder + Send> = match col_type {
+                "boolean" => Box::new(BooleanAppender::new(parsed_scalar::<bool>)),
+                "tinyint" => scalar_decoder::<Int8Type>(),
+                "smallint" => scalar_decoder::<Int16Type>(),
+                "integer" => scalar_decoder::<Int32Type>(),
+                "bigint" => scalar_decoder::<Int64Type>(),
+                "float" | "real" => scalar_decoder::<Float32Type>(),
+                "double" => scalar_decoder::<Float64Type>(),
+                "date" => date_decoder(trino_date),
+                "timestamp" => timestamp_decoder(TimeUnit::Millisecond, None, trino_timestamp),
+                "timestamp with time zone" => {
+                    timestamp_decoder(TimeUnit::Millisecond, Some("UTC"), trino_timestamp)
+                }
+                "time" => time_decoder(TimeUnit::Microsecond, clock_time),
+                "binary" | "varbinary" => Box::new(BinaryAppender::new(hex_pair_bytes)),
                 dt if dt.starts_with("decimal") || dt == "decimal" => Box::new(
                     DecimalAppender::new(col.precision() as u8, col.scale() as i8),
                 ),
