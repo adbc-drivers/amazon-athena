@@ -254,7 +254,6 @@ fn time_decoder(unit: TimeUnit, parse: fn(&str) -> Result<TimeDelta>) -> CellDec
 
 fn clock_time(text: &str) -> Result<TimeDelta> {
     NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
-        .or_else(|_| NaiveTime::parse_from_str(text, "%H:%M:%S"))
         .map_err(|e| temporal_error("parse time value", text, e))
         .and_then(|time| {
             if time.nanosecond() < 1_000_000_000 {

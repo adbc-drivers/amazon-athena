@@ -270,6 +270,7 @@ mod tests {
     )]
     #[case("DATE", "2024-01-02", array(Date32Array::from(vec![19724])))]
     #[case("TIME", "01:02:03.123456", array(Time64MicrosecondArray::from(vec![3723123456])))]
+    #[case("TIME", "01:02:03", array(Time64MicrosecondArray::from(vec![3723000000])))]
     #[case(
         "TIME_NS",
         "01:02:03.123456789",

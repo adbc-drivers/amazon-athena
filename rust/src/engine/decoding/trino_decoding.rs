@@ -89,10 +89,7 @@ fn trino_date(text: &str) -> Result<Temporal<NaiveDate>> {
 
 fn trino_timestamp(text: &str) -> Result<Temporal<NaiveDateTime>> {
     NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
-        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f UTC"))
-        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S UTC"))
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(text).map(|dt| dt.naive_utc()))
         .map(Temporal::Finite)
         .map_err(|e| temporal_error("parse timestamp value", text, e))
 }
@@ -130,6 +127,7 @@ mod tests {
     #[case("varbinary", "01 02", array(BinaryArray::from(vec![&[1u8, 2][..]])))]
     #[case("date", "2024-01-02", array(Date32Array::from(vec![19724])))]
     #[case("time", "01:02:03.123", array(Time64MicrosecondArray::from(vec![3723123000])))]
+    #[case("time", "01:02:03", array(Time64MicrosecondArray::from(vec![3723000000])))]
     #[case(
         "timestamp",
         "2024-01-02 03:04:05.123",
