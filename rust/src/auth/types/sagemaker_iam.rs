@@ -70,7 +70,7 @@ pub(in crate::auth) static SAGEMAKER_IAM: AuthType = AuthType {
         },
         OptionSpec {
             key: SOURCE_TYPE,
-            required: false,
+            required: true,
             sensitive: false,
         },
         OptionSpec {
@@ -158,7 +158,6 @@ mod tests {
 
     /// The options of each credential source, as a caller sets them.
     const SOURCES: &[&[(&str, &str)]] = &[
-        &[],
         &[(SOURCE_TYPE, "iam")],
         &[
             (SOURCE_TYPE, "access_key"),
@@ -179,6 +178,19 @@ mod tests {
 
                 assert_that!(result, ok(anything()), "{source:?}");
             }
+        }
+
+        #[test]
+        fn test_requires_the_credential_source_type() {
+            let result = SAGEMAKER_IAM.validate(&with_ids(&[]));
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, requires(SOURCE_TYPE, "sagemaker_iam"))
+                ])
+            );
         }
 
         #[rstest]
@@ -300,7 +312,7 @@ mod tests {
         #[case("datazone.example.com")]
         #[case("https://")]
         fn test_rejects_an_endpoint_that_is_not_an_https_url(#[case] endpoint: &'static str) {
-            let result = build_with(&with_ids(&[(ENDPOINT, endpoint)]));
+            let result = build_with(&with_ids(&[(SOURCE_TYPE, "iam"), (ENDPOINT, endpoint)]));
 
             assert_that!(
                 result,

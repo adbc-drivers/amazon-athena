@@ -72,8 +72,8 @@ fn build<S: Selectable>(o: &Scoped<'_>, i: &AuthInputs<'_>) -> Result<S::Out> {
     S::from_options(o, i)?.run(())
 }
 
-/// The entry `{prefix}.type` names, ignoring ASCII case, or the first entry
-/// when it is unset or empty. Options set under another entry's
+/// The entry `{prefix}.type` names, ignoring ASCII case; an unset or empty
+/// `{prefix}.type` names none. Options set under another entry's
 /// `{prefix}.{name}.` are rejected.
 fn pick<'r, Out>(
     prefix: &str,
@@ -81,20 +81,18 @@ fn pick<'r, Out>(
     options: &AuthOptions,
 ) -> Result<&'r Entry<Out>> {
     let type_key = format!("{prefix}.type");
-    let picked = match options.get(&type_key) {
-        None | Some("") => registry.first(),
-        Some(value) => registry
-            .iter()
-            .find(|entry| entry.name.eq_ignore_ascii_case(value)),
-    }
-    .ok_or_else(|| {
-        let mut names: Vec<String> = registry
-            .iter()
-            .map(|entry| format!("{:?}", entry.name))
-            .collect();
-        names.sort();
-        invalid(format!("{type_key} must be one of: {}", names.join(", ")))
-    })?;
+    let value = options.get(&type_key).unwrap_or_default();
+    let picked = registry
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(value))
+        .ok_or_else(|| {
+            let mut names: Vec<String> = registry
+                .iter()
+                .map(|entry| format!("{:?}", entry.name))
+                .collect();
+            names.sort();
+            invalid(format!("{type_key} must be one of: {}", names.join(", ")))
+        })?;
 
     let mut unused: Vec<&str> = registry
         .iter()
@@ -205,17 +203,19 @@ mod tests {
         }
 
         #[rstest]
-        #[case::unset(&[("athena.auth.x.zeta.value", "z")], "zeta")]
-        #[case::empty(&[("athena.auth.x.type", ""), ("athena.auth.x.zeta.value", "z")], "zeta")]
-        #[case::named(&[("athena.auth.x.type", "alpha")], "alpha")]
+        #[case::named(&[("athena.auth.x.type", "zeta"), ("athena.auth.x.zeta.value", "z")], "zeta")]
+        #[case::named_second(&[("athena.auth.x.type", "alpha")], "alpha")]
         #[case::named_in_another_case(&[("athena.auth.x.type", "ALPHA")], "alpha")]
         fn test_picks_the_named_entry(#[case] set: &[(&str, &str)], #[case] expected: &str) {
             assert_that!(picked(set), ok(eq(expected)));
         }
 
-        #[test]
-        fn test_rejects_an_unknown_type() {
-            let result = picked(&[("athena.auth.x.type", "omega")]);
+        #[rstest]
+        #[case::unknown(&[("athena.auth.x.type", "omega")])]
+        #[case::unset(&[("athena.auth.x.zeta.value", "z")])]
+        #[case::empty(&[("athena.auth.x.type", ""), ("athena.auth.x.zeta.value", "z")])]
+        fn test_rejects_a_type_that_names_no_entry(#[case] set: &[(&str, &str)]) {
+            let result = picked(set);
 
             assert_that!(
                 result,
@@ -234,6 +234,7 @@ mod tests {
         #[test]
         fn test_rejects_the_options_of_an_entry_not_picked() {
             let result = picked(&[
+                ("athena.auth.x.type", "zeta"),
                 ("athena.auth.x.alpha.value", "a"),
                 ("athena.auth.x.alpha.other", "b"),
                 ("athena.auth.x.zeta.value", "z"),
@@ -271,7 +272,7 @@ mod tests {
 
         #[test]
         fn test_names_the_full_key_of_a_missing_required_option() {
-            let result = select_with(&[]);
+            let result = select_with(&[("athena.auth.x.type", "zeta")]);
 
             assert_that!(
                 result,

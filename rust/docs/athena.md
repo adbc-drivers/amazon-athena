@@ -242,7 +242,8 @@ project has several Athena connections, the one whose work group equals
   The endpoint to use when making DataZone requests. Must be an `https` URL.
 
 ``athena.auth.sagemaker_iam.type``
-: Type: string. Default: `iam`.
+: Type: string. Default: not set. Required when `athena.auth.type` is
+  `sagemaker_iam`.
 
   Where the credentials that sign the DataZone requests come from: `iam` (the
   AWS SDK default credential chain), `access_key` (the keys in
