@@ -436,3 +436,137 @@ impl Optionable for AthenaConnection {
         Err(ErrorHelper::get_unknown_option(&key).to_adbc())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineProfile;
+    use crate::state::ConnectionConfiguration;
+    use arrow_schema::{DataType, TimeUnit};
+    use aws_sdk_athena::Client;
+    use aws_sdk_athena::operation::get_table_metadata::GetTableMetadataOutput;
+    use aws_sdk_athena::types::{Column, TableMetadata};
+    use aws_smithy_mocks::{RuleMode, mock, mock_client};
+    use googletest::prelude::*;
+    use rstest::rstest;
+
+    fn table_schema_field(engine: &str, glue_type: Option<&'static str>) -> Field {
+        let table_metadata = mock!(Client::get_table_metadata).then_output(move || {
+            let column = Column::builder()
+                .name("c")
+                .set_type(glue_type.map(str::to_string))
+                .build()
+                .expect("column fixture");
+            let table = TableMetadata::builder()
+                .name("t")
+                .columns(column)
+                .build()
+                .expect("table fixture");
+            GetTableMetadataOutput::builder()
+                .table_metadata(table)
+                .build()
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let connection = AthenaConnection::new(AthenaState {
+            rt: Arc::new(rt),
+            client: mock_client!(aws_sdk_athena, RuleMode::Sequential, &[&table_metadata]),
+            glue_client: mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]),
+            connection_configuration: ConnectionConfiguration::default(),
+            engine: EngineProfile::from_version_string(engine)
+                .expect("a known engine version is not recognized"),
+            result_stream: None,
+        });
+        connection
+            .get_table_schema(None, None, "t")
+            .map(|schema| schema.field(0).clone())
+            .expect("get_table_schema")
+    }
+
+    fn field_with_athena_type(data_type: DataType, athena_type: &str) -> Field {
+        Field::new("c", data_type, true).with_metadata(HashMap::from([(
+            "ATHENA:type".to_string(),
+            athena_type.to_string(),
+        )]))
+    }
+
+    mod get_table_schema {
+        use super::*;
+
+        #[rstest]
+        #[case::int("int", field_with_athena_type(DataType::Int32, "INTEGER"))]
+        #[case::integer("integer", field_with_athena_type(DataType::Int32, "INTEGER"))]
+        #[case::float("float", field_with_athena_type(DataType::Float32, "FLOAT"))]
+        #[case::real("real", field_with_athena_type(DataType::Float32, "FLOAT"))]
+        #[case::string("string", field_with_athena_type(DataType::Utf8, "VARCHAR"))]
+        #[case::sized_varchar("varchar(255)", field_with_athena_type(DataType::Utf8, "VARCHAR"))]
+        #[case::sized_char("char(3)", field_with_athena_type(DataType::Utf8, "CHAR"))]
+        #[case::binary("binary", field_with_athena_type(DataType::Binary, "VARBINARY"))]
+        #[case::varbinary("varbinary", field_with_athena_type(DataType::Binary, "VARBINARY"))]
+        #[case::timestamp(
+            "timestamp",
+            field_with_athena_type(DataType::Timestamp(TimeUnit::Millisecond, None), "TIMESTAMP")
+        )]
+        #[case::decimal(
+            "decimal(10,2)",
+            field_with_athena_type(DataType::Decimal128(10, 2), "DECIMAL(10,2)")
+        )]
+        #[case::spaced_decimal(
+            "decimal(18, 3)",
+            field_with_athena_type(DataType::Decimal128(18, 3), "DECIMAL(18,3)")
+        )]
+        #[case::decimal_without_scale(
+            "decimal(10)",
+            field_with_athena_type(DataType::Decimal128(10, 0), "DECIMAL(10,0)")
+        )]
+        #[case::bare_decimal(
+            "decimal",
+            field_with_athena_type(DataType::Decimal128(38, 0), "DECIMAL(38,0)")
+        )]
+        #[case::empty_precision(
+            "decimal(,2)",
+            field_with_athena_type(DataType::Decimal128(38, 0), "DECIMAL(38,0)")
+        )]
+        #[case::unclosed_decimal(
+            "decimal(10,2",
+            field_with_athena_type(DataType::Decimal128(38, 0), "DECIMAL(38,0)")
+        )]
+        #[case::upper_case(
+            "DECIMAL(10,2)",
+            field_with_athena_type(DataType::Decimal128(10, 2), "DECIMAL(10,2)")
+        )]
+        #[case::surrounding_space(" Int ", field_with_athena_type(DataType::Int32, "INTEGER"))]
+        #[case::array("array<int>", field_with_athena_type(DataType::Utf8, "ARRAY<INT>"))]
+        #[case::nested_array(
+            "array<struct<a:int>>",
+            field_with_athena_type(DataType::Utf8, "ARRAY<STRUCT<A:INT>>")
+        )]
+        #[case::map(
+            "map<string,int>",
+            field_with_athena_type(DataType::Utf8, "MAP<STRING,INT>")
+        )]
+        #[case::struct_with_decimal(
+            "struct<a:decimal(10,2)>",
+            field_with_athena_type(DataType::Utf8, "STRUCT<A:DECIMAL(10,2)>")
+        )]
+        fn test_maps_a_glue_type_name_to_its_arrow_field_on_engine_version_3(
+            #[case] glue_type: &'static str,
+            #[case] expected: Field,
+        ) {
+            assert_that!(
+                table_schema_field("Athena engine version 3", Some(glue_type)),
+                eq(&expected)
+            );
+        }
+
+        #[test]
+        fn test_maps_a_column_without_a_type_to_varchar() {
+            assert_that!(
+                table_schema_field("Athena engine version 3", None),
+                eq(&field_with_athena_type(DataType::Utf8, "VARCHAR"))
+            );
+        }
+    }
+}
