@@ -183,8 +183,11 @@ dbapi.connect(
 : Type: string. Default: `iam`.
 
   How the driver gets AWS credentials: `iam` (the AWS SDK default credential
-  chain), `access_key` (the keys in `athena.auth.access_key.*`) or `profile`
-  (the shared-config profile in `athena.auth.profile.profile_name`). Case-insensitive.
+  chain), `access_key` (the keys in `athena.auth.access_key.*`), `profile`
+  (the shared-config profile in `athena.auth.profile.profile_name`) or `jwt_role`
+  (an IAM role assumed with a JSON Web Token; see
+  [Options Affecting JWT Authentication](#options-affecting-jwt-authentication)).
+  Case-insensitive.
   Each auth type reads only the options under `athena.auth.<type>.`; setting
   an option of another auth type fails the connection.
 
@@ -215,6 +218,35 @@ dbapi.connect(
 
   AWS session token, for short-lived credentials. Used when `athena.auth.type`
   is `access_key`.
+
+### Options Affecting JWT Authentication
+
+With `athena.auth.type` set to `jwt_role`, Athena and Glue requests are signed
+with the credentials of an IAM role assumed with a JSON Web Token
+(`sts:AssumeRoleWithWebIdentity`); no other AWS credentials are needed. The
+role's trust policy must allow the identity provider that issued the token.
+Once the token expires, open a new connection with a new token.
+
+``athena.auth.jwt_role.web_identity_token``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+
+  The JWT itself, not a path to a file.
+
+``athena.auth.jwt_role.role_arn``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+
+  ARN of the IAM role to assume.
+
+``athena.auth.jwt_role.role_session_name``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+
+  Name of the role session, which appears in AWS CloudTrail.
+
+``athena.auth.jwt_role.role_session_duration_seconds``
+: Type: string. Default: not set (STS uses 3600).
+
+  How long the role credentials last, in seconds, such as `"3600"`. Must be
+  within the range the role allows.
 
 ## Bound Parameters
 

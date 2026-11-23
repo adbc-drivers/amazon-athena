@@ -14,4 +14,5 @@
 
 pub(in crate::auth) mod access_key;
 pub(in crate::auth) mod iam;
+pub(in crate::auth) mod jwt_role;
 pub(crate) mod profile;
