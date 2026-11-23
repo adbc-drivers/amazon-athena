@@ -16,7 +16,7 @@ use super::{
     CellDecoding, ResultDecoding, StorageDecodings, clock_time, date_decoder, scalar_decoder,
     temporal_error, time_decoder, timestamp_decoder,
 };
-use crate::batch_reader::DecimalAppender;
+use crate::batch_reader::{BinaryAppender, DecimalAppender};
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::types::{UInt8Type, UInt16Type, UInt32Type, UInt64Type};
@@ -61,6 +61,10 @@ impl ResultDecoding for DuckDbDecoding {
             "timestamp_s" => timestamp_decoder(TimeUnit::Second, None, duckdb_timestamp),
             "timestamp_ms" => timestamp_decoder(TimeUnit::Millisecond, None, duckdb_timestamp),
             "timestamp_ns" => timestamp_decoder(TimeUnit::Nanosecond, None, duckdb_timestamp),
+            "blob" => (
+                DataType::Binary,
+                Box::new(BinaryAppender::new(duckdb_blob_bytes)),
+            ),
             _ => return None,
         })
     }
@@ -75,6 +79,40 @@ fn duckdb_base_type_name(type_name: &str) -> String {
         .split_once('(')
         .map_or(lower.as_str(), |(base, _)| base)
         .to_string()
+}
+
+fn duckdb_blob_bytes(text: &str) -> Result<Vec<u8>> {
+    let malformed = |message: &str| {
+        ErrorHelper::invalid_data()
+            .context("parse blob value")
+            .message(format!("{message} in {text:?}"))
+            .to_adbc()
+    };
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        rest = tail;
+        if first == b'\\' {
+            let (escape, tail) = rest
+                .split_at_checked(3)
+                .filter(|(escape, _)| escape[0] == b'x')
+                .ok_or_else(|| malformed("a backslash does not start a \\xHH escape"))?;
+            let byte = std::str::from_utf8(&escape[1..])
+                .ok()
+                .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                .ok_or_else(|| malformed("a \\xHH escape has non-hex digits"))?;
+            bytes.push(byte);
+            rest = tail;
+        } else if (0x20..=0x7e).contains(&first) {
+            bytes.push(first);
+        } else {
+            return Err(malformed(
+                "a byte is neither a printable character nor a \\xHH escape",
+            ));
+        }
+    }
+    Ok(bytes)
 }
 
 fn duckdb_date(text: &str) -> Result<NaiveDate> {
@@ -94,7 +132,8 @@ fn duckdb_timestamp(text: &str) -> Result<NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        array, decimal_array, decoded_array, decoded_column, native_value, value_and_timezone,
+        array, cell_bytes, decimal_array, decoded_array, decoded_column, native_value,
+        value_and_timezone,
     };
     use super::*;
     use crate::batch_reader::test_support::column;
@@ -121,6 +160,14 @@ mod tests {
         )
     }
 
+    fn managed_column(type_name: &str, text: &str) -> adbc_core::error::Result<ArrayRef> {
+        decoded_column(
+            DUCKDB_DECODING.for_storage(ResultStorage::ManagedResults),
+            type_name,
+            text,
+        )
+    }
+
     #[rstest]
     #[case("BOOLEAN", "true", array(BooleanArray::from(vec![true])))]
     #[case("TINYINT", "-128", array(Int8Array::from(vec![-128])))]
@@ -135,6 +182,7 @@ mod tests {
     #[case("FLOAT", "1.5", array(Float32Array::from(vec![1.5])))]
     #[case("DOUBLE", "-2.5e-300", array(Float64Array::from(vec![-2.5e-300])))]
     #[case("VARCHAR", "x", array(StringArray::from(vec!["x"])))]
+    #[case("BLOB", r"\x01", array(BinaryArray::from(vec![&[1u8][..]])))]
     #[case("DATE", "2024-01-02", array(Date32Array::from(vec![19724])))]
     #[case("TIME", "01:02:03.123456", array(Time64MicrosecondArray::from(vec![3723123456])))]
     #[case(
@@ -173,6 +221,46 @@ mod tests {
         #[case] expected: ArrayRef,
     ) {
         assert_that!(bucket_column(type_name, text), ok(eq(&expected)));
+    }
+
+    #[rstest]
+    #[case::managed_results(ResultStorage::ManagedResults)]
+    #[case::customer_bucket(ResultStorage::CustomerBucket)]
+    fn test_decodes_a_blob_from_duckdb_escapes_under_either_storage(
+        #[case] storage: ResultStorage,
+    ) {
+        let decoded = decoded_column(
+            DUCKDB_DECODING.for_storage(storage),
+            "BLOB",
+            r"\x01\x02\xFF q\x5C\x27\x22",
+        );
+
+        assert_that!(
+            cell_bytes(decoded),
+            ok(eq(&vec![1, 2, 255, b' ', b'q', b'\\', b'\'', b'"']))
+        );
+    }
+
+    #[test]
+    fn test_keeps_printable_blob_text_that_looks_like_hex_pairs_literal() {
+        assert_that!(
+            cell_bytes(managed_column("BLOB", "41 42")),
+            ok(eq(&b"41 42".to_vec()))
+        );
+    }
+
+    #[rstest]
+    #[case::lone_backslash(r"\")]
+    #[case::other_escape(r"\n")]
+    #[case::short_escape(r"\x1")]
+    #[case::non_hex_escape(r"\xZZ")]
+    #[case::signed_escape(r"\x+f")]
+    #[case::control_byte("a\tb")]
+    #[case::non_ascii("\u{e9}")]
+    fn test_rejects_blob_text_that_is_not_printable_or_an_xhh_escape(#[case] text: &str) {
+        let decoded = bucket_column("BLOB", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
     }
 
     #[rstest]
