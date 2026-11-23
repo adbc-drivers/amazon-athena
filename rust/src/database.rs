@@ -1198,7 +1198,7 @@ mod tests {
 
         #[rstest]
         #[case("Athena engine version 3")]
-        #[case("Athena DuckDB")]
+        #[case("DuckDB")]
         fn test_reports_the_engine_version_loaded_at_connect_as_the_vendor_version(
             configured_db: AthenaDatabase,
             #[case] effective_engine_version: &'static str,
@@ -1255,7 +1255,7 @@ mod tests {
         fn test_accepts_the_stream_execution_mode_on_an_athena_duckdb_connection(
             configured_db: AthenaDatabase,
         ) {
-            let (mut connection, _) = connect_counting_requests(&configured_db, "Athena DuckDB");
+            let (mut connection, _) = connect_counting_requests(&configured_db, "DuckDB");
 
             accepts_the_stream_execution_mode_on_athena_duckdb(
                 &mut connection,
@@ -1366,7 +1366,7 @@ mod tests {
 
             #[rstest]
             #[case("Athena engine version 3")]
-            #[case("Athena DuckDB")]
+            #[case("DuckDB")]
             fn test_connects_when_the_engine_version_is_recognized(
                 configured_db: AthenaDatabase,
                 #[case] effective_engine_version: &str,
