@@ -82,22 +82,14 @@ still builds the default chain; `access_key` does not use it.
 `jwt_identity_center` runs `StaticJwt`, then `IdentityCenterExchange`, which
 takes the `Jwt` and:
 
-- runs `WebIdentity` with it for the application role, whose provider signs
-  the two calls below (passed per request with `config_override`; both clients
-  are built once from the base config with no credentials provider and no
-  identity cache of their own, so a lost override fails instead of using the
-  base credentials);
-- gets an identity context with SSO-OIDC `CreateTokenWithIAM` (in
-  `idc_region` if set; skipped while the IdC token below is fresh), then calls
-  STS `AssumeRole` for the access role with that context in `ProvidedContexts`
-  (`arn:<partition of the access role>:iam::aws:contextProvider/IdentityCenter`)
+- runs `WebIdentity` with it for the application role, whose credentials sign
+  the two calls below;
+- exchanges the JWT with SSO-OIDC `CreateTokenWithIAM` for an identity
+  context, then calls STS `AssumeRole` for the access role with that context
   on every `provide_credentials`.
 
-The IdC token is kept per `CreateTokenWithIAM` input (JWT, IdC application,
-application role, IdC region) in a process-wide `ExpiringCache`
-(`auth/expiring_cache.rs`) and renewed 180 seconds before it expires, with its
-refresh token when it has one, or with the JWT otherwise. The access role
-ARN is checked when the connection is built.
+The IdC token is cached process-wide and renewed before it expires, with its
+refresh token when it has one.
 
 ## Adding an auth type
 
