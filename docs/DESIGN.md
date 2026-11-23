@@ -101,11 +101,15 @@ handling for the options shared by database, connection and statement; each
 |---|---|---|
 | `athena.statement.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
-| `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, or `"profile"`; case-insensitive |
+| `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, `"profile"` or `"jwt_role"`; case-insensitive |
 | `athena.auth.profile.profile_name` | database only | Named profile (required for `"profile"`) |
 | `athena.auth.access_key.access_key_id` | database only | Access key (required for `"access_key"`) |
 | `athena.auth.access_key.secret_access_key` | database only | Secret key (required for `"access_key"`) |
 | `athena.auth.access_key.session_token` | database only | Session token (optional, `"access_key"`) |
+| `athena.auth.jwt_role.web_identity_token` | database only | JWT exchanged for role credentials (required for `"jwt_role"`; not returned by `get_option`) |
+| `athena.auth.jwt_role.role_arn` | database only | Role to assume (required for `"jwt_role"`) |
+| `athena.auth.jwt_role.role_session_name` | database only | Role session name (required for `"jwt_role"`) |
+| `athena.auth.jwt_role.role_session_duration_seconds` | database only | Role session duration in seconds (optional, `"jwt_role"`; STS checks the range) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
@@ -268,6 +272,8 @@ Required IAM permissions:
 - `glue:GetCatalogs` (optional; without it, catalogs only known to Glue such as S3 Tables are not listed). Listing recursively also needs read access to federation sources such as S3 Tables buckets (`s3tables:GetTableBucket`); when a source cannot be read, the remaining Glue catalogs are not listed (with a warning)
 - `glue:GetCatalog` (optional; needed to resolve catalog filters without wildcards for Glue-only catalogs)
 - S3 read and write access to the configured query result location; none when the work group stores results in managed storage
+
+With `athena.auth.type` `jwt_role`, these permissions belong to the role in `athena.auth.jwt_role.role_arn`.
 
 ---
 
@@ -599,11 +605,15 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `athena.aws.region` | string | `$AWS_DEFAULT_REGION` | AWS region |
-| `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, or `profile` |
+| `athena.auth.type` | string | `iam` | Credential mode: `iam`, `access_key`, `profile` or `jwt_role` |
 | `athena.auth.profile.profile_name` | string | — | AWS credentials profile (required for `profile`) |
 | `athena.auth.access_key.access_key_id` | string | — | AWS access key ID (required for `access_key`) |
 | `athena.auth.access_key.secret_access_key` | string | — | AWS secret access key (required for `access_key`) |
 | `athena.auth.access_key.session_token` | string | — | Session token (optional, `access_key`) |
+| `athena.auth.jwt_role.web_identity_token` | string | — | JWT exchanged for role credentials (required for `jwt_role`) |
+| `athena.auth.jwt_role.role_arn` | string | — | IAM role to assume (required for `jwt_role`) |
+| `athena.auth.jwt_role.role_session_name` | string | — | Role session name (required for `jwt_role`) |
+| `athena.auth.jwt_role.role_session_duration_seconds` | string | — | Role session duration (optional, `jwt_role`; STS default 3600) |
 | `athena.work_group` | string | `primary` | Athena workgroup |
 | `athena.catalog` | string | `AwsDataCatalog` | Default data catalog (query execution context) |
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |

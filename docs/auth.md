@@ -21,7 +21,7 @@ Authentication lives in `rust/src/auth/`. Everything there is crate-private.
 Each `athena.auth.type` value is one entry in the registry. The registry's
 shared machinery (`AuthType`, `AUTH_TYPES`, `lookup`, option validation)
 lives in `auth/registry.rs`; each entry lives in its own module under
-`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`) with any option keys
+`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`, `jwt_role.rs`) with any option keys
 it adds, its build function and its tests. An entry declares:
 
 - its name (`lookup` ignores ASCII case and maps an empty value to `iam`),
@@ -69,6 +69,13 @@ the connection. Other sources are used only when the profile names them
 `access_key` returns a provider over static credentials. The base config
 still builds the default chain; `access_key` does not use it.
 
+`jwt_role` runs two stages:
+
+- `StaticJwt` turns the `web_identity_token` option into a `Jwt`.
+- `WebIdentity` takes that `Jwt` and returns a provider that calls STS
+  `AssumeRoleWithWebIdentity` (unsigned) with it, the role ARN, session name
+  and optional duration.
+
 ## Adding an auth type
 
 1. Add each stage it needs as its own file under `auth/stages/` and declare
@@ -112,14 +119,15 @@ error. A chain is itself a stage, so chains nest. Each auth type's build
 function, in its module under `auth/types/`, constructs its pipeline from the
 options and runs it.
 
-Today's auth types are single-stage pipelines. Each stage has its own file
-under `auth/stages/` (`default_chain.rs`, `profile_chain.rs`,
-`static_keys.rs`), and the auth types compose them:
+Each stage has its own file under `auth/stages/` (`default_chain.rs`,
+`profile_chain.rs`, `static_keys.rs`, `static_jwt.rs`, `web_identity.rs`),
+and the auth types compose them:
 
 | Auth type | Pipeline | Stage config |
 |---|---|---|
 | `iam` | `DefaultChain` | the base config |
 | `access_key` | `StaticKeys` | access key id, secret access key, session token |
 | `profile` | `ProfileChain` | the profile name, the base config and the loader's profile files |
+| `jwt_role` | `StaticJwt`, then `WebIdentity` | the token; the base config, the role ARN, the session name and the duration |
 
 Stages are synchronous and run when the connection is built.
