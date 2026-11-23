@@ -13,17 +13,29 @@
 // limitations under the License.
 
 use crate::auth::pipeline::AuthStage;
+use crate::auth::registry::AuthInputs;
+use crate::auth::select::{Scoped, Selectable};
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use aws_config::SdkConfig;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use driverbase::error::ErrorHelper as _;
 
-pub(crate) struct DefaultChain<'a> {
-    pub(crate) base: &'a SdkConfig,
+pub(crate) struct DefaultChain {
+    pub(crate) base: SdkConfig,
 }
 
-impl AuthStage<()> for DefaultChain<'_> {
+impl Selectable for DefaultChain {
+    const NAME: &'static str = "iam";
+
+    fn from_options(_: &Scoped<'_>, inputs: &AuthInputs<'_>) -> Result<Self> {
+        Ok(DefaultChain {
+            base: inputs.base.clone(),
+        })
+    }
+}
+
+impl AuthStage<()> for DefaultChain {
     type Out = SharedCredentialsProvider;
 
     fn run(&self, (): ()) -> Result<SharedCredentialsProvider> {
@@ -47,7 +59,7 @@ mod tests {
     fn test_returns_the_base_provider() {
         let base = build_base_with_credentials("AKIDBASE");
 
-        let provider = DefaultChain { base: &base }.run(()).expect("a provider");
+        let provider = DefaultChain { base }.run(()).expect("a provider");
 
         assert_that!(resolve(provider).access_key_id(), eq("AKIDBASE"));
     }
@@ -56,7 +68,7 @@ mod tests {
     fn test_rejects_a_base_without_a_provider() {
         let base = SdkConfig::builder().build();
 
-        let result = DefaultChain { base: &base }.run(());
+        let result = DefaultChain { base }.run(());
 
         assert_that!(
             result,

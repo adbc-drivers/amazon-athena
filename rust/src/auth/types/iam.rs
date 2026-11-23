@@ -26,7 +26,10 @@ pub(in crate::auth) static IAM: AuthType = AuthType {
 };
 
 fn build_iam(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
-    DefaultChain { base: inputs.base }.run(())
+    DefaultChain {
+        base: inputs.base.clone(),
+    }
+    .run(())
 }
 
 #[cfg(test)]

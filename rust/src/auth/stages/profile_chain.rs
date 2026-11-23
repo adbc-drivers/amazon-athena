@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::auth::pipeline::AuthStage;
+use crate::auth::registry::AuthInputs;
+use crate::auth::select::{Scoped, Selectable};
 use adbc_core::error::Result;
 use aws_config::SdkConfig;
 use aws_config::profile::ProfileFileCredentialsProvider;
@@ -25,13 +27,25 @@ use aws_runtime::env_config::file::EnvConfigFiles;
 /// when the profile names them through `credential_source`, web identity only
 /// when the profile sets `web_identity_token_file`, and an undefined profile
 /// fails instead of falling through to them.
-pub(crate) struct ProfileChain<'a> {
-    pub(crate) profile: &'a str,
-    pub(crate) base: &'a SdkConfig,
-    pub(crate) profile_files: &'a EnvConfigFiles,
+pub(crate) struct ProfileChain {
+    pub(crate) profile: String,
+    pub(crate) base: SdkConfig,
+    pub(crate) profile_files: EnvConfigFiles,
 }
 
-impl AuthStage<()> for ProfileChain<'_> {
+impl Selectable for ProfileChain {
+    const NAME: &'static str = "profile";
+
+    fn from_options(o: &Scoped<'_>, inputs: &AuthInputs<'_>) -> Result<Self> {
+        Ok(ProfileChain {
+            profile: o.required("profile_name")?.to_string(),
+            base: inputs.base.clone(),
+            profile_files: inputs.profile_files.clone(),
+        })
+    }
+}
+
+impl AuthStage<()> for ProfileChain {
     type Out = SharedCredentialsProvider;
 
     fn run(&self, (): ()) -> Result<SharedCredentialsProvider> {
@@ -39,13 +53,13 @@ impl AuthStage<()> for ProfileChain<'_> {
             ProfileFileCredentialsProvider::builder()
                 .configure(&self.provider_config())
                 .profile_files(self.profile_files.clone())
-                .profile_name(self.profile)
+                .profile_name(&self.profile)
                 .build(),
         ))
     }
 }
 
-impl ProfileChain<'_> {
+impl ProfileChain {
     /// The settings the profile's STS and SSO calls need from the base config.
     fn provider_config(&self) -> ProviderConfig {
         let mut config = ProviderConfig::default()
@@ -92,15 +106,78 @@ mod tests {
         )
     }
 
+    mod from_options_test {
+        use super::*;
+        use crate::auth::test_support::build_options;
+        use adbc_core::error::{Error, Status};
+
+        #[tokio::test]
+        async fn test_resolves_the_profile_named_under_the_prefix() {
+            let options = build_options(&[("athena.auth.x.profile_name", "dev")]);
+            let base = build_base_with_credentials("AKIDBASE");
+            let files = build_profile_files(
+                "",
+                "[dev]\naws_access_key_id = AKIDDEV\naws_secret_access_key = secret\n",
+            );
+            let inputs = AuthInputs {
+                options: &options,
+                base: &base,
+                profile_files: &files,
+                work_group: "primary",
+            };
+
+            let creds = run_stage(
+                ProfileChain::from_options(&Scoped::new(&options, "athena.auth.x"), &inputs)
+                    .unwrap_or_else(|e| panic!("{e}")),
+            )
+            .provide_credentials()
+            .await;
+
+            assert_that!(
+                creds.map(|c| c.access_key_id().to_string()),
+                ok(eq("AKIDDEV"))
+            );
+        }
+
+        #[test]
+        fn test_names_the_full_key_of_a_missing_profile_name() {
+            let options = build_options(&[]);
+            let base = SdkConfig::builder().build();
+            let files = build_profile_files("", "");
+            let inputs = AuthInputs {
+                options: &options,
+                base: &base,
+                profile_files: &files,
+                work_group: "primary",
+            };
+
+            let result =
+                ProfileChain::from_options(&Scoped::new(&options, "athena.auth.x"), &inputs)
+                    .map(|chain| chain.profile);
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        eq("[athena] could not configure credentials: requires: \
+                            athena.auth.x.profile_name")
+                    )
+                ])
+            );
+        }
+    }
+
     async fn provide(
         profile: &str,
         base: &SdkConfig,
         profile_files: &EnvConfigFiles,
     ) -> aws_credential_types::provider::Result {
         run_stage(ProfileChain {
-            profile,
-            base,
-            profile_files,
+            profile: profile.to_string(),
+            base: base.clone(),
+            profile_files: profile_files.clone(),
         })
         .provide_credentials()
         .await

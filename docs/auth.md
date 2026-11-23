@@ -75,15 +75,17 @@ still builds the default chain; `access_key` does not use it.
 ## sagemaker_iam
 
 `sagemaker_iam` signs Athena and Glue with the credentials of an Athena
-connection of a SageMaker Unified Studio (DataZone) project. Its pipeline has
-two stages:
+connection of a SageMaker Unified Studio (DataZone) project. Its build runs
+two stages, handing the first one's provider to the second:
 
-1. `IamCredentialSource` gives the caller's own credentials from the auth
-   type's access key or profile options, or the default chain when neither is
-   set. `configure_base` applies the profile to the base config, as `profile`
-   does.
-2. `DataZoneVending` takes those credentials and returns a lazy provider for
-   the project connection's credentials.
+1. `select` builds and runs the credential stage
+   `athena.auth.sagemaker_iam.type` names in `CREDENTIAL_STAGES`
+   (`auth/stages/mod.rs`): `DefaultChain`, `StaticKeys` or `ProfileChain`,
+   built from the options under `athena.auth.sagemaker_iam.<type>.`. A
+   `profile` source supplies credentials only; `configure_base` leaves the
+   base config unchanged.
+2. `DataZoneVending` runs on the provider the source returned and returns a
+   lazy provider for the project connection's credentials.
 
 The options are described in
 [athena.md](../rust/docs/athena.md#options-affecting-sagemaker-unified-studio-authentication).
@@ -128,12 +130,11 @@ A pipeline is a chain of stages built with `then`: `a.then(b)` is an
 `then` makes the compiler reject a stage whose input type does not match the
 previous stage's output, and the first failing stage ends the chain with its
 error. A chain is itself a stage, so chains nest. Each auth type's build
-function, in its module under `auth/types/`, constructs its pipeline from the
-options and runs it.
+function, in its module under `auth/types/`, constructs its stages from the
+options and runs them.
 
 Each stage has its own file under `auth/stages/` (`default_chain.rs`,
-`profile_chain.rs`, `static_keys.rs`, `iam_credential_source.rs`,
-`datazone_vending.rs`), and the auth
+`profile_chain.rs`, `static_keys.rs`, `datazone_vending.rs`), and the auth
 types compose them:
 
 | Auth type | Pipeline | Stage config |
@@ -141,6 +142,21 @@ types compose them:
 | `iam` | `DefaultChain` | the base config |
 | `access_key` | `StaticKeys` | access key id, secret access key, session token |
 | `profile` | `ProfileChain` | the profile name, the base config and the loader's profile files |
-| `sagemaker_iam` | `IamCredentialSource` (`StaticKeys`, `ProfileChain` or `DefaultChain`), then `DataZoneVending` | its own access key and profile options, then the base config, domain and project ids, domain region, endpoint and work group |
+| `sagemaker_iam` | the selected `DefaultChain`, `StaticKeys` or `ProfileChain`, then `DataZoneVending` | the selected source's options, then the base config, domain and project ids, domain region, endpoint and work group |
 
 Stages are synchronous and run when the connection is built.
+
+A first stage that a `type` option can select implements `Selectable`
+(`auth/select.rs`): its `NAME` is the `type` value that selects it and the
+segment its options sit under, and `from_options(&Scoped, &AuthInputs)` builds
+it from the options below that prefix. `DefaultChain` (`iam`), `StaticKeys`
+(`access_key`) and `ProfileChain` (`profile`) implement it and own their
+fields; `access_key` and `profile` build theirs under `athena.auth.access_key`
+and `athena.auth.profile`. `CREDENTIAL_STAGES` lists them as
+`Entry::of::<S>()`. `select(prefix, registry, inputs)` builds and runs the
+entry `{prefix}.type` names (the first when it is unset or empty), reading
+its options under `{prefix}.{name}`, and rejects options set under another
+entry's `{prefix}.{name}.`. A stage that is not selectable, such as
+`DataZoneVending`, is built by its auth type from the full option keys. The
+auth type still declares every full key the selected stages read in its
+`options`, so `validate` and `find_option` know them.

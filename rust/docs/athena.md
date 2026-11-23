@@ -241,35 +241,42 @@ project has several Athena connections, the one whose work group equals
 
   The endpoint to use when making DataZone requests. Must be an `https` URL.
 
-``athena.auth.sagemaker_iam.access_key_id``
-: Type: string. Default: not set. Required when
-  `athena.auth.sagemaker_iam.secret_access_key` or
-  `athena.auth.sagemaker_iam.session_token` is set.
+``athena.auth.sagemaker_iam.type``
+: Type: string. Default: `iam`.
 
-  AWS access key ID that signs the DataZone requests, instead of the AWS SDK
-  default credential chain.
+  Where the credentials that sign the DataZone requests come from: `iam` (the
+  AWS SDK default credential chain), `access_key` (the keys in
+  `athena.auth.sagemaker_iam.access_key.*`) or `profile` (the shared-config
+  profile in `athena.auth.sagemaker_iam.profile.profile_name`).
+  Case-insensitive. Setting an option under another source's
+  `athena.auth.sagemaker_iam.<type>.` fails the connection.
 
-``athena.auth.sagemaker_iam.secret_access_key``
+``athena.auth.sagemaker_iam.access_key.access_key_id``
 : Type: string. Default: not set. Required when
-  `athena.auth.sagemaker_iam.access_key_id` or
-  `athena.auth.sagemaker_iam.session_token` is set.
+  `athena.auth.sagemaker_iam.type` is `access_key`.
+
+  AWS access key ID that signs the DataZone requests.
+
+``athena.auth.sagemaker_iam.access_key.secret_access_key``
+: Type: string. Default: not set. Required when
+  `athena.auth.sagemaker_iam.type` is `access_key`.
 
   AWS secret access key for the DataZone signing keys.
 
-``athena.auth.sagemaker_iam.session_token``
+``athena.auth.sagemaker_iam.access_key.session_token``
 : Type: string. Default: not set.
 
   AWS session token for the DataZone signing keys, for short-lived
-  credentials.
+  credentials. Used when `athena.auth.sagemaker_iam.type` is `access_key`.
 
-``athena.auth.sagemaker_iam.profile_name``
-: Type: string. Default: not set. Rejected together with the
-  `athena.auth.sagemaker_iam` access key options.
+``athena.auth.sagemaker_iam.profile.profile_name``
+: Type: string. Default: not set. Required when
+  `athena.auth.sagemaker_iam.type` is `profile`.
 
   AWS shared-config profile whose credentials sign the DataZone requests,
-  instead of the AWS SDK default credential chain. The profile's region,
-  endpoint and retry settings also apply, as with `athena.auth.type`
-  `profile`.
+  resolved as for `athena.auth.profile.profile_name`. Unlike with
+  `athena.auth.type` `profile`, the profile's region, endpoint and retry
+  settings do not apply to the Athena, Glue and DataZone requests.
 
 ## Compatibility
 

@@ -14,6 +14,18 @@
 
 pub(crate) mod datazone_vending;
 pub(crate) mod default_chain;
-pub(crate) mod iam_credential_source;
 pub(crate) mod profile_chain;
 pub(crate) mod static_keys;
+
+use crate::auth::select::Entry;
+use aws_credential_types::provider::SharedCredentialsProvider;
+use default_chain::DefaultChain;
+use profile_chain::ProfileChain;
+use static_keys::StaticKeys;
+
+/// Every stage a `type` option can select to produce credentials; the first is the default.
+pub(crate) static CREDENTIAL_STAGES: &[Entry<SharedCredentialsProvider>] = &[
+    Entry::of::<DefaultChain>(),
+    Entry::of::<StaticKeys>(),
+    Entry::of::<ProfileChain>(),
+];

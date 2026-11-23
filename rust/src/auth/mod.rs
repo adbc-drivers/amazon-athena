@@ -15,6 +15,7 @@
 pub(crate) mod options;
 mod pipeline;
 pub(crate) mod registry;
+mod select;
 mod stages;
 #[cfg(test)]
 pub(crate) mod test_support;
