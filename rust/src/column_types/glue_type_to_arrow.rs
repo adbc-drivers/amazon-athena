@@ -15,6 +15,7 @@
 use super::TypeName;
 use crate::engine::{ResultDecoding, bare_type_name};
 use crate::error::ErrorHelper;
+use crate::results::{ATHENA_TYPE, ATHENA_TYPE_DETAILS};
 use adbc_core::error::Result;
 use arrow_schema::DataType;
 use aws_sdk_athena::types::ColumnInfo;
@@ -45,11 +46,11 @@ pub(crate) fn glue_type_to_arrow(
     } else {
         (
             DataType::Utf8,
-            HashMap::from([("ATHENA:type".to_string(), bare_type_name(&type_name))]),
+            HashMap::from([(ATHENA_TYPE.to_string(), bare_type_name(&type_name))]),
         )
     };
     metadata.insert(
-        "ATHENA:type_details".to_string(),
+        ATHENA_TYPE_DETAILS.to_string(),
         raw.trim().to_ascii_uppercase(),
     );
     Ok((data_type, metadata))

@@ -20,7 +20,9 @@ use crate::batch_reader::{
 };
 use crate::column_types::TypeName;
 use crate::error::ErrorHelper;
-use crate::results::ResultStorage;
+use crate::results::{
+    ATHENA_TYPE, ATHENA_TYPE_DETAILS, ATHENA_TYPE_PRECISION, ATHENA_TYPE_SCALE, ResultStorage,
+};
 use adbc_core::error::Result;
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::types::{
@@ -70,20 +72,20 @@ pub(crate) trait ResultDecoding: Sync {
             cell_decoding.unwrap_or_else(|| (DataType::Utf8, Box::new(StringAppender::new())));
         let mut metadata = HashMap::from([
             (
-                "ATHENA:type".to_string(),
+                ATHENA_TYPE.to_string(),
                 self.athena_type(&type_name, column),
             ),
             (
-                "ATHENA:type_details".to_string(),
+                ATHENA_TYPE_DETAILS.to_string(),
                 self.type_details(&type_name, column),
             ),
         ]);
         if scalar && type_name.base == "decimal" {
             metadata.insert(
-                "ATHENA:type_precision".to_string(),
+                ATHENA_TYPE_PRECISION.to_string(),
                 column.precision().to_string(),
             );
-            metadata.insert("ATHENA:type_scale".to_string(), column.scale().to_string());
+            metadata.insert(ATHENA_TYPE_SCALE.to_string(), column.scale().to_string());
         }
         ColumnDecoder {
             data_type,
