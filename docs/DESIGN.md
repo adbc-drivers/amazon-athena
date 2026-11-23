@@ -25,17 +25,19 @@
 | `connection.rs` | `AthenaConnection` — implements `adbc_core::Connection` |
 | `statement.rs` | `AthenaStatement` — implements `adbc_core::Statement` |
 | `state.rs` | `AthenaState` — shared state cloned from connection into each statement |
-| `batch_reader.rs` | `AthenaBatchReader` (JSON API path) and `SingleBatchReader` |
+| `batch_reader.rs` | `AthenaBatchReader`, the `GetQueryResults` text reader, the `CellDecoder` appenders it is given (`PrimitiveAppender<T>` and the boolean, string, binary and decimal ones), and `SingleBatchReader` |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `auth/` | Auth type registry, `AuthOptions` (the auth option values), one module per auth type, and the stages they chain; see [auth.md](auth.md) |
 | `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
 | `engine/dialect.rs` | `SqlDialect`, an engine's SQL quoting and schema-only query; `TrinoDialect`, `DuckDbDialect` |
 | `engine/routing.rs` | `ResultRouting`, the result fetchers an engine accepts and the one `auto` selects on it; `TrinoRouting`, `DuckDbRouting` |
+| `engine/decoding/` | `ResultDecoding` and the shared scalar decoders (`mod.rs`); `TrinoDecoding` (`trino_decoding.rs`) and `DuckDbDecoding` (`duckdb_decoding.rs`), each engine's `ColumnInfo` to Arrow type and cell decoder mapping for `GetQueryResults` text, keyed by result storage |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
 | `results/mod.rs` | `ResultFetcher`: the two ways to read a finished query's results (`GetQueryResults`, `GetQueryResultStream`), their selection from the execution mode, the engine and the query's result storage |
 | `results/stream/mod.rs` | `ResultStreamClient`, the `GetQueryResultStream` call, with the endpoint resolution it needs, built at connect; `open_result_stream`, the entry point the fetcher calls. Everything the public SDK lacks for the stream lives here |
 | `results/stream/ipc_reader.rs` | `IpcReader`, the Arrow IPC stream reader that forwards the schema and batches as served, over `StreamBody`, the blocking `Read` adapter on the response body |
+| `results/wkb_from_wkt.rs` | `wkb_from_wkt`, the well-known text to well-known binary decoder for DuckDB `GEOMETRY` cells in a customer-managed bucket |
 | `sql/lexer.rs` | SQL lexer: `tokens` iterates a statement's tokens under the engine's `LexingRules` |
 | `sql/tokenizer.rs` | `tokenize`: a statement's placeholder count, leading keyword and unterminated tokens |
 | `sql/text.rs` | `placeholder_count` and `schema_only_statement` (the `LIMIT 0` wrapper behind `execute_schema`) |
@@ -199,7 +201,26 @@ Results are stored as a CSV file in S3 and then paged back through the `GetQuery
 - Does **not** require any user-managed S3 staging bucket
 - Schema is available via `ResultSetMetadata` → `ColumnInfo` (includes type name, precision, scale, nullable)
 
-**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration. On the DuckDB engine this path maps every column to `Utf8`.
+**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration.
+
+Each column is decoded by the engine's `ResultDecoding` (`engine/decoding/`), selected with `state.engine.result_decoding(storage)`. It maps the `ColumnInfo` type to an Arrow type, writes the field metadata the stream fetcher writes (`ATHENA:type` with the bare type name, `ATHENA:type_details` with the full spelling, and `ATHENA:type_precision` and `ATHENA:type_scale` for decimals) and supplies the cell decoder. The reader never names an engine.
+
+Engine version 3 keeps the Trino mapping above with the canonical names `VARBINARY` and `FLOAT`. DuckDB writes the service's spelling in `ATHENA:type_details` (`DECIMAL(18,3)`, `INTEGER[]`) and the bare name in `ATHENA:type` (`DECIMAL`, `ARRAY`), as the stream does, and decodes:
+
+| DuckDB type | Arrow type | Text |
+|---|---|---|
+| `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)` | as engine version 3 | as engine version 3; `inf`, `-inf` and `nan` are floats |
+| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | `UInt8` to `UInt64` | digits |
+| `HUGEINT` | `Decimal128(38, 0)` | digits over the full `i128` range, as in DuckDB's own Arrow export |
+| `DATE` | `Date32` | `YYYY-MM-DD`, wide years, ` (BC)` suffix; `infinity` is `2147483647`, `-infinity` is `-2147483647` |
+| `TIME`, `TIME_NS` | `Time64(us)`, `Time64(ns)` | `HH:MM:SS[.f]`; `24:00:00` is `86400000000` microseconds, one past the Arrow range |
+| `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` | `Timestamp(us)`, zoned as `UTC` | `YYYY-MM-DD HH:MM:SS[.ffffff]`, wide years, ` (BC)`, offsets such as `+00` or `+05:30` converted to UTC; `infinity` is `9223372036854775807`, `-infinity` its negative |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `Timestamp(s)`, `Timestamp(ms)`, `Timestamp(ns)` | the same text; the sentinels in the column's unit |
+| `BLOB` | `Binary` | DuckDB escape text: printable bytes literal, others `\xHH` |
+| `GEOMETRY` | `Binary` (WKB) | customer bucket: WKT; managed results: WKB in `BLOB` escape text |
+| `VARCHAR`, `UUID`, `JSON`, `ENUM`, `INTERVAL`, `TIME WITH TIME ZONE`, `UHUGEINT`, lists, `STRUCT`, `MAP`, `UNION`, `TUPLE` | `Utf8` | passed through |
+
+Only `GEOMETRY` differs by storage, so the decoding is keyed by storage. Text no decoder accepts fails the read with `INVALID_DATA`. Years beyond 262142 are rejected (the chrono limit).
 
 #### Method C: `GetQueryResultStream` (the DuckDB engine, the `auto` default)
 

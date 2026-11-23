@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::results::{GetQueryResultStream, GetQueryResults, ResultFetcher};
+use crate::results::{GetQueryResultStream, GetQueryResults, ResultFetcher, ResultStorage};
 use crate::state::ExecutionMode;
 
 pub(crate) struct ResultRouting {
@@ -28,8 +28,10 @@ impl ResultRouting {
         self.supported_modes.contains(&mode)
     }
 
-    pub(crate) fn auto_fetcher(&self, output_location: Option<&str>) -> &'static dyn ResultFetcher {
-        if output_location.is_none() && self.supports(ExecutionMode::GetQueryResultStream) {
+    pub(crate) fn auto_fetcher(&self, storage: ResultStorage) -> &'static dyn ResultFetcher {
+        if storage == ResultStorage::ManagedResults
+            && self.supports(ExecutionMode::GetQueryResultStream)
+        {
             &GetQueryResultStream
         } else {
             &GetQueryResults
