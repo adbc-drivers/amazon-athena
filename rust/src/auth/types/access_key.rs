@@ -14,7 +14,7 @@
 
 use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, unchanged_base};
-use crate::auth::select::{Scoped, Selectable};
+use crate::auth::select::Selectable;
 use crate::auth::stages::static_keys::StaticKeys;
 use adbc_core::error::Result;
 use aws_credential_types::provider::SharedCredentialsProvider;
@@ -49,7 +49,7 @@ pub(in crate::auth) static ACCESS_KEY: AuthType = AuthType {
 };
 
 fn build_access_key(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
-    StaticKeys::from_options(&Scoped::new(inputs.options, PREFIX), &inputs)?.run(())
+    StaticKeys::from_options(&inputs.options.under(PREFIX), PREFIX, &inputs)?.run(())
 }
 
 #[cfg(test)]

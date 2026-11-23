@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::auth::options::AuthOptions;
 use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::AuthInputs;
-use crate::auth::select::{Scoped, Selectable};
+use crate::auth::select::{Selectable, required_under};
 use adbc_core::error::Result;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::SharedCredentialsProvider;
@@ -28,11 +29,11 @@ pub(crate) struct StaticKeys {
 impl Selectable for StaticKeys {
     const NAME: &'static str = "access_key";
 
-    fn from_options(o: &Scoped<'_>, _: &AuthInputs<'_>) -> Result<Self> {
+    fn from_options(options: &AuthOptions, prefix: &str, _: &AuthInputs<'_>) -> Result<Self> {
         Ok(StaticKeys {
-            access_key_id: o.required("access_key_id")?.to_string(),
-            secret_access_key: o.required("secret_access_key")?.to_string(),
-            session_token: o.get("session_token").map(str::to_string),
+            access_key_id: required_under(options, prefix, "access_key_id")?.to_string(),
+            secret_access_key: required_under(options, prefix, "secret_access_key")?.to_string(),
+            session_token: options.get("session_token").map(str::to_string),
         })
     }
 }
@@ -68,13 +69,15 @@ mod tests {
             profile_files: &build_empty_profile_files(),
             work_group: "primary",
         };
-        StaticKeys::from_options(&Scoped::new(&options, "athena.auth.x"), &inputs).map(|keys| {
-            (
-                keys.access_key_id,
-                keys.secret_access_key,
-                keys.session_token,
-            )
-        })
+        StaticKeys::from_options(&options.under("athena.auth.x"), "athena.auth.x", &inputs).map(
+            |keys| {
+                (
+                    keys.access_key_id,
+                    keys.secret_access_key,
+                    keys.session_token,
+                )
+            },
+        )
     }
 
     mod from_options_test {

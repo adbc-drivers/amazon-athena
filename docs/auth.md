@@ -149,8 +149,9 @@ Stages are synchronous and run when the connection is built.
 
 A first stage that a `type` option can select implements `Selectable`
 (`auth/select.rs`): its `NAME` is the `type` value that selects it and the
-segment its options sit under, and `from_options(&Scoped, &AuthInputs)` builds
-it from the options below that prefix. `DefaultChain` (`iam`), `StaticKeys`
+segment its options sit under, and `from_options(options, prefix, inputs)`
+builds it from `options`, the ones under `prefix` keyed without it
+(`AuthOptions::under`), with `prefix` for messages. `DefaultChain` (`iam`), `StaticKeys`
 (`access_key`) and `ProfileChain` (`profile`) implement it and own their
 fields; `access_key` and `profile` build theirs under `athena.auth.access_key`
 and `athena.auth.profile`. An auth type with a `type` option declares the

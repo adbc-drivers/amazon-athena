@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::auth::options::AuthOptions;
 use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::AuthInputs;
-use crate::auth::select::{Scoped, Selectable};
+use crate::auth::select::Selectable;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use aws_config::SdkConfig;
@@ -28,7 +29,7 @@ pub(crate) struct DefaultChain {
 impl Selectable for DefaultChain {
     const NAME: &'static str = "iam";
 
-    fn from_options(_: &Scoped<'_>, inputs: &AuthInputs<'_>) -> Result<Self> {
+    fn from_options(_: &AuthOptions, _: &str, inputs: &AuthInputs<'_>) -> Result<Self> {
         Ok(DefaultChain {
             base: inputs.base.clone(),
         })

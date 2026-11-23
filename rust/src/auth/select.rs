@@ -17,32 +17,14 @@ use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::{AuthInputs, invalid};
 use adbc_core::error::Result;
 
-/// The auth options under one key prefix, read by their name below it.
-pub(crate) struct Scoped<'a> {
+pub(crate) fn required_under<'a>(
     options: &'a AuthOptions,
-    prefix: String,
-}
-
-impl<'a> Scoped<'a> {
-    pub(crate) fn new(options: &'a AuthOptions, prefix: impl Into<String>) -> Self {
-        Self {
-            options,
-            prefix: prefix.into(),
-        }
-    }
-
-    fn key(&self, name: &str) -> String {
-        format!("{}.{name}", self.prefix)
-    }
-
-    pub(crate) fn get(&self, name: &str) -> Option<&'a str> {
-        self.options.get(&self.key(name))
-    }
-
-    pub(crate) fn required(&self, name: &str) -> Result<&'a str> {
-        self.get(name)
-            .ok_or_else(|| invalid(format!("requires: {}", self.key(name))))
-    }
+    prefix: &str,
+    name: &str,
+) -> Result<&'a str> {
+    options
+        .get(name)
+        .ok_or_else(|| invalid(format!("requires: {prefix}.{name}")))
 }
 
 /// A first stage a `type` option can select by name and build from its options.
@@ -50,13 +32,14 @@ pub(crate) trait Selectable: AuthStage<()> + Sized {
     /// The `type` value that selects it, and the segment its options sit under.
     const NAME: &'static str;
 
-    fn from_options(o: &Scoped<'_>, i: &AuthInputs<'_>) -> Result<Self>;
+    /// `options` are the ones under `prefix`, keyed without it; `prefix` is for messages.
+    fn from_options(options: &AuthOptions, prefix: &str, inputs: &AuthInputs<'_>) -> Result<Self>;
 }
 
 /// A [`Selectable`] stage in a registry, built by name.
 pub(crate) struct StageEntry<Out> {
     pub(crate) name: &'static str,
-    build: fn(&Scoped<'_>, &AuthInputs<'_>) -> Result<Box<dyn AuthStage<(), Out = Out>>>,
+    build: fn(&AuthOptions, &str, &AuthInputs<'_>) -> Result<Box<dyn AuthStage<(), Out = Out>>>,
 }
 
 impl<Out> StageEntry<Out> {
@@ -69,10 +52,11 @@ impl<Out> StageEntry<Out> {
 }
 
 fn build<S: Selectable + AuthStage<(), Out = Out> + 'static, Out>(
-    o: &Scoped<'_>,
-    i: &AuthInputs<'_>,
+    options: &AuthOptions,
+    prefix: &str,
+    inputs: &AuthInputs<'_>,
 ) -> Result<Box<dyn AuthStage<(), Out = Out>>> {
-    Ok(Box::new(S::from_options(o, i)?))
+    Ok(Box::new(S::from_options(options, prefix, inputs)?))
 }
 
 /// The entry `{prefix}.type` names, ignoring ASCII case. Options set under
@@ -112,10 +96,8 @@ pub(crate) fn select_stage<Out>(
     inputs: &AuthInputs<'_>,
 ) -> Result<Box<dyn AuthStage<(), Out = Out>>> {
     let entry = entry_for_type(prefix, registry, inputs.options)?;
-    (entry.build)(
-        &Scoped::new(inputs.options, format!("{prefix}.{}", entry.name)),
-        inputs,
-    )
+    let stage_prefix = format!("{prefix}.{}", entry.name);
+    (entry.build)(&inputs.options.under(&stage_prefix), &stage_prefix, inputs)
 }
 
 #[cfg(test)]
@@ -142,8 +124,8 @@ mod tests {
     impl Selectable for Zeta {
         const NAME: &'static str = "zeta";
 
-        fn from_options(o: &Scoped<'_>, _: &AuthInputs<'_>) -> Result<Self> {
-            Ok(Zeta(o.required("value")?.to_string()))
+        fn from_options(options: &AuthOptions, prefix: &str, _: &AuthInputs<'_>) -> Result<Self> {
+            Ok(Zeta(required_under(options, prefix, "value")?.to_string()))
         }
     }
 
@@ -160,8 +142,8 @@ mod tests {
     impl Selectable for Alpha {
         const NAME: &'static str = "alpha";
 
-        fn from_options(o: &Scoped<'_>, _: &AuthInputs<'_>) -> Result<Self> {
-            Ok(Alpha(o.get("value").map(str::to_string)))
+        fn from_options(options: &AuthOptions, _: &str, _: &AuthInputs<'_>) -> Result<Self> {
+            Ok(Alpha(options.get("value").map(str::to_string)))
         }
     }
 

@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::auth::options::AuthOptions;
 use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::AuthInputs;
-use crate::auth::select::{Scoped, Selectable};
+use crate::auth::select::{Selectable, required_under};
 use adbc_core::error::Result;
 use aws_config::SdkConfig;
 use aws_config::profile::ProfileFileCredentialsProvider;
@@ -36,9 +37,9 @@ pub(crate) struct ProfileChain {
 impl Selectable for ProfileChain {
     const NAME: &'static str = "profile";
 
-    fn from_options(o: &Scoped<'_>, inputs: &AuthInputs<'_>) -> Result<Self> {
+    fn from_options(options: &AuthOptions, prefix: &str, inputs: &AuthInputs<'_>) -> Result<Self> {
         Ok(ProfileChain {
-            profile: o.required("profile_name")?.to_string(),
+            profile: required_under(options, prefix, "profile_name")?.to_string(),
             base: inputs.base.clone(),
             profile_files: inputs.profile_files.clone(),
         })
@@ -127,8 +128,12 @@ mod tests {
             };
 
             let creds = run_stage(
-                ProfileChain::from_options(&Scoped::new(&options, "athena.auth.x"), &inputs)
-                    .unwrap_or_else(|e| panic!("{e}")),
+                ProfileChain::from_options(
+                    &options.under("athena.auth.x"),
+                    "athena.auth.x",
+                    &inputs,
+                )
+                .unwrap_or_else(|e| panic!("{e}")),
             )
             .provide_credentials()
             .await;
@@ -151,9 +156,12 @@ mod tests {
                 work_group: "primary",
             };
 
-            let result =
-                ProfileChain::from_options(&Scoped::new(&options, "athena.auth.x"), &inputs)
-                    .map(|chain| chain.profile);
+            let result = ProfileChain::from_options(
+                &options.under("athena.auth.x"),
+                "athena.auth.x",
+                &inputs,
+            )
+            .map(|chain| chain.profile);
 
             assert_that!(
                 result,
