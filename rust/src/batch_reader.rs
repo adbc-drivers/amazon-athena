@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::column_types::ColumnType;
 use crate::engine::ResultDecoding;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
@@ -224,7 +225,7 @@ fn decode_columns(
     let (fields, cells): (Vec<Field>, Vec<_>) = columns
         .iter()
         .map(|column| {
-            let decoder = decoding.column_decoder(column);
+            let decoder = decoding.column_decoder(&ColumnType::from(column));
             (
                 Field::new(column.name(), decoder.data_type, true).with_metadata(decoder.metadata),
                 decoder.cells,
@@ -632,6 +633,20 @@ mod tests {
             0,
             0,
             &[("type", "STRUCT"), ("type_details", "STRUCT(a INTEGER, b VARCHAR)")]
+        )]
+        #[case::duckdb_decimal_list(
+            "DuckDB",
+            "DECIMAL(18,3)[]",
+            18,
+            3,
+            &[("type", "ARRAY"), ("type_details", "DECIMAL(18,3)[]")]
+        )]
+        #[case::duckdb_decimal_without_column_precision(
+            "DuckDB",
+            "DECIMAL(18,3)",
+            0,
+            0,
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(18,3)"), ("type_precision", "18"), ("type_scale", "3")]
         )]
         fn test_records_the_stream_field_metadata_for_each_column(
             #[case] engine: &str,

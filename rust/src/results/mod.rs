@@ -26,6 +26,11 @@ use tokio_util::sync::CancellationToken;
 pub(crate) mod stream;
 pub(crate) mod wkb_from_wkt;
 
+pub(crate) const ATHENA_TYPE: &str = "ATHENA:type";
+pub(crate) const ATHENA_TYPE_DETAILS: &str = "ATHENA:type_details";
+pub(crate) const ATHENA_TYPE_PRECISION: &str = "ATHENA:type_precision";
+pub(crate) const ATHENA_TYPE_SCALE: &str = "ATHENA:type_scale";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ResultStorage {
     ManagedResults,

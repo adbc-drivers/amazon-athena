@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::column_types::glue_type_to_arrow;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
 use crate::results::ResultStorage;
@@ -21,79 +22,11 @@ use adbc_core::error::{Error, Result};
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
 use adbc_core::{Connection, Optionable};
 use arrow_array::{RecordBatch, RecordBatchReader, StringArray};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{Field, Schema};
 use driverbase::error::ErrorHelper as _;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-
-/// Map a Glue/Hive column type name (as returned by `GetTableMetadata`) to an
-/// Arrow [`DataType`] and the canonical `ATHENA:type` metadata string.
-///
-/// `GetTableMetadata` reports Hive-style type names (e.g. `int`, `string`,
-/// `varchar(10)`, `decimal(10,2)`), which differ from the Trino-style names the
-/// query path receives via `ColumnInfo` (e.g. `integer`, `varchar`). For
-/// primitive types the canonical name returned here matches the query path's
-/// `ATHENA:type` metadata, so a table's schema is reported consistently
-/// regardless of how it is fetched. Complex/unrecognized types fall back to the
-/// uppercased raw Glue name (e.g. `array<int>` → `ARRAY<INT>`), which retains
-/// the Hive spelling and may differ from the query path's Trino spelling (e.g.
-/// `ARRAY`).
-fn glue_type_to_arrow(raw: &str) -> (DataType, String) {
-    let lower = raw.trim().to_ascii_lowercase();
-    // The base type name precedes any parameters, e.g. `decimal` in
-    // `decimal(10,2)` or `array` in `array<int>`.
-    let base = lower
-        .split(['(', '<'])
-        .next()
-        .unwrap_or(lower.as_str())
-        .trim();
-    match base {
-        "boolean" => (DataType::Boolean, "BOOLEAN".to_string()),
-        "tinyint" => (DataType::Int8, "TINYINT".to_string()),
-        "smallint" => (DataType::Int16, "SMALLINT".to_string()),
-        "int" | "integer" => (DataType::Int32, "INTEGER".to_string()),
-        "bigint" => (DataType::Int64, "BIGINT".to_string()),
-        "float" | "real" => (DataType::Float32, "FLOAT".to_string()),
-        "double" => (DataType::Float64, "DOUBLE".to_string()),
-        "date" => (DataType::Date32, "DATE".to_string()),
-        "timestamp" => (
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            "TIMESTAMP".to_string(),
-        ),
-        "char" => (DataType::Utf8, "CHAR".to_string()),
-        // Hive `string` and `varchar` both surface as VARCHAR in the query path.
-        "varchar" | "string" => (DataType::Utf8, "VARCHAR".to_string()),
-        "binary" | "varbinary" => (DataType::Binary, "VARBINARY".to_string()),
-        "decimal" => {
-            let (precision, scale) = parse_decimal_params(lower.as_str()).unwrap_or((38, 0));
-            (
-                DataType::Decimal128(precision, scale),
-                format!("DECIMAL({precision},{scale})"),
-            )
-        }
-        // Complex and otherwise-unhandled types are surfaced as Utf8, matching
-        // the query (`GetQueryResults`) path, which serializes them as JSON
-        // strings. The type name retains the raw Glue spelling (uppercased).
-        _ => (DataType::Utf8, raw.trim().to_ascii_uppercase()),
-    }
-}
-
-/// Parse the precision and scale out of a Hive `decimal(p,s)` type string.
-fn parse_decimal_params(lower: &str) -> Option<(u8, i8)> {
-    let start = lower.find('(')?;
-    let end = lower.find(')')?;
-    let inner = lower.get(start + 1..end)?;
-    let mut parts = inner.split(',');
-    let precision = parts.next()?.trim().parse::<u8>().ok()?;
-    // Hive/Glue allows `decimal(p)` with an implicit scale of 0.
-    let scale = match parts.next() {
-        Some(s) => s.trim().parse::<i8>().ok()?,
-        None => 0,
-    };
-    Some((precision, scale))
-}
 
 pub struct AthenaConnection {
     state: AthenaState,
@@ -303,16 +236,19 @@ impl Connection for AthenaConnection {
                 .to_adbc()
         })?;
 
-        let fields: Vec<Field> = table_metadata
+        let decoding = self
+            .state
+            .engine
+            .result_decoding(ResultStorage::ManagedResults);
+        let fields = table_metadata
             .columns()
             .iter()
             .map(|col| {
-                let (data_type, type_name) = glue_type_to_arrow(col.r#type().unwrap_or("string"));
-                let mut meta = HashMap::new();
-                meta.insert("ATHENA:type".to_string(), type_name);
-                Field::new(col.name(), data_type, true).with_metadata(meta)
+                let (data_type, metadata) =
+                    glue_type_to_arrow(col.r#type().unwrap_or("string"), decoding);
+                Field::new(col.name(), data_type, true).with_metadata(metadata)
             })
-            .collect();
+            .collect::<Vec<Field>>();
 
         Ok(Schema::new(fields))
     }
@@ -434,5 +370,185 @@ impl Optionable for AthenaConnection {
 
     fn get_option_double(&self, key: Self::Option) -> Result<f64> {
         Err(ErrorHelper::get_unknown_option(&key).to_adbc())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineProfile;
+    use crate::state::ConnectionConfiguration;
+    use arrow_schema::{DataType, TimeUnit};
+    use aws_sdk_athena::Client;
+    use aws_sdk_athena::operation::get_table_metadata::GetTableMetadataOutput;
+    use aws_sdk_athena::types::{Column, TableMetadata};
+    use aws_smithy_mocks::{RuleMode, mock, mock_client};
+    use googletest::prelude::*;
+    use rstest::rstest;
+
+    fn table_schema_field(engine: &str, glue_type: Option<&'static str>) -> Field {
+        let table_metadata = mock!(Client::get_table_metadata).then_output(move || {
+            let column = Column::builder()
+                .name("c")
+                .set_type(glue_type.map(str::to_string))
+                .build()
+                .expect("column fixture");
+            let table = TableMetadata::builder()
+                .name("t")
+                .columns(column)
+                .build()
+                .expect("table fixture");
+            GetTableMetadataOutput::builder()
+                .table_metadata(table)
+                .build()
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let connection = AthenaConnection::new(AthenaState {
+            rt: Arc::new(rt),
+            client: mock_client!(aws_sdk_athena, RuleMode::Sequential, &[&table_metadata]),
+            glue_client: mock_client!(aws_sdk_glue, RuleMode::Sequential, &[]),
+            connection_configuration: ConnectionConfiguration::default(),
+            engine: EngineProfile::from_version_string(engine)
+                .expect("a known engine version is not recognized"),
+            result_stream: None,
+        });
+        connection
+            .get_table_schema(None, None, "t")
+            .map(|schema| schema.field(0).clone())
+            .expect("get_table_schema")
+    }
+
+    fn field_with_metadata(data_type: DataType, metadata: &[(&str, &str)]) -> Field {
+        Field::new("c", data_type, true).with_metadata(
+            metadata
+                .iter()
+                .map(|(key, value)| (format!("ATHENA:{key}"), value.to_string()))
+                .collect(),
+        )
+    }
+
+    mod get_table_schema {
+        use super::*;
+
+        #[rstest]
+        #[case::int("int", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INT")])]
+        #[case::integer("integer", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INTEGER")])]
+        #[case::float("float", DataType::Float32, &[("type", "FLOAT"), ("type_details", "FLOAT")])]
+        #[case::real("real", DataType::Float32, &[("type", "FLOAT"), ("type_details", "REAL")])]
+        #[case::string("string", DataType::Utf8, &[("type", "VARCHAR"), ("type_details", "STRING")])]
+        #[case::sized_varchar("varchar(255)", DataType::Utf8, &[("type", "VARCHAR"), ("type_details", "VARCHAR(255)")])]
+        #[case::sized_char("char(3)", DataType::Utf8, &[("type", "CHAR"), ("type_details", "CHAR(3)")])]
+        #[case::binary("binary", DataType::Binary, &[("type", "VARBINARY"), ("type_details", "BINARY")])]
+        #[case::varbinary("varbinary", DataType::Binary, &[("type", "VARBINARY"), ("type_details", "VARBINARY")])]
+        #[case::timestamp(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            &[("type", "TIMESTAMP"), ("type_details", "TIMESTAMP")]
+        )]
+        #[case::decimal(
+            "decimal(10,2)",
+            DataType::Decimal128(10, 2),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2)"), ("type_precision", "10"), ("type_scale", "2")]
+        )]
+        #[case::spaced_decimal(
+            "decimal(18, 3)",
+            DataType::Decimal128(18, 3),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(18, 3)"), ("type_precision", "18"), ("type_scale", "3")]
+        )]
+        #[case::decimal_without_scale(
+            "decimal(10)",
+            DataType::Decimal128(10, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10)"), ("type_precision", "10"), ("type_scale", "0")]
+        )]
+        #[case::bare_decimal(
+            "decimal",
+            DataType::Decimal128(38, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL"), ("type_precision", "38"), ("type_scale", "0")]
+        )]
+        #[case::empty_precision(
+            "decimal(,2)",
+            DataType::Decimal128(38, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(,2)"), ("type_precision", "38"), ("type_scale", "0")]
+        )]
+        #[case::unclosed_decimal(
+            "decimal(10,2",
+            DataType::Decimal128(38, 0),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2"), ("type_precision", "38"), ("type_scale", "0")]
+        )]
+        #[case::upper_case(
+            "DECIMAL(10,2)",
+            DataType::Decimal128(10, 2),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2)"), ("type_precision", "10"), ("type_scale", "2")]
+        )]
+        #[case::surrounding_space(" Int ", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INT")])]
+        #[case::array("array<int>", DataType::Utf8, &[("type", "ARRAY"), ("type_details", "ARRAY<INT>")])]
+        #[case::nested_array(
+            "array<struct<a:int>>",
+            DataType::Utf8,
+            &[("type", "ARRAY"), ("type_details", "ARRAY<STRUCT<A:INT>>")]
+        )]
+        #[case::map("map<string,int>", DataType::Utf8, &[("type", "MAP"), ("type_details", "MAP<STRING,INT>")])]
+        #[case::struct_with_decimal(
+            "struct<a:decimal(10,2)>",
+            DataType::Utf8,
+            &[("type", "STRUCT"), ("type_details", "STRUCT<A:DECIMAL(10,2)>")]
+        )]
+        #[case::list_suffix("int[]", DataType::Utf8, &[("type", "ARRAY"), ("type_details", "INT[]")])]
+        #[case::list_suffix_after_parameters(
+            "decimal(10,2)[]",
+            DataType::Utf8,
+            &[("type", "ARRAY"), ("type_details", "DECIMAL(10,2)[]")]
+        )]
+        fn test_maps_a_glue_type_name_to_its_arrow_field_on_engine_version_3(
+            #[case] glue_type: &'static str,
+            #[case] data_type: DataType,
+            #[case] metadata: &[(&str, &str)],
+        ) {
+            assert_that!(
+                table_schema_field("Athena engine version 3", Some(glue_type)),
+                eq(&field_with_metadata(data_type, metadata))
+            );
+        }
+
+        #[rstest]
+        #[case::int("int", DataType::Int32, &[("type", "INTEGER"), ("type_details", "INT")])]
+        #[case::real("real", DataType::Float32, &[("type", "FLOAT"), ("type_details", "REAL")])]
+        #[case::string("string", DataType::Utf8, &[("type", "VARCHAR"), ("type_details", "STRING")])]
+        #[case::binary("binary", DataType::Binary, &[("type", "BLOB"), ("type_details", "BINARY")])]
+        #[case::timestamp(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            &[("type", "TIMESTAMP"), ("type_details", "TIMESTAMP")]
+        )]
+        #[case::decimal(
+            "decimal(10,2)",
+            DataType::Decimal128(10, 2),
+            &[("type", "DECIMAL"), ("type_details", "DECIMAL(10,2)"), ("type_precision", "10"), ("type_scale", "2")]
+        )]
+        #[case::array("array<int>", DataType::Utf8, &[("type", "ARRAY"), ("type_details", "ARRAY<INT>")])]
+        fn test_maps_a_glue_type_name_to_its_arrow_field_on_duckdb(
+            #[case] glue_type: &'static str,
+            #[case] data_type: DataType,
+            #[case] metadata: &[(&str, &str)],
+        ) {
+            assert_that!(
+                table_schema_field("DuckDB", Some(glue_type)),
+                eq(&field_with_metadata(data_type, metadata))
+            );
+        }
+
+        #[test]
+        fn test_maps_a_column_without_a_type_to_varchar() {
+            assert_that!(
+                table_schema_field("Athena engine version 3", None),
+                eq(&field_with_metadata(
+                    DataType::Utf8,
+                    &[("type", "VARCHAR"), ("type_details", "STRING")]
+                ))
+            );
+        }
     }
 }
