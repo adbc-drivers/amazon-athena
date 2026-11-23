@@ -248,10 +248,10 @@ impl Connection for AthenaConnection {
             .iter()
             .map(|col| {
                 let (data_type, metadata) =
-                    glue_type_to_arrow(col.r#type().unwrap_or("string"), decoding)?;
-                Ok(Field::new(col.name(), data_type, true).with_metadata(metadata))
+                    glue_type_to_arrow(col.r#type().unwrap_or("string"), decoding);
+                Field::new(col.name(), data_type, true).with_metadata(metadata)
             })
-            .collect::<Result<Vec<Field>>>()?;
+            .collect::<Vec<Field>>();
 
         Ok(Schema::new(fields))
     }

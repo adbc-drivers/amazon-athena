@@ -50,6 +50,14 @@ impl TypeName {
         }
     }
 
+    pub(crate) fn bare_name(&self) -> String {
+        if self.suffix.ends_with(']') {
+            "ARRAY".to_string()
+        } else {
+            self.base.to_uppercase()
+        }
+    }
+
     pub(crate) fn precision_and_scale(&self) -> Option<(u8, i8)> {
         let precision = self.parameters.first()?.parse().ok()?;
         let scale = match self.parameters.get(1) {

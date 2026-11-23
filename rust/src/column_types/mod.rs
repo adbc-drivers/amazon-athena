@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod column_type;
 mod glue_type_to_arrow;
 mod type_name;
 
+pub(crate) use column_type::ColumnType;
 pub(crate) use glue_type_to_arrow::glue_type_to_arrow;
 pub(crate) use type_name::TypeName;

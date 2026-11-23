@@ -17,13 +17,12 @@ use super::{
     scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::{BinaryAppender, DecimalAppender};
-use crate::column_types::TypeName;
+use crate::column_types::ColumnType;
 use crate::error::ErrorHelper;
 use crate::results::wkb_from_wkt::wkb_from_wkt;
 use adbc_core::error::Result;
 use arrow_array::types::{UInt8Type, UInt16Type, UInt32Type, UInt64Type};
 use arrow_schema::{DataType, TimeUnit};
-use aws_sdk_athena::types::ColumnInfo;
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use driverbase::error::ErrorHelper as _;
 
@@ -48,12 +47,8 @@ impl ResultDecoding for DuckDbDecoding {
         }
     }
 
-    fn engine_column_decoding(
-        &self,
-        type_name: &TypeName,
-        _column: &ColumnInfo,
-    ) -> Option<CellDecoding> {
-        Some(match type_name.base.as_str() {
+    fn engine_column_decoding(&self, column: &ColumnType) -> Option<CellDecoding> {
+        Some(match column.name.base.as_str() {
             "utinyint" => scalar_decoder::<UInt8Type>(),
             "usmallint" => scalar_decoder::<UInt16Type>(),
             "uinteger" => scalar_decoder::<UInt32Type>(),
@@ -683,7 +678,7 @@ mod tests {
     fn test_appends_a_null_cell_as_a_null_value() {
         let mut decoder = DUCKDB_DECODING
             .for_storage(ResultStorage::CustomerBucket)
-            .column_decoder(&column("INTEGER", 10, 0));
+            .column_decoder(&ColumnType::from(&column("INTEGER", 10, 0)));
 
         let appended = decoder
             .cells

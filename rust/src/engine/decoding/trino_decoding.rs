@@ -13,16 +13,15 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, Temporal, bare_type_name, clock_time,
-    date_decoder, scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder,
+    scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::BinaryAppender;
-use crate::column_types::TypeName;
+use crate::column_types::ColumnType;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::types::Float32Type;
 use arrow_schema::{DataType, TimeUnit};
-use aws_sdk_athena::types::ColumnInfo;
 use chrono::{NaiveDate, NaiveDateTime};
 use driverbase::error::ErrorHelper as _;
 
@@ -34,28 +33,24 @@ pub(in crate::engine) static TRINO_DECODING: StorageDecodings = StorageDecodings
 pub(super) struct TrinoDecoding;
 
 impl ResultDecoding for TrinoDecoding {
-    fn athena_type(&self, type_name: &TypeName, _column: &ColumnInfo) -> String {
-        match type_name.base.as_str() {
+    fn athena_type(&self, column: &ColumnType) -> String {
+        match column.name.base.as_str() {
             "binary" | "varbinary" => "VARBINARY".to_string(),
             "float" | "real" => "FLOAT".to_string(),
-            _ => bare_type_name(type_name),
+            _ => column.name.bare_name(),
         }
     }
 
-    fn type_details(&self, type_name: &TypeName, column: &ColumnInfo) -> String {
-        if type_name.base == "decimal" {
-            format!("DECIMAL({},{})", column.precision(), column.scale())
+    fn type_details(&self, column: &ColumnType) -> String {
+        if column.name.base == "decimal" {
+            format!("DECIMAL({},{})", column.precision, column.scale)
         } else {
-            self.athena_type(type_name, column)
+            self.athena_type(column)
         }
     }
 
-    fn engine_column_decoding(
-        &self,
-        type_name: &TypeName,
-        _column: &ColumnInfo,
-    ) -> Option<CellDecoding> {
-        Some(match type_name.base.as_str() {
+    fn engine_column_decoding(&self, column: &ColumnType) -> Option<CellDecoding> {
+        Some(match column.name.base.as_str() {
             "real" => scalar_decoder::<Float32Type>(),
             "date" => date_decoder(trino_date),
             "timestamp" => timestamp_decoder(TimeUnit::Millisecond, None, trino_timestamp),

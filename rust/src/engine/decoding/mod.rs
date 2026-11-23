@@ -18,7 +18,7 @@ mod trino_decoding;
 use crate::batch_reader::{
     BooleanAppender, CellDecoder, DecimalAppender, PrimitiveAppender, StringAppender,
 };
-use crate::column_types::TypeName;
+use crate::column_types::ColumnType;
 use crate::error::ErrorHelper;
 use crate::results::{
     ATHENA_TYPE, ATHENA_TYPE_DETAILS, ATHENA_TYPE_PRECISION, ATHENA_TYPE_SCALE, ResultStorage,
@@ -31,7 +31,6 @@ use arrow_array::types::{
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use arrow_schema::{DataType, TimeUnit};
-use aws_sdk_athena::types::ColumnInfo;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 use driverbase::error::ErrorHelper as _;
 pub(super) use duckdb_decoding::DUCKDB_DECODING;
@@ -41,51 +40,40 @@ use std::str::FromStr;
 pub(super) use trino_decoding::TRINO_DECODING;
 
 pub(crate) trait ResultDecoding: Sync {
-    fn engine_column_decoding(
-        &self,
-        type_name: &TypeName,
-        column: &ColumnInfo,
-    ) -> Option<CellDecoding>;
+    fn engine_column_decoding(&self, column: &ColumnType) -> Option<CellDecoding>;
 
-    fn athena_type(&self, type_name: &TypeName, _column: &ColumnInfo) -> String {
-        bare_type_name(type_name)
+    fn athena_type(&self, column: &ColumnType) -> String {
+        column.name.bare_name()
     }
 
-    fn type_details(&self, _type_name: &TypeName, column: &ColumnInfo) -> String {
-        column.r#type().to_string()
+    fn type_details(&self, column: &ColumnType) -> String {
+        column.text.clone()
     }
 
     fn result_type_name(&self, glue_base: &str) -> String {
         hive_alias(glue_base).to_string()
     }
 
-    fn column_decoder(&self, column: &ColumnInfo) -> ColumnDecoder {
-        let type_name = TypeName::parse(column.r#type());
-        let scalar = type_name.suffix.is_empty();
+    fn column_decoder(&self, column: &ColumnType) -> ColumnDecoder {
+        let scalar = column.name.suffix.is_empty();
         let cell_decoding = if scalar {
-            self.engine_column_decoding(&type_name, column)
-                .or_else(|| shared_column_decoding(&type_name, column))
+            self.engine_column_decoding(column)
+                .or_else(|| shared_column_decoding(column))
         } else {
             None
         };
         let (data_type, cells) =
             cell_decoding.unwrap_or_else(|| (DataType::Utf8, Box::new(StringAppender::new())));
         let mut metadata = HashMap::from([
-            (
-                ATHENA_TYPE.to_string(),
-                self.athena_type(&type_name, column),
-            ),
-            (
-                ATHENA_TYPE_DETAILS.to_string(),
-                self.type_details(&type_name, column),
-            ),
+            (ATHENA_TYPE.to_string(), self.athena_type(column)),
+            (ATHENA_TYPE_DETAILS.to_string(), self.type_details(column)),
         ]);
-        if scalar && type_name.base == "decimal" {
+        if scalar && column.name.base == "decimal" {
             metadata.insert(
                 ATHENA_TYPE_PRECISION.to_string(),
-                column.precision().to_string(),
+                column.precision.to_string(),
             );
-            metadata.insert(ATHENA_TYPE_SCALE.to_string(), column.scale().to_string());
+            metadata.insert(ATHENA_TYPE_SCALE.to_string(), column.scale.to_string());
         }
         ColumnDecoder {
             data_type,
@@ -133,16 +121,8 @@ pub(super) fn hive_alias(glue_base: &str) -> &str {
     }
 }
 
-pub(crate) fn bare_type_name(type_name: &TypeName) -> String {
-    if type_name.suffix.ends_with(']') {
-        "ARRAY".to_string()
-    } else {
-        type_name.base.to_uppercase()
-    }
-}
-
-fn shared_column_decoding(type_name: &TypeName, column: &ColumnInfo) -> Option<CellDecoding> {
-    Some(match type_name.base.as_str() {
+fn shared_column_decoding(column: &ColumnType) -> Option<CellDecoding> {
+    Some(match column.name.base.as_str() {
         "boolean" => (
             DataType::Boolean,
             Box::new(BooleanAppender::new(parsed_scalar::<bool>)),
@@ -153,14 +133,10 @@ fn shared_column_decoding(type_name: &TypeName, column: &ColumnInfo) -> Option<C
         "bigint" => scalar_decoder::<Int64Type>(),
         "float" => scalar_decoder::<Float32Type>(),
         "double" => scalar_decoder::<Float64Type>(),
-        "decimal" => {
-            let precision = column.precision() as u8;
-            let scale = column.scale() as i8;
-            (
-                DataType::Decimal128(precision, scale),
-                Box::new(DecimalAppender::new(precision, scale)),
-            )
-        }
+        "decimal" => (
+            DataType::Decimal128(column.precision, column.scale),
+            Box::new(DecimalAppender::new(column.precision, column.scale)),
+        ),
         _ => return None,
     })
 }
@@ -318,6 +294,7 @@ fn temporal_error(
 mod test_support {
     use super::ResultDecoding;
     use crate::batch_reader::test_support::column;
+    use crate::column_types::ColumnType;
     use adbc_core::error::Result;
     use arrow_array::cast::AsArray;
     use arrow_array::types::ArrowTimestampType;
@@ -338,7 +315,7 @@ mod test_support {
         column: &ColumnInfo,
         text: &str,
     ) -> Result<ArrayRef> {
-        let mut decoder = decoding.column_decoder(column);
+        let mut decoder = decoding.column_decoder(&ColumnType::from(column));
         decoder
             .cells
             .append(&Datum::builder().var_char_value(text).build())?;
