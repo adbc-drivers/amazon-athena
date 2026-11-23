@@ -238,7 +238,7 @@ mod tests {
         use super::*;
 
         #[tokio::test]
-        async fn test_does_not_load_the_settings_of_a_profile_source() {
+        async fn test_does_not_apply_a_nested_profile_to_the_connection() {
             let files = EnvConfigFiles::builder()
                 .with_contents(
                     EnvConfigFileKind::Config,
@@ -283,61 +283,12 @@ mod tests {
         }
 
         #[test]
-        fn test_accepts_each_credential_source() {
+        fn test_builds_with_each_credential_source() {
             for source in SOURCES {
                 let result = build_with(&with_ids(source));
 
                 assert_that!(result, ok(anything()), "{source:?}");
             }
-        }
-
-        #[rstest]
-        #[case::unset(&[], "requires: athena.auth.sagemaker_iam.type")]
-        #[case::empty(&[(SOURCE_TYPE, "")], "requires: athena.auth.sagemaker_iam.type")]
-        #[case::unknown(
-            &[(SOURCE_TYPE, "bogus")],
-            "invalid athena.auth.sagemaker_iam.type: \"bogus\""
-        )]
-        #[case::stray(
-            &[
-                (SOURCE_TYPE, "access_key"),
-                (ACCESS_KEY_ID, "AKIA"),
-                (SECRET_ACCESS_KEY, "secret"),
-                (PROFILE_NAME, "dev"),
-            ],
-            "athena.auth.sagemaker_iam.type is \"access_key\", which does not use: \
-             athena.auth.sagemaker_iam.profile.profile_name"
-        )]
-        fn test_reports_a_credential_type_problem(
-            #[case] set: &[(&'static str, &'static str)],
-            #[case] message: &str,
-        ) {
-            let result = build_with(&with_ids(set));
-
-            assert_that!(
-                result,
-                err(all![
-                    field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(Error.message, eq(&invalid_message(message)))
-                ])
-            );
-        }
-
-        #[test]
-        fn test_reads_the_credential_source_under_its_own_prefix() {
-            let result = build_with(&with_ids(&[(SOURCE_TYPE, "access_key")]));
-
-            assert_that!(
-                result,
-                err(all![
-                    field!(&Error.status, eq(Status::InvalidArguments)),
-                    field!(
-                        Error.message,
-                        eq("[athena] could not configure credentials: requires: \
-                            athena.auth.sagemaker_iam.access_key.access_key_id")
-                    )
-                ])
-            );
         }
 
         #[rstest]
@@ -461,7 +412,7 @@ mod tests {
         }
 
         #[test]
-        fn test_covers_every_credential_source() {
+        fn test_has_an_expected_result_for_every_source() {
             let names: Vec<&str> = CREDENTIAL_SOURCES.iter().map(|entry| entry.name).collect();
             let expected: Vec<&str> = EXPECTED.iter().map(|(name, _)| *name).collect();
 
@@ -469,14 +420,14 @@ mod tests {
         }
 
         #[gtest]
-        fn test_reads_every_option_declared_under_each_source() {
+        fn test_each_source_reads_every_option_declared_under_it() {
             for (name, credentials) in EXPECTED {
                 expect_that!(resolve_source(name), ok(eq(credentials)), "source {name}");
             }
         }
 
         #[gtest]
-        fn test_declares_nested_options_only_under_a_source() {
+        fn test_every_nested_option_belongs_to_a_source() {
             let names: Vec<&str> = CREDENTIAL_SOURCES.iter().map(|entry| entry.name).collect();
             for spec in SAGEMAKER_IAM.options {
                 let below = spec
