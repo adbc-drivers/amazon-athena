@@ -109,8 +109,8 @@ handling for the options shared by database, connection and statement; each
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
 | `athena.schema` | database, connection (as `CurrentSchema`) | Glue database (schema) for the query execution context; default `"default"` |
 | `athena.statement.read_batch_rows` | database, connection, statement | `GetQueryResults` API page size (clamped to 1000); default `16384` |
-| `athena.query.reuse_results` | database, connection, statement | Enable query result reuse (`"true"`/`"false"`); default `"false"` |
-| `athena.query.reuse_results.max_age_minutes` | database, connection, statement | Max age in minutes of a cached result to reuse; valid range 1–10080; default unset (AWS uses 60) |
+| `athena.statement.result_reuse_by_age.enabled` | database, connection, statement | Enable query result reuse (`"true"`/`"false"`); default `"false"` |
+| `athena.statement.result_reuse_by_age.max_age_in_minutes` | database, connection, statement | Max age in minutes of a cached result to reuse; valid range 1–10080; default unset (AWS uses 60) |
 | `athena.statement.last_result_fetcher` | statement (read only) | The fetcher the last statement used: `GetQueryResults` or `GetQueryResultStream` |
 
 ### Validation tests (`rust/validation/`)

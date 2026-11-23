@@ -35,7 +35,7 @@ def pytest_generate_tests(metafunc) -> None:
 
 
 # ---------------------------------------------------------------------------
-# athena.output_location
+# athena.statement.output_location
 # ---------------------------------------------------------------------------
 
 
@@ -442,20 +442,22 @@ def test_execute_partitions(
 
 
 # ---------------------------------------------------------------------------
-# athena.query.reuse_results / athena.query.reuse_results.max_age_minutes
+# athena.statement.result_reuse_by_age.enabled / athena.statement.result_reuse_by_age.max_age_in_minutes
 # ---------------------------------------------------------------------------
 
 
 def test_reuse_results_default(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Default value of athena.query.reuse_results should be 'false'."""
+    """Default value of athena.statement.result_reuse_by_age.enabled should be 'false'."""
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
-        assert stmt.get_option("athena.query.reuse_results") == "false"
+        assert (
+            stmt.get_option("athena.statement.result_reuse_by_age.enabled") == "false"
+        )
 
 
 @pytest.mark.parametrize(
@@ -472,8 +474,8 @@ def test_reuse_results_default(
 def test_reuse_results_roundtrip(
     db_kwargs: dict[str, typing.Any], driver_path: str, level: str, value: str
 ) -> None:
-    """athena.query.reuse_results should be settable and retrievable at all levels."""
-    option = "athena.query.reuse_results"
+    """athena.statement.result_reuse_by_age.enabled should be settable and retrievable at all levels."""
+    option = "athena.statement.result_reuse_by_age.enabled"
     if level == "database":
         params = {**db_kwargs, option: value}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
@@ -498,14 +500,14 @@ def test_reuse_results_roundtrip(
 def test_reuse_results_invalid(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Setting athena.query.reuse_results to a non-boolean value should fail."""
+    """Setting athena.statement.result_reuse_by_age.enabled to a non-boolean value should fail."""
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
     ):
-        stmt.set_options(**{"athena.query.reuse_results": "yes"})
+        stmt.set_options(**{"athena.statement.result_reuse_by_age.enabled": "yes"})
 
 
 @pytest.mark.parametrize(
@@ -521,8 +523,8 @@ def test_reuse_results_invalid(
 def test_reuse_results_max_age_roundtrip(
     db_kwargs: dict[str, typing.Any], driver_path: str, level: str, value: str
 ) -> None:
-    """athena.query.reuse_results.max_age_minutes should be settable at all levels."""
-    option = "athena.query.reuse_results.max_age_minutes"
+    """athena.statement.result_reuse_by_age.max_age_in_minutes should be settable at all levels."""
+    option = "athena.statement.result_reuse_by_age.max_age_in_minutes"
     if level == "database":
         params = {**db_kwargs, option: value}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
@@ -559,7 +561,7 @@ def test_reuse_results_max_age_unset(
             )
         ),
     ):
-        stmt.get_option("athena.query.reuse_results.max_age_minutes")
+        stmt.get_option("athena.statement.result_reuse_by_age.max_age_in_minutes")
 
 
 @pytest.mark.parametrize("value", ["0", "10081", "-1", "not_a_number"])
@@ -573,7 +575,9 @@ def test_reuse_results_max_age_invalid(
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
     ):
-        stmt.set_options(**{"athena.query.reuse_results.max_age_minutes": value})
+        stmt.set_options(
+            **{"athena.statement.result_reuse_by_age.max_age_in_minutes": value}
+        )
 
 
 @pytest.fixture(scope="module")
@@ -602,10 +606,10 @@ def test_reuse_results_same_location(
     conn: adbc_driver_manager.dbapi.Connection,
     partitions_table: str,
 ) -> None:
-    """Running the same query twice with reuse_results=true should return the same S3 location."""
+    """Running the same query twice with result reuse enabled should return the same S3 location."""
     opts = {
         "athena.statement.result_fetcher": "GetQueryResults",
-        "athena.query.reuse_results": "true",
+        "athena.statement.result_reuse_by_age.enabled": "true",
     }
     query = f'SELECT * FROM "{partitions_table}"'
 

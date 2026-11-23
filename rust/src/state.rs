@@ -177,15 +177,15 @@ impl ConnectionConfiguration {
                 })?;
                 Ok(true)
             }
-            "athena.query.reuse_results" => {
+            "athena.statement.result_reuse_by_age.enabled" => {
                 self.reuse_results = ErrorHelper::option_as_bool(&key, value)?;
                 Ok(true)
             }
-            "athena.query.reuse_results.max_age_minutes" => {
+            "athena.statement.result_reuse_by_age.max_age_in_minutes" => {
                 let n = ErrorHelper::option_as_int(&key, value)?;
                 if !(1..=10080).contains(&n) {
                     return Err(ErrorHelper::invalid_argument()
-                        .context("set athena.query.reuse_results.max_age_minutes")
+                        .context("set athena.statement.result_reuse_by_age.max_age_in_minutes")
                         .message("value must be between 1 and 10080 (inclusive)")
                         .to_adbc());
                 }
@@ -210,8 +210,10 @@ impl ConnectionConfiguration {
             "athena.schema" => Some(Ok(self.schema.clone())),
             "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
             "athena.aws.region" => self.aws_region.clone().map(Ok),
-            "athena.query.reuse_results" => Some(Ok(self.reuse_results.to_string())),
-            "athena.query.reuse_results.max_age_minutes" => self
+            "athena.statement.result_reuse_by_age.enabled" => {
+                Some(Ok(self.reuse_results.to_string()))
+            }
+            "athena.statement.result_reuse_by_age.max_age_in_minutes" => self
                 .reuse_results_max_age_minutes
                 .map(|v| Ok(v.to_string())),
             _ => None,
