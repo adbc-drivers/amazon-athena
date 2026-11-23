@@ -23,10 +23,6 @@ pub(crate) trait AuthStage<In> {
 
     fn run(&self, input: In) -> Result<Self::Out>;
 
-    // `then` and `AuthStageChain` have no production caller: no auth type
-    // chains its stages with `then`. Once one does, these `expect`s stop
-    // compiling clean, so they are removed then.
-    #[cfg_attr(not(test), expect(dead_code))]
     fn then<B: AuthStage<Self::Out>>(self, next: B) -> AuthStageChain<Self, B>
     where
         Self: Sized,
@@ -38,7 +34,6 @@ pub(crate) trait AuthStage<In> {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct AuthStageChain<A, B> {
     first: A,
     second: B,
@@ -53,6 +48,14 @@ where
 
     fn run(&self, input: In) -> Result<B::Out> {
         self.second.run(self.first.run(input)?)
+    }
+}
+
+impl<In, Out> AuthStage<In> for Box<dyn AuthStage<In, Out = Out>> {
+    type Out = Out;
+
+    fn run(&self, input: In) -> Result<Out> {
+        (**self).run(input)
     }
 }
 
@@ -110,6 +113,15 @@ mod tests {
         let pipeline = Seed("a").then(inner).then(Append("d"));
 
         assert_that!(pipeline.run(()), ok(eq("abcd")));
+    }
+
+    #[test]
+    fn test_chains_a_boxed_stage() {
+        let first: Box<dyn AuthStage<(), Out = String>> = Box::new(Seed("a"));
+
+        let pipeline = first.then(Append("b"));
+
+        assert_that!(pipeline.run(()), ok(eq("ab")));
     }
 
     #[test]

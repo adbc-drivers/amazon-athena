@@ -14,7 +14,7 @@
 
 use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, invalid, required, unchanged_base};
-use crate::auth::select::{Entry, select};
+use crate::auth::select::{StageEntry, select_stage};
 use crate::auth::stages::datazone_vending::DataZoneVending;
 use crate::auth::stages::default_chain::DefaultChain;
 use crate::auth::stages::profile_chain::ProfileChain;
@@ -39,10 +39,10 @@ pub(in crate::auth) const SESSION_TOKEN: &str =
 pub(in crate::auth) const PROFILE_NAME: &str = "athena.auth.sagemaker_iam.profile.profile_name";
 
 /// The credential sources `athena.auth.sagemaker_iam.type` can select.
-static CREDENTIAL_SOURCES: &[Entry<SharedCredentialsProvider>] = &[
-    Entry::of::<DefaultChain>(),
-    Entry::of::<StaticKeys>(),
-    Entry::of::<ProfileChain>(),
+static CREDENTIAL_SOURCES: &[StageEntry<SharedCredentialsProvider>] = &[
+    StageEntry::of::<DefaultChain>(),
+    StageEntry::of::<StaticKeys>(),
+    StageEntry::of::<ProfileChain>(),
 ];
 
 pub(in crate::auth) static SAGEMAKER_IAM: AuthType = AuthType {
@@ -125,8 +125,9 @@ fn data_zone_vending<'a>(inputs: &AuthInputs<'a>) -> Result<DataZoneVending<'a>>
 }
 
 fn build_sagemaker_iam(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
-    let source = select(PREFIX, CREDENTIAL_SOURCES, &inputs)?;
-    data_zone_vending(&inputs)?.run(source)
+    select_stage(PREFIX, CREDENTIAL_SOURCES, &inputs)?
+        .then(data_zone_vending(&inputs)?)
+        .run(())
 }
 
 #[cfg(test)]
@@ -414,15 +415,17 @@ mod tests {
                 profile_files: &files,
                 work_group: "primary",
             };
-            select(PREFIX, CREDENTIAL_SOURCES, &inputs).map(|provider| {
-                let credentials = resolve(provider);
-                format!(
-                    "{} {} {:?}",
-                    credentials.access_key_id(),
-                    credentials.secret_access_key(),
-                    credentials.session_token()
-                )
-            })
+            select_stage(PREFIX, CREDENTIAL_SOURCES, &inputs)
+                .and_then(|stage| stage.run(()))
+                .map(|provider| {
+                    let credentials = resolve(provider);
+                    format!(
+                        "{} {} {:?}",
+                        credentials.access_key_id(),
+                        credentials.secret_access_key(),
+                        credentials.session_token()
+                    )
+                })
         }
 
         #[test]
