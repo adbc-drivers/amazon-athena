@@ -18,6 +18,7 @@ mod trino_decoding;
 use crate::batch_reader::{
     BooleanAppender, CellDecoder, DecimalAppender, PrimitiveAppender, StringAppender,
 };
+use crate::column_types::TypeName;
 use crate::error::ErrorHelper;
 use crate::results::ResultStorage;
 use adbc_core::error::Result;
@@ -40,33 +41,40 @@ pub(super) use trino_decoding::TRINO_DECODING;
 pub(crate) trait ResultDecoding: Sync {
     fn engine_column_decoding(
         &self,
-        base_type_name: &str,
+        type_name: &TypeName,
         column: &ColumnInfo,
     ) -> Option<CellDecoding>;
 
-    fn base_type_name(&self, column: &ColumnInfo) -> String {
-        column.r#type().to_string()
+    fn athena_type(&self, type_name: &TypeName, _column: &ColumnInfo) -> String {
+        bare_type_name(type_name)
     }
 
-    fn athena_type(&self, column: &ColumnInfo) -> String {
-        self.base_type_name(column).to_uppercase()
-    }
-
-    fn type_details(&self, column: &ColumnInfo) -> String {
+    fn type_details(&self, _type_name: &TypeName, column: &ColumnInfo) -> String {
         column.r#type().to_string()
     }
 
     fn column_decoder(&self, column: &ColumnInfo) -> ColumnDecoder {
-        let base_type_name = self.base_type_name(column);
-        let (data_type, cells) = self
-            .engine_column_decoding(&base_type_name, column)
-            .or_else(|| shared_column_decoding(&base_type_name, column))
-            .unwrap_or_else(|| (DataType::Utf8, Box::new(StringAppender::new())));
+        let type_name = TypeName::parse(column.r#type());
+        let scalar = type_name.suffix.is_empty();
+        let cell_decoding = if scalar {
+            self.engine_column_decoding(&type_name, column)
+                .or_else(|| shared_column_decoding(&type_name, column))
+        } else {
+            None
+        };
+        let (data_type, cells) =
+            cell_decoding.unwrap_or_else(|| (DataType::Utf8, Box::new(StringAppender::new())));
         let mut metadata = HashMap::from([
-            ("ATHENA:type".to_string(), self.athena_type(column)),
-            ("ATHENA:type_details".to_string(), self.type_details(column)),
+            (
+                "ATHENA:type".to_string(),
+                self.athena_type(&type_name, column),
+            ),
+            (
+                "ATHENA:type_details".to_string(),
+                self.type_details(&type_name, column),
+            ),
         ]);
-        if base_type_name == "decimal" {
+        if scalar && type_name.base == "decimal" {
             metadata.insert(
                 "ATHENA:type_precision".to_string(),
                 column.precision().to_string(),
@@ -109,8 +117,16 @@ pub(crate) enum Temporal<T> {
     NegativeInfinity,
 }
 
-fn shared_column_decoding(base_type_name: &str, column: &ColumnInfo) -> Option<CellDecoding> {
-    Some(match base_type_name {
+pub(super) fn bare_type_name(type_name: &TypeName) -> String {
+    if type_name.suffix.ends_with(']') {
+        "ARRAY".to_string()
+    } else {
+        type_name.base.to_uppercase()
+    }
+}
+
+fn shared_column_decoding(type_name: &TypeName, column: &ColumnInfo) -> Option<CellDecoding> {
+    Some(match type_name.base.as_str() {
         "boolean" => (
             DataType::Boolean,
             Box::new(BooleanAppender::new(parsed_scalar::<bool>)),

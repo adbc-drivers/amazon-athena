@@ -25,6 +25,7 @@
 | `connection.rs` | `AthenaConnection` — implements `adbc_core::Connection` |
 | `statement.rs` | `AthenaStatement` — implements `adbc_core::Statement` |
 | `state.rs` | `AthenaState` — shared state cloned from connection into each statement |
+| `column_types/` | `TypeName`, the column type name parser; `glue_type_to_arrow`, the Glue column type mapping behind `get_table_schema` |
 | `batch_reader.rs` | `AthenaBatchReader`, the `GetQueryResults` text reader, the `CellDecoder` appenders it is given (`PrimitiveAppender<T>` and the boolean, string, binary and decimal ones), and `SingleBatchReader` |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `auth/` | Auth type registry, `AuthOptions` (the auth option values), one module per auth type, and the stages they chain; see [auth.md](auth.md) |
@@ -203,7 +204,7 @@ Results are stored as a CSV file in S3 and then paged back through the `GetQuery
 
 **Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration.
 
-Each column is decoded by the engine's `ResultDecoding` (`engine/decoding/`), selected with `state.engine.result_decoding(storage)`. It maps the `ColumnInfo` type to an Arrow type, writes the field metadata the stream fetcher writes (`ATHENA:type` with the bare type name, `ATHENA:type_details` with the full spelling, and `ATHENA:type_precision` and `ATHENA:type_scale` for decimals) and supplies the cell decoder. The reader never names an engine.
+Each column is decoded by the engine's `ResultDecoding` (`engine/decoding/`), selected with `state.engine.result_decoding(storage)`. It reads the `ColumnInfo` type name through `TypeName` (`column_types/`), maps its base to an Arrow type, writes the field metadata the stream fetcher writes (`ATHENA:type` with the bare type name, `ATHENA:type_details` with the full spelling, and `ATHENA:type_precision` and `ATHENA:type_scale` for decimals) and supplies the cell decoder. A name with text after its parameters, such as the `[]` list suffix, decodes as a string. The reader never names an engine.
 
 Engine version 3 keeps the Trino mapping above with the canonical names `VARBINARY` and `FLOAT`. DuckDB writes the service's spelling in `ATHENA:type_details` (`DECIMAL(18,3)`, `INTEGER[]`) and the bare name in `ATHENA:type` (`DECIMAL`, `ARRAY`), as the stream does, and decodes:
 
@@ -301,7 +302,7 @@ Using double-quotes in DDL or backticks in DML results in a `MALFORMED_QUERY` er
 
 ### Athena → Arrow Type Mapping
 
-Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. `ColumnInfo` in `GetQueryResults` returns Trino type names (e.g. `integer`, `varchar`, `timestamp with time zone`), while the `GetTableMetadata` API returns Hive/Glue type names (e.g. `int`, `string`, `varchar(10)`, `decimal(10,2)`, `array<int>`). For primitive types, `get_table_schema` maps the Hive names back to the same canonical `ATHENA:type` metadata used by the query path (see `glue_type_to_arrow` in `connection.rs`). Complex types (`array<...>`, `map<...>`, `struct<...>`) retain the raw Glue spelling (uppercased), which differs from the query path's Trino spelling (`ARRAY`, `MAP`, `ROW`); no schema tests currently exercise complex types.
+Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. `ColumnInfo` in `GetQueryResults` returns Trino type names (e.g. `integer`, `varchar`, `timestamp with time zone`), while the `GetTableMetadata` API returns Hive/Glue type names (e.g. `int`, `string`, `varchar(10)`, `decimal(10,2)`, `array<int>`). For primitive types, `get_table_schema` maps the Hive names back to the same canonical `ATHENA:type` metadata the engine version 3 query path uses; `glue_type_to_arrow` in `column_types/` reads the name through `TypeName`. Complex types (`array<...>`, `map<...>`, `struct<...>`) retain the raw Glue spelling (uppercased), which differs from the query path's Trino spelling (`ARRAY`, `MAP`, `ROW`).
 
 | Athena Type | Arrow Type | Notes |
 |---|---|---|

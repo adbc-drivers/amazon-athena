@@ -17,6 +17,7 @@ use super::{
     scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::{BinaryAppender, DecimalAppender};
+use crate::column_types::TypeName;
 use crate::error::ErrorHelper;
 use crate::results::wkb_from_wkt::wkb_from_wkt;
 use adbc_core::error::Result;
@@ -40,25 +41,12 @@ pub(super) struct DuckDbDecoding {
 }
 
 impl ResultDecoding for DuckDbDecoding {
-    fn base_type_name(&self, column: &ColumnInfo) -> String {
-        duckdb_base_type_name(column.r#type())
-    }
-
-    fn athena_type(&self, column: &ColumnInfo) -> String {
-        let base_type_name = self.base_type_name(column);
-        if base_type_name.ends_with(']') {
-            "ARRAY".to_string()
-        } else {
-            base_type_name.to_uppercase()
-        }
-    }
-
     fn engine_column_decoding(
         &self,
-        base_type_name: &str,
+        type_name: &TypeName,
         _column: &ColumnInfo,
     ) -> Option<CellDecoding> {
-        Some(match base_type_name {
+        Some(match type_name.base.as_str() {
             "utinyint" => scalar_decoder::<UInt8Type>(),
             "usmallint" => scalar_decoder::<UInt16Type>(),
             "uinteger" => scalar_decoder::<UInt32Type>(),
@@ -87,18 +75,6 @@ impl ResultDecoding for DuckDbDecoding {
             ),
             _ => return None,
         })
-    }
-}
-
-fn duckdb_base_type_name(type_name: &str) -> String {
-    let lower = type_name.to_ascii_lowercase();
-    if lower.ends_with(']') {
-        lower
-    } else {
-        lower
-            .split_once('(')
-            .map_or(lower.as_str(), |(base, _)| base)
-            .to_string()
     }
 }
 

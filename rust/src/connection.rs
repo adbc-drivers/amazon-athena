@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::column_types::glue_type_to_arrow;
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
 use crate::results::ResultStorage;
@@ -21,79 +22,12 @@ use adbc_core::error::{Error, Result};
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
 use adbc_core::{Connection, Optionable};
 use arrow_array::{RecordBatch, RecordBatchReader, StringArray};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{Field, Schema};
 use driverbase::error::ErrorHelper as _;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-
-/// Map a Glue/Hive column type name (as returned by `GetTableMetadata`) to an
-/// Arrow [`DataType`] and the canonical `ATHENA:type` metadata string.
-///
-/// `GetTableMetadata` reports Hive-style type names (e.g. `int`, `string`,
-/// `varchar(10)`, `decimal(10,2)`), which differ from the Trino-style names the
-/// query path receives via `ColumnInfo` (e.g. `integer`, `varchar`). For
-/// primitive types the canonical name returned here matches the query path's
-/// `ATHENA:type` metadata, so a table's schema is reported consistently
-/// regardless of how it is fetched. Complex/unrecognized types fall back to the
-/// uppercased raw Glue name (e.g. `array<int>` → `ARRAY<INT>`), which retains
-/// the Hive spelling and may differ from the query path's Trino spelling (e.g.
-/// `ARRAY`).
-fn glue_type_to_arrow(raw: &str) -> (DataType, String) {
-    let lower = raw.trim().to_ascii_lowercase();
-    // The base type name precedes any parameters, e.g. `decimal` in
-    // `decimal(10,2)` or `array` in `array<int>`.
-    let base = lower
-        .split(['(', '<'])
-        .next()
-        .unwrap_or(lower.as_str())
-        .trim();
-    match base {
-        "boolean" => (DataType::Boolean, "BOOLEAN".to_string()),
-        "tinyint" => (DataType::Int8, "TINYINT".to_string()),
-        "smallint" => (DataType::Int16, "SMALLINT".to_string()),
-        "int" | "integer" => (DataType::Int32, "INTEGER".to_string()),
-        "bigint" => (DataType::Int64, "BIGINT".to_string()),
-        "float" | "real" => (DataType::Float32, "FLOAT".to_string()),
-        "double" => (DataType::Float64, "DOUBLE".to_string()),
-        "date" => (DataType::Date32, "DATE".to_string()),
-        "timestamp" => (
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            "TIMESTAMP".to_string(),
-        ),
-        "char" => (DataType::Utf8, "CHAR".to_string()),
-        // Hive `string` and `varchar` both surface as VARCHAR in the query path.
-        "varchar" | "string" => (DataType::Utf8, "VARCHAR".to_string()),
-        "binary" | "varbinary" => (DataType::Binary, "VARBINARY".to_string()),
-        "decimal" => {
-            let (precision, scale) = parse_decimal_params(lower.as_str()).unwrap_or((38, 0));
-            (
-                DataType::Decimal128(precision, scale),
-                format!("DECIMAL({precision},{scale})"),
-            )
-        }
-        // Complex and otherwise-unhandled types are surfaced as Utf8, matching
-        // the query (`GetQueryResults`) path, which serializes them as JSON
-        // strings. The type name retains the raw Glue spelling (uppercased).
-        _ => (DataType::Utf8, raw.trim().to_ascii_uppercase()),
-    }
-}
-
-/// Parse the precision and scale out of a Hive `decimal(p,s)` type string.
-fn parse_decimal_params(lower: &str) -> Option<(u8, i8)> {
-    let start = lower.find('(')?;
-    let end = lower.find(')')?;
-    let inner = lower.get(start + 1..end)?;
-    let mut parts = inner.split(',');
-    let precision = parts.next()?.trim().parse::<u8>().ok()?;
-    // Hive/Glue allows `decimal(p)` with an implicit scale of 0.
-    let scale = match parts.next() {
-        Some(s) => s.trim().parse::<i8>().ok()?,
-        None => 0,
-    };
-    Some((precision, scale))
-}
 
 pub struct AthenaConnection {
     state: AthenaState,
@@ -550,6 +484,11 @@ mod tests {
         #[case::struct_with_decimal(
             "struct<a:decimal(10,2)>",
             field_with_athena_type(DataType::Utf8, "STRUCT<A:DECIMAL(10,2)>")
+        )]
+        #[case::list_suffix("int[]", field_with_athena_type(DataType::Utf8, "INT[]"))]
+        #[case::list_suffix_after_parameters(
+            "decimal(10,2)[]",
+            field_with_athena_type(DataType::Utf8, "DECIMAL(10,2)[]")
         )]
         fn test_maps_a_glue_type_name_to_its_arrow_field_on_engine_version_3(
             #[case] glue_type: &'static str,

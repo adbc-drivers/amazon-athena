@@ -633,6 +633,13 @@ mod tests {
             0,
             &[("type", "STRUCT"), ("type_details", "STRUCT(a INTEGER, b VARCHAR)")]
         )]
+        #[case::duckdb_decimal_list(
+            "DuckDB",
+            "DECIMAL(18,3)[]",
+            18,
+            3,
+            &[("type", "ARRAY"), ("type_details", "DECIMAL(18,3)[]")]
+        )]
         fn test_records_the_stream_field_metadata_for_each_column(
             #[case] engine: &str,
             #[case] type_name: &str,

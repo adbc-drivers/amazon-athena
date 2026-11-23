@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder,
-    scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, bare_type_name, clock_time,
+    date_decoder, scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::BinaryAppender;
+use crate::column_types::TypeName;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
 use arrow_array::types::Float32Type;
@@ -33,28 +34,28 @@ pub(in crate::engine) static TRINO_DECODING: StorageDecodings = StorageDecodings
 pub(super) struct TrinoDecoding;
 
 impl ResultDecoding for TrinoDecoding {
-    fn athena_type(&self, column: &ColumnInfo) -> String {
-        match column.r#type() {
+    fn athena_type(&self, type_name: &TypeName, _column: &ColumnInfo) -> String {
+        match type_name.base.as_str() {
             "binary" | "varbinary" => "VARBINARY".to_string(),
             "float" | "real" => "FLOAT".to_string(),
-            other => other.to_uppercase(),
+            _ => bare_type_name(type_name),
         }
     }
 
-    fn type_details(&self, column: &ColumnInfo) -> String {
-        if column.r#type() == "decimal" {
+    fn type_details(&self, type_name: &TypeName, column: &ColumnInfo) -> String {
+        if type_name.base == "decimal" {
             format!("DECIMAL({},{})", column.precision(), column.scale())
         } else {
-            self.athena_type(column)
+            self.athena_type(type_name, column)
         }
     }
 
     fn engine_column_decoding(
         &self,
-        base_type_name: &str,
+        type_name: &TypeName,
         _column: &ColumnInfo,
     ) -> Option<CellDecoding> {
-        Some(match base_type_name {
+        Some(match type_name.base.as_str() {
             "real" => scalar_decoder::<Float32Type>(),
             "date" => date_decoder(trino_date),
             "timestamp" => timestamp_decoder(TimeUnit::Millisecond, None, trino_timestamp),
@@ -152,6 +153,7 @@ mod tests {
     #[case::row("row", "{a=1, b=x}")]
     #[case::json("json", r#"{"j":[1,null]}"#)]
     #[case::interval("interval day to second", "1 02:00:00.000")]
+    #[case::words_after_parameters("timestamp(3) with time zone", "2024-01-02 03:04:05.123 UTC")]
     fn test_passes_text_of_types_without_an_arrow_mapping_through_as_utf8(
         #[case] type_name: &str,
         #[case] text: &str,
