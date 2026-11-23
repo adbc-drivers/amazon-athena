@@ -249,7 +249,8 @@ project has several Athena connections, the one whose work group equals
   AWS SDK default credential chain), `access_key` (the keys in
   `athena.auth.sagemaker_iam.access_key.*`) or `profile` (the shared-config
   profile in `athena.auth.sagemaker_iam.profile.profile_name`).
-  Case-insensitive. Setting an option under another source's
+  Case-insensitive; there is no default, and any other value fails the
+  connection. Setting an option under another source's
   `athena.auth.sagemaker_iam.<type>.` fails the connection.
 
 ``athena.auth.sagemaker_iam.access_key.access_key_id``

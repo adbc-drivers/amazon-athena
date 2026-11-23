@@ -72,45 +72,33 @@ fn build<S: Selectable>(o: &Scoped<'_>, i: &AuthInputs<'_>) -> Result<S::Out> {
     S::from_options(o, i)?.run(())
 }
 
-/// The entry `{prefix}.type` names, ignoring ASCII case; an unset or empty
-/// `{prefix}.type` names none. Options set under another entry's
-/// `{prefix}.{name}.` are rejected.
+/// The entry `{prefix}.type` names, ignoring ASCII case. Options set under
+/// another entry's `{prefix}.{name}.` are rejected.
 fn pick<'r, Out>(
     prefix: &str,
     registry: &'r [Entry<Out>],
     options: &AuthOptions,
 ) -> Result<&'r Entry<Out>> {
     let type_key = format!("{prefix}.type");
-    let value = options.get(&type_key).unwrap_or_default();
-    let picked = registry
+    let Some(value) = options.get(&type_key).filter(|value| !value.is_empty()) else {
+        return Err(invalid(format!("requires: {type_key}")));
+    };
+    let Some(picked) = registry
         .iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(value))
-        .ok_or_else(|| {
-            let mut names: Vec<String> = registry
-                .iter()
-                .map(|entry| format!("{:?}", entry.name))
-                .collect();
-            names.sort();
-            invalid(format!("{type_key} must be one of: {}", names.join(", ")))
-        })?;
-
-    let mut unused: Vec<&str> = registry
-        .iter()
-        .filter(|entry| entry.name != picked.name)
-        .flat_map(|entry| {
-            let sibling = format!("{prefix}.{}.", entry.name);
-            options.keys().filter(move |key| key.starts_with(&sibling))
-        })
-        .collect();
-    if unused.is_empty() {
-        return Ok(picked);
+    else {
+        return Err(invalid(format!("invalid {type_key}: {value:?}")));
+    };
+    for entry in registry.iter().filter(|entry| entry.name != picked.name) {
+        let sibling = format!("{prefix}.{}.", entry.name);
+        if let Some(key) = options.keys().find(|key| key.starts_with(&sibling)) {
+            return Err(invalid(format!(
+                "{type_key} is {:?}, which does not use: {key}",
+                picked.name
+            )));
+        }
     }
-    unused.sort_unstable();
-    Err(invalid(format!(
-        "{type_key} is {:?}, which does not use: {}",
-        picked.name,
-        unused.join(", ")
-    )))
+    Ok(picked)
 }
 
 /// Builds and runs the entry [`pick`] selects, reading its options under
@@ -211,10 +199,9 @@ mod tests {
         }
 
         #[rstest]
-        #[case::unknown(&[("athena.auth.x.type", "omega")])]
         #[case::unset(&[("athena.auth.x.zeta.value", "z")])]
         #[case::empty(&[("athena.auth.x.type", ""), ("athena.auth.x.zeta.value", "z")])]
-        fn test_rejects_a_type_that_names_no_entry(#[case] set: &[(&str, &str)]) {
+        fn test_requires_a_type(#[case] set: &[(&str, &str)]) {
             let result = picked(set);
 
             assert_that!(
@@ -223,9 +210,23 @@ mod tests {
                     field!(&Error.status, eq(Status::InvalidArguments)),
                     field!(
                         Error.message,
-                        eq(&invalid_message(
-                            "athena.auth.x.type must be one of: \"alpha\", \"zeta\""
-                        ))
+                        eq(&invalid_message("requires: athena.auth.x.type"))
+                    )
+                ])
+            );
+        }
+
+        #[test]
+        fn test_rejects_an_unknown_type() {
+            let result = picked(&[("athena.auth.x.type", "omega")]);
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        eq(&invalid_message("invalid athena.auth.x.type: \"omega\""))
                     )
                 ])
             );
@@ -249,7 +250,7 @@ mod tests {
                         Error.message,
                         eq(&invalid_message(
                             "athena.auth.x.type is \"zeta\", which does not use: \
-                             athena.auth.x.alpha.other, athena.auth.x.alpha.value"
+                             athena.auth.x.alpha.other"
                         ))
                     )
                 ])

@@ -155,7 +155,7 @@ fields; `access_key` and `profile` build theirs under `athena.auth.access_key`
 and `athena.auth.profile`. An auth type with a `type` option declares the
 stages it supports as a private list of `Entry::of::<S>()`, such as
 `sagemaker_iam`'s `CREDENTIAL_SOURCES`. `select(prefix, registry, inputs)` builds and runs the
-entry `{prefix}.type` names (an unset or empty value names none), reading
+entry `{prefix}.type` names (required; there is no default), reading
 its options under `{prefix}.{name}`, and rejects options set under another
 entry's `{prefix}.{name}.`. A stage that is not selectable, such as
 `DataZoneVending`, is built by its auth type from the full option keys. The
