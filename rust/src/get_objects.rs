@@ -2501,6 +2501,30 @@ mod tests {
             }
 
             #[test]
+            fn test_fails_instead_of_listing_when_the_lookup_is_denied() {
+                let lookup = mock!(Client::get_table_metadata).then_error(|| {
+                    GetTableMetadataError::generic(error_meta(
+                        "AccessDeniedException",
+                        "You are not authorized to perform: athena:GetTableMetadata on the resource.",
+                    ))
+                });
+                let listing = list_tables(vec![table("orders", None, &[])]);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+
+                let result =
+                    get_objects.get_tables("AwsDataCatalog", "default", Some("orders"), None);
+
+                assert_that!(
+                    result.map_err(|e| e.to_adbc()),
+                    err(all![
+                        field!(&Error.status, eq(Status::Unauthorized)),
+                        field!(Error.message, contains_substring("get table metadata")),
+                    ])
+                );
+                assert_that!(listing.num_calls(), eq(0));
+            }
+
+            #[test]
             fn test_filters_the_table_by_type() {
                 let rule = get_table(table("v", Some("VIRTUAL_VIEW"), &[]));
                 let (_rt, get_objects) = offline_get_objects(&[&rule]);

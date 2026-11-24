@@ -373,6 +373,12 @@ Athena's 256-character limit, are not pushed down (the latter with a warning). B
 connection's workgroup. A database that returns `MetadataException` is skipped
 with a warning rather than failing the whole call.
 
+Unlike the catalog and database lookups, a denied `GetTableMetadata` lookup
+fails the call instead of falling back to listing. `ListTableMetadata` returns
+the same metadata, columns included, but `get_table_schema` can only use
+`GetTableMetadata`, so `athena:GetTableMetadata` is a required permission and a
+fallback would only hide its absence until the first `get_table_schema`.
+
 Catalogs are listed the same way as in the Athena JDBC driver: Athena's
 `ListDataCatalogs` returns catalogs registered in Athena, such as federated
 query catalogs, and Glue's `GetCatalogs` (recursive) returns catalogs only Glue
