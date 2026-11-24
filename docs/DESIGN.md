@@ -106,7 +106,7 @@ handling for the options shared by database, connection and statement; each
 | `athena.auth.access_key.session_token` | database only | Session token (optional, `"access_key"`) |
 | `athena.auth.sagemaker_iam.domain_id` | database only | DataZone domain ID (required for `"sagemaker_iam"`) |
 | `athena.auth.sagemaker_iam.project_id` | database only | DataZone project ID (required for `"sagemaker_iam"`) |
-| `athena.auth.sagemaker_iam.domain_region` | database only | Domain region (optional, `"sagemaker_iam"`); default the Athena region |
+| `athena.auth.sagemaker_iam.domain_region` | database only | Domain region (optional, `"sagemaker_iam"`); defaults to the Athena region |
 | `athena.auth.sagemaker_iam.endpoint` | database only | DataZone endpoint, an `https` URL (optional, `"sagemaker_iam"`) |
 | `athena.auth.sagemaker_iam.type` | database only | Signing source for DataZone: `"iam"`, `"access_key"` or `"profile"` (required for `"sagemaker_iam"`; no default); case-insensitive |
 | `athena.auth.sagemaker_iam.access_key.access_key_id` | database only | Access key (required for type `"access_key"`) |
