@@ -16,6 +16,7 @@ use crate::error::ErrorHelper;
 use aws_sdk_athena::Client;
 use aws_sdk_athena::error::ProvideErrorMetadata;
 use aws_sdk_athena::operation::get_data_catalog::GetDataCatalogError;
+use aws_sdk_athena::operation::get_database::GetDatabaseError;
 use aws_sdk_athena::operation::get_table_metadata::GetTableMetadataError;
 use aws_sdk_athena::operation::list_databases::ListDatabasesError;
 use aws_sdk_athena::operation::list_table_metadata::ListTableMetadataError;
@@ -60,11 +61,11 @@ impl AthenaGetObjects {
     }
 }
 
-/// The outcome of looking up a single catalog by name.
-enum CatalogLookup {
+/// The outcome of looking up a single catalog or database by name.
+enum Lookup {
     Found(String),
     NotFound,
-    /// The lookup was not allowed, so the catalogs have to be listed instead.
+    /// The lookup was not allowed, so the names have to be listed instead.
     Denied,
 }
 
@@ -215,6 +216,11 @@ fn is_catalog_not_found(err: &impl ProvideErrorMetadata) -> bool {
     err.message().is_some_and(|m| m.contains("was not found"))
 }
 
+fn is_database_not_found(err: &impl ProvideErrorMetadata) -> bool {
+    err.message()
+        .is_some_and(|m| m.contains("EntityNotFoundException"))
+}
+
 fn is_table_not_found(err: &impl ProvideErrorMetadata) -> bool {
     err.message()
         .is_some_and(|m| m.contains("Entity Not Found") || m.contains("No such table"))
@@ -277,9 +283,9 @@ impl AthenaGetObjects {
                 return Ok(vec![]);
             }
             return match self.rt_handle.block_on(self.find_catalog(&name))? {
-                CatalogLookup::Found(name) => Ok(vec![name]),
-                CatalogLookup::NotFound => Ok(vec![]),
-                CatalogLookup::Denied => self.rt_handle.block_on(self.find_listed_catalog(name)),
+                Lookup::Found(name) => Ok(vec![name]),
+                Lookup::NotFound => Ok(vec![]),
+                Lookup::Denied => self.rt_handle.block_on(self.find_listed_catalog(name)),
             };
         }
         let filter = filter.map(CatalogFilter::new).transpose()?;
@@ -301,9 +307,9 @@ impl AthenaGetObjects {
     async fn find_catalog(
         &self,
         name: &str,
-    ) -> Result<CatalogLookup, driverbase::error::Error<ErrorHelper>> {
+    ) -> Result<Lookup, driverbase::error::Error<ErrorHelper>> {
         if name.eq_ignore_ascii_case(DEFAULT_CATALOG) {
-            return Ok(CatalogLookup::Found(DEFAULT_CATALOG.to_string()));
+            return Ok(Lookup::Found(DEFAULT_CATALOG.to_string()));
         }
         let athena_lookup = self
             .client
@@ -313,7 +319,7 @@ impl AthenaGetObjects {
             .send()
             .await
             .map(|output| {
-                Some(CatalogLookup::Found(
+                Some(Lookup::Found(
                     output
                         .data_catalog
                         .map_or_else(|| name.to_string(), |catalog| catalog.name),
@@ -331,7 +337,7 @@ impl AthenaGetObjects {
                         "could not look up Athena catalog, listing catalogs instead: {}",
                         err.message().unwrap_or_default()
                     );
-                    Ok(Some(CatalogLookup::Denied))
+                    Ok(Some(Lookup::Denied))
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get data catalog")),
             })?;
@@ -344,7 +350,7 @@ impl AthenaGetObjects {
             .send()
             .await
             .map(|output| {
-                CatalogLookup::Found(
+                Lookup::Found(
                     output
                         .catalog()
                         .and_then(|catalog| catalog.catalog_id())
@@ -352,13 +358,13 @@ impl AthenaGetObjects {
                 )
             })
             .or_else(|e| match e.as_service_error() {
-                Some(GetCatalogError::EntityNotFoundException(_)) => Ok(CatalogLookup::NotFound),
+                Some(GetCatalogError::EntityNotFoundException(_)) => Ok(Lookup::NotFound),
                 Some(err @ GetCatalogError::AccessDeniedException(_)) => {
                     tracing::warn!(
                         catalog = name,
                         "could not look up Glue catalog, listing catalogs instead: {err}"
                     );
-                    Ok(CatalogLookup::Denied)
+                    Ok(Lookup::Denied)
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get Glue catalog")),
             })
@@ -450,7 +456,79 @@ impl AthenaGetObjects {
     fn collect_databases(
         &self,
         catalog: &str,
-        filter: Option<&Regex>,
+        filter: Option<&str>,
+    ) -> Result<Vec<String>, driverbase::error::Error<ErrorHelper>> {
+        if let Some(pattern) = filter.filter(|pattern| !contains_wildcards(pattern)) {
+            let name = unescape_like(pattern);
+            if name.is_empty() {
+                return Ok(vec![]);
+            }
+            return match self
+                .rt_handle
+                .block_on(self.find_database(catalog, &name))?
+            {
+                Lookup::Found(name) => Ok(vec![name]),
+                Lookup::NotFound => Ok(vec![]),
+                Lookup::Denied => Ok(self
+                    .list_databases(catalog)?
+                    .into_iter()
+                    .filter(|database| *database == name)
+                    .collect()),
+            };
+        }
+        let re = filter.map(like_to_regex).transpose()?;
+        Ok(self
+            .list_databases(catalog)?
+            .into_iter()
+            .filter(|database| re.as_ref().is_none_or(|re| re.is_match(database)))
+            .collect())
+    }
+
+    /// Look up a single database by name without listing the catalog's
+    /// databases. The name is returned as it is registered.
+    async fn find_database(
+        &self,
+        catalog: &str,
+        name: &str,
+    ) -> Result<Lookup, driverbase::error::Error<ErrorHelper>> {
+        self.client
+            .get_database()
+            .catalog_name(catalog)
+            .database_name(name)
+            .work_group(&self.work_group)
+            .send()
+            .await
+            .map(|output| {
+                Lookup::Found(
+                    output
+                        .database
+                        .map_or_else(|| name.to_string(), |database| database.name),
+                )
+            })
+            .or_else(|e| match e.as_service_error() {
+                Some(GetDatabaseError::MetadataException(err)) if is_database_not_found(err) => {
+                    Ok(Lookup::NotFound)
+                }
+                Some(GetDatabaseError::MetadataException(err)) => {
+                    tracing::warn!(catalog, "could not get database, skipping catalog: {err}");
+                    Ok(Lookup::NotFound)
+                }
+                Some(err) if err.code() == Some("AccessDeniedException") => {
+                    tracing::warn!(
+                        catalog,
+                        database = name,
+                        "could not look up database, listing databases instead: {}",
+                        err.message().unwrap_or_default()
+                    );
+                    Ok(Lookup::Denied)
+                }
+                _ => Err(ErrorHelper::from_aws(e).context("get database")),
+            })
+    }
+
+    fn list_databases(
+        &self,
+        catalog: &str,
     ) -> Result<Vec<String>, driverbase::error::Error<ErrorHelper>> {
         self.rt_handle.block_on(async {
             let items = self
@@ -473,18 +551,7 @@ impl AthenaGetObjects {
                     }
                     _ => Err(ErrorHelper::from_aws(e).context("list databases")),
                 })?;
-
-            Ok(items
-                .into_iter()
-                .filter_map(|db| {
-                    let name = db.name.clone();
-                    if filter.as_ref().is_none_or(|re| re.is_match(&name)) {
-                        Some(name)
-                    } else {
-                        None
-                    }
-                })
-                .collect())
+            Ok(items.into_iter().map(|database| database.name).collect())
         })
     }
 
@@ -600,8 +667,7 @@ impl GetObjectsImpl<ErrorHelper> for AthenaGetObjects {
         catalog: &str,
         filter: Option<&str>,
     ) -> Result<Vec<String>, driverbase::error::Error<ErrorHelper>> {
-        let re = filter.map(like_to_regex).transpose()?;
-        self.collect_databases(catalog, re.as_ref())
+        self.collect_databases(catalog, filter)
     }
 
     fn get_tables(
@@ -1765,6 +1831,249 @@ mod tests {
                     field!(Error.message, contains_substring("list databases")),
                 ])
             );
+        }
+
+        mod when_the_filter_has_no_wildcards {
+            use super::*;
+            use aws_sdk_athena::operation::get_database::{GetDatabaseError, GetDatabaseOutput};
+            use aws_sdk_athena::types::Database;
+
+            fn athena_has_database(registered: &'static str) -> Rule {
+                mock!(Client::get_database).then_output(move || {
+                    GetDatabaseOutput::builder()
+                        .database(Database::builder().name(registered).build().unwrap())
+                        .build()
+                })
+            }
+
+            fn athena_fails_the_lookup(error: fn() -> GetDatabaseError) -> Rule {
+                mock!(Client::get_database).then_error(error)
+            }
+
+            fn database_not_found() -> GetDatabaseError {
+                let message = "Database sales not found. (Service: AmazonDataCatalog; \
+                     Status Code: 400; Error Code: EntityNotFoundException)";
+                GetDatabaseError::MetadataException(
+                    MetadataException::builder()
+                        .message(message)
+                        .meta(error_meta("MetadataException", message))
+                        .build(),
+                )
+            }
+
+            fn access_denied() -> GetDatabaseError {
+                GetDatabaseError::generic(error_meta(
+                    "AccessDeniedException",
+                    "You are not authorized to perform: athena:GetDatabase on the resource.",
+                ))
+            }
+
+            #[test]
+            fn test_looks_up_the_database_in_the_catalog() {
+                let rule = mock!(Client::get_database)
+                    .match_requests(|request| {
+                        request.catalog_name() == Some("my_catalog")
+                            && request.database_name() == Some("sales")
+                            && request.work_group() == Some("my_work_group")
+                    })
+                    .then_output(|| GetDatabaseOutput::builder().build());
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_db_schemas("my_catalog", Some("sales"))
+                    .unwrap();
+
+                assert_that!(rule.num_calls(), eq(1));
+            }
+
+            #[test]
+            fn test_does_not_list_databases() {
+                let lookup = athena_has_database("sales");
+                let listing = list_databases(&["sales"]);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup, &listing]);
+
+                get_objects
+                    .get_db_schemas("my_catalog", Some("sales"))
+                    .unwrap();
+
+                assert_that!(listing.num_calls(), eq(0));
+            }
+
+            #[test]
+            fn test_returns_the_name_registered_in_athena() {
+                let rule = athena_has_database("sales");
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                let databases = get_objects.get_db_schemas("my_catalog", Some("SALES"));
+
+                assert_that!(databases, ok(elements_are![eq("sales")]));
+            }
+
+            #[test]
+            fn test_looks_up_the_unescaped_name() {
+                let rule = mock!(Client::get_database)
+                    .match_requests(|request| request.database_name() == Some("my_db"))
+                    .then_output(|| GetDatabaseOutput::builder().build());
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_db_schemas("my_catalog", Some("my\\_db"))
+                    .unwrap();
+
+                assert_that!(rule.num_calls(), eq(1));
+            }
+
+            #[test]
+            fn test_returns_nothing_for_an_empty_filter() {
+                let rule = athena_has_database("sales");
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                let databases = get_objects.get_db_schemas("my_catalog", Some(""));
+
+                assert_that!(databases, ok(is_empty()));
+                assert_that!(rule.num_calls(), eq(0));
+            }
+
+            #[test]
+            fn test_returns_nothing_when_the_database_does_not_exist() {
+                let rule = athena_fails_the_lookup(database_not_found);
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                let databases = get_objects.get_db_schemas("my_catalog", Some("sales"));
+
+                assert_that!(databases, ok(is_empty()));
+            }
+
+            #[test]
+            #[traced_test]
+            fn test_does_not_log_a_warning_when_the_database_does_not_exist() {
+                let rule = athena_fails_the_lookup(database_not_found);
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_db_schemas("my_catalog", Some("sales"))
+                    .unwrap();
+
+                logs_assert(no_warnings);
+            }
+
+            #[test]
+            fn test_skips_catalogs_whose_database_cannot_be_read() {
+                let rule = athena_fails_the_lookup(|| {
+                    GetDatabaseError::MetadataException(metadata_exception())
+                });
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                let databases = get_objects.get_db_schemas("my_catalog", Some("sales"));
+
+                assert_that!(databases, ok(is_empty()));
+            }
+
+            #[test]
+            #[traced_test]
+            fn test_logs_a_warning_when_the_database_cannot_be_read() {
+                let rule = athena_fails_the_lookup(|| {
+                    GetDatabaseError::MetadataException(metadata_exception())
+                });
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                get_objects
+                    .get_db_schemas("my_catalog", Some("sales"))
+                    .unwrap();
+
+                logs_assert(|lines| {
+                    one_warning_containing(
+                        lines,
+                        &[
+                            "could not get database, skipping catalog",
+                            "database not accessible",
+                            r#"catalog="my_catalog""#,
+                        ],
+                    )
+                });
+            }
+
+            #[test]
+            fn test_returns_the_status_of_a_failed_request() {
+                let rule = athena_fails_the_lookup(|| {
+                    GetDatabaseError::InvalidRequestException(invalid_request(
+                        "Cannot find catalog my_catalog.",
+                    ))
+                });
+                let (_rt, get_objects) = offline_get_objects(&[&rule]);
+
+                let result = get_objects.get_db_schemas("my_catalog", Some("sales"));
+
+                assert_that!(
+                    result.map_err(|e| e.to_adbc()),
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidArguments)),
+                        field!(Error.message, contains_substring("get database")),
+                    ])
+                );
+            }
+
+            mod when_the_lookup_is_denied {
+                use super::*;
+
+                fn offline_get_objects_after_denial(listing: &Rule) -> (Runtime, AthenaGetObjects) {
+                    let lookup = athena_fails_the_lookup(access_denied);
+                    offline_get_objects(&[&lookup, listing])
+                }
+
+                #[test]
+                fn test_returns_the_database_from_the_listing() {
+                    let listing = list_databases(&["default", "sales"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+
+                    let databases = get_objects.get_db_schemas("my_catalog", Some("sales"));
+
+                    assert_that!(databases, ok(elements_are![eq("sales")]));
+                }
+
+                #[test]
+                fn test_matches_the_listing_case_sensitively() {
+                    let listing = list_databases(&["sales"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+
+                    let databases = get_objects.get_db_schemas("my_catalog", Some("SALES"));
+
+                    assert_that!(databases, ok(is_empty()));
+                }
+
+                #[test]
+                fn test_matches_the_listing_against_the_unescaped_name() {
+                    let listing = list_databases(&["my_db", "myxdb"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+
+                    let databases = get_objects.get_db_schemas("my_catalog", Some("my\\_db"));
+
+                    assert_that!(databases, ok(elements_are![eq("my_db")]));
+                }
+
+                #[test]
+                #[traced_test]
+                fn test_logs_a_warning() {
+                    let listing = list_databases(&["sales"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+
+                    get_objects
+                        .get_db_schemas("my_catalog", Some("sales"))
+                        .unwrap();
+
+                    logs_assert(|lines| {
+                        one_warning_containing(
+                            lines,
+                            &[
+                                "could not look up database, listing databases instead",
+                                "not authorized to perform: athena:GetDatabase",
+                                r#"catalog="my_catalog""#,
+                                r#"database="sales""#,
+                            ],
+                        )
+                    });
+                }
+            }
         }
     }
 
