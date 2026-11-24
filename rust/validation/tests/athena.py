@@ -70,6 +70,9 @@ class AthenaQuirks(model.DriverQuirks):
                 "ATHENA_OUTPUT_LOCATION", optional=True
             ),
             "athena.work_group": model.FromEnv("ATHENA_WORK_GROUP", optional=True),
+            "athena.engine_version": model.FromEnv(
+                "ATHENA_ENGINE_VERSION", optional=True
+            ),
         },
         connection={},
         statement={},

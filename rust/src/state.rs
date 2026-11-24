@@ -78,6 +78,7 @@ pub(crate) struct ConnectionConfiguration {
     pub(crate) reuse_results: bool,
     pub(crate) reuse_results_max_age_minutes: Option<i32>,
     pub(crate) aws_region: Option<String>,
+    pub(crate) engine_version: Option<&'static EngineProfile>,
 }
 
 impl Default for ConnectionConfiguration {
@@ -92,6 +93,7 @@ impl Default for ConnectionConfiguration {
             reuse_results: false,
             reuse_results_max_age_minutes: None,
             aws_region: None,
+            engine_version: None,
         }
     }
 }
@@ -205,6 +207,9 @@ impl ConnectionConfiguration {
         match key {
             "athena.statement.output_location" => self.output_location.clone().map(Ok),
             "athena.statement.result_fetcher" => Some(Ok(self.execution_mode.to_string())),
+            "athena.engine_version" => self
+                .engine_version
+                .map(|engine| Ok(engine.version_string().to_string())),
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),

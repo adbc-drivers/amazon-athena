@@ -228,6 +228,66 @@ def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
 
 
 # ---------------------------------------------------------------------------
+# athena.engine_version
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value", ["Athena engine version 4", "Athena DuckDB", "AUTO", "duckdb"]
+)
+def test_engine_version_invalid(
+    db_kwargs: dict[str, typing.Any], driver_path: str, value: str
+) -> None:
+    """Setting athena.engine_version to anything but an engine's exact name fails."""
+    params = {**db_kwargs, "athena.engine_version": value}
+    with pytest.raises(
+        adbc_driver_manager.ProgrammingError,
+        match='value must be one of "Athena engine version 3", "DuckDB"',
+    ):
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
+
+
+def test_engine_version_set_on_database(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """athena.engine_version naming the connection's own engine is accepted by
+    the service and readable from the database and the connection."""
+    with adbc_driver_manager.dbapi.connect(
+        driver=driver_path, db_kwargs=db_kwargs, autocommit=True
+    ) as conn:
+        engine_version = conn.adbc_get_info()["vendor_version"]
+    params = {**db_kwargs, "athena.engine_version": engine_version}
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        assert db.get_option("athena.engine_version") == engine_version
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            assert conn.get_option("athena.engine_version") == engine_version
+    with adbc_driver_manager.dbapi.connect(
+        driver=driver_path, db_kwargs=params, autocommit=True
+    ) as conn:
+        assert conn.adbc_get_info()["vendor_version"] == engine_version
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 AS n")
+            assert cur.fetchall() == [(1,)]
+
+
+def test_engine_version_not_settable(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """athena.engine_version must not be settable on a connection or statement."""
+    with (
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+    ):
+        with pytest.raises(adbc_driver_manager.NotSupportedError):
+            conn.set_options(**{"athena.engine_version": "DuckDB"})
+        with (
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+            pytest.raises(adbc_driver_manager.NotSupportedError),
+        ):
+            stmt.set_options(**{"athena.engine_version": "DuckDB"})
+
+
+# ---------------------------------------------------------------------------
 # athena.work_group
 # ---------------------------------------------------------------------------
 

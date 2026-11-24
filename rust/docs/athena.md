@@ -150,6 +150,9 @@ dbapi.connect(
   `athena.statement.last_result_fetcher` can be read on a statement after it
   ran and names the fetcher used: `GetQueryResults` or `GetQueryResultStream`.
 
+``athena.engine_version``
+: Type: string (`"Athena engine version 3"` or `"DuckDB"`). Default: not set.
+
 ### Options Affecting API Requests
 
 ``athena.aws.region``

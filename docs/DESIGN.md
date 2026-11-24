@@ -113,6 +113,7 @@ handling for the options shared by database, connection and statement; each
 | `athena.auth.jwt_role.role_session_duration_seconds` | database only | Role session duration in seconds (optional, `"jwt_role"`; STS checks the range) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
+| `athena.engine_version` | database only | `"Athena engine version 3"` or `"DuckDB"` (case-sensitive); runs queries on that engine instead of the work group's |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
 | `athena.schema` | database, connection (as `CurrentSchema`) | Glue database (schema) for the query execution context; default `"default"` |
 | `athena.statement.read_batch_rows` | database, connection, statement | `GetQueryResults` API page size (clamped to 1000); default `16384` |
