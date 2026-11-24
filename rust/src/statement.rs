@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::backoff::Backoff;
-use crate::engine::SqlDialect;
+use crate::engine::{EngineProfile, SqlDialect};
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
 use crate::results::{
@@ -27,6 +27,7 @@ use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use aws_sdk_athena::Client;
+use aws_smithy_types::body::SdkBody;
 use driverbase::error::ErrorHelper as _;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -141,6 +142,26 @@ async fn submit_and_wait(
         return Err(cancelled_by_caller("start query execution"));
     }
 
+    let mut start_query = start_query.customize();
+    if let Some(engine) = connection_configuration.engine_version {
+        let member = format!(",\"EngineVersion\":\"{}\"}}", engine.version_string());
+        start_query = start_query.map_request(move |mut request| {
+            let body = request
+                .body()
+                .bytes()
+                .ok_or_else(|| std::io::Error::other("StartQueryExecution body is not buffered"))?;
+            let end = body.iter().rposition(|byte| *byte == b'}').ok_or_else(|| {
+                std::io::Error::other("StartQueryExecution body is not a JSON object")
+            })?;
+            let mut patched = body[..end].to_vec();
+            patched.extend_from_slice(member.as_bytes());
+            request
+                .headers_mut()
+                .insert("content-length", patched.len().to_string());
+            *request.body_mut() = SdkBody::from(patched);
+            Ok::<_, std::io::Error>(request)
+        });
+    }
     let start_resp = start_query.send().await.map_err(|e| {
         ErrorHelper::from_aws(e)
             .context("start query execution")
@@ -224,6 +245,21 @@ async fn submit_and_wait(
                     polls = poll_count,
                     "query succeeded",
                 );
+                if let Some(engine) = connection_configuration.engine_version
+                    && let Some(effective_engine_version) = execution
+                        .engine_version()
+                        .and_then(|ev| ev.effective_engine_version())
+                    && EngineProfile::from_version_string(effective_engine_version)
+                        .is_some_and(|ran_on| !std::ptr::eq(ran_on, engine))
+                {
+                    return Err(ErrorHelper::invalid_state()
+                        .context("execute query")
+                        .message(format!(
+                            "query {query_id:?} ran on {effective_engine_version:?} instead of athena.engine_version {:?}",
+                            engine.version_string()
+                        ))
+                        .to_adbc());
+                }
                 let output_location = execution
                     .result_configuration()
                     .and_then(|rc| rc.output_location())

@@ -30,14 +30,14 @@ pub(crate) struct EngineProfile {
     decodings: &'static decoding::StorageDecodings,
 }
 
-static V3: EngineProfile = EngineProfile {
+pub(crate) static V3: EngineProfile = EngineProfile {
     version_string: "Athena engine version 3",
     sql_dialect: &dialect::TrinoDialect,
     result_routing: &routing::TRINO_ROUTING,
     decodings: &decoding::TRINO_DECODING,
 };
 
-static DUCKDB: EngineProfile = EngineProfile {
+pub(crate) static DUCKDB: EngineProfile = EngineProfile {
     version_string: "DuckDB",
     sql_dialect: &dialect::DuckDbDialect,
     result_routing: &routing::DUCKDB_ROUTING,
