@@ -357,7 +357,7 @@ Athena supports a three-level hierarchy: **catalog → database → table**, whi
 | ADBC Operation | Athena API |
 |---|---|
 | List catalogs | `ListDataCatalogs` (Athena) and `GetCatalogs` (Glue) |
-| List schemas (databases) | `ListDatabases(CatalogName)`, or `GetDatabase(CatalogName, DatabaseName)` for a filter without wildcards |
+| List schemas (databases) | `ListDatabases(CatalogName)`, or `GetDatabase(CatalogName, DatabaseName)` for a filter without wildcards in a Glue-backed catalog |
 | List tables | `ListTableMetadata(CatalogName, DatabaseName)` |
 | Table column schema | `GetTableMetadata(CatalogName, DatabaseName, TableName)` |
 
@@ -418,7 +418,13 @@ listing fails the call. All Athena catalog calls pass the connection's workgroup
 Databases are listed per catalog with Athena's `ListDatabases`, and a database
 that returns `MetadataException` skips the catalog with a warning. A database
 filter without wildcards is looked up by name with Athena's `GetDatabase`
-instead. The lookup ignores case and the driver returns `Database.Name`, so as
+instead, in Glue-backed catalogs only: `AwsDataCatalog`, catalogs of type
+`GLUE`, and catalogs only Glue knows (such as S3 Tables). Lambda-backed
+catalogs (`LAMBDA`, and the `HIVE` and `FEDERATED` types, which also reach
+their source through Lambda) report any database name as found, so they are
+listed and matched by name. The type comes from the `ListDataCatalogs` or
+`GetDataCatalog` response the call already made to resolve the catalog; a
+catalog whose type is not known is listed. The lookup ignores case and the driver returns `Database.Name`, so as
 with catalogs a filter such as `DEFAULT` returns `default`, which listing would
 not match. A missing database surfaces as a `MetadataException` whose message
 names `EntityNotFoundException` and yields no rows; any other
