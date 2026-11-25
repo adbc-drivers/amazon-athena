@@ -277,6 +277,7 @@ Required IAM permissions:
 - `athena:GetWorkGroup` (the work group is read at connect to validate it and resolve its engine version)
 - `athena:ListDataCatalogs`, `athena:ListDatabases`, `athena:ListTableMetadata`, `athena:GetTableMetadata`
 - `athena:GetDataCatalog` (for catalog filters without wildcards, except `AwsDataCatalog`)
+- `athena:GetDatabase` (optional; for database filters without wildcards, which are listed without it)
 - `glue:GetCatalogs` (optional; without it, catalogs only known to Glue such as S3 Tables are not listed). Listing recursively also needs read access to federation sources such as S3 Tables buckets (`s3tables:GetTableBucket`); when a source cannot be read, the remaining Glue catalogs are not listed (with a warning)
 - `glue:GetCatalog` (optional; needed to resolve catalog filters without wildcards for Glue-only catalogs)
 - S3 read and write access to the configured query result location; none when the work group stores results in managed storage
@@ -364,7 +365,7 @@ Athena supports a three-level hierarchy: **catalog → database → table**, whi
 | ADBC Operation | Athena API |
 |---|---|
 | List catalogs | `ListDataCatalogs` (Athena) and `GetCatalogs` (Glue) |
-| List schemas (databases) | `ListDatabases(CatalogName)` |
+| List schemas (databases) | `ListDatabases(CatalogName)`, or `GetDatabase(CatalogName, DatabaseName)` for a filter without wildcards in a Glue-backed catalog |
 | List tables | `ListTableMetadata(CatalogName, DatabaseName)` |
 | Table column schema | `GetTableMetadata(CatalogName, DatabaseName, TableName)` |
 
@@ -379,6 +380,30 @@ sequence"; filters containing a literal `*`, or whose expression would exceed
 Athena's 256-character limit, are not pushed down (the latter with a warning). Both calls pass the
 connection's workgroup. A database that returns `MetadataException` is skipped
 with a warning rather than failing the whole call.
+
+The lookups take shorter names than catalogs, databases and tables can have,
+and Athena rejects a longer name with an `InvalidRequestException`.
+`GetDatabase` and `GetTableMetadata` accept database and table names up to 128
+characters, while Glue allows 255; `GetDataCatalog` accepts catalog names up
+to 256 characters and Glue's `GetCatalog` IDs up to 255. A filter without
+wildcards that is longer than a lookup accepts is never looked up: the names
+are listed and matched instead. A table lookup in a database whose name is
+longer than 128 characters is listed the same way.
+
+Athena reports a refused metadata call in one of two ways. When Athena itself
+refuses (for example without `athena:GetDatabase`), the call fails with a
+top-level `AccessDeniedException`. When Glue or Lake Formation refuses (for
+example without `glue:GetDatabase`), Athena returns a `MetadataException` whose
+message ends in `(Service: AmazonDataCatalog; ... Error Code:
+AccessDeniedException; ...)`, whether or not the object exists.
+
+Unlike the catalog and database lookups, a `GetTableMetadata` lookup Athena
+refuses fails the call instead of falling back to listing. `ListTableMetadata`
+returns the same metadata, columns included, but `get_table_schema` can only
+use `GetTableMetadata`, so `athena:GetTableMetadata` is a required permission
+and a fallback would only hide its absence until the first `get_table_schema`.
+A lookup Glue or Lake Formation refuses leaves the table out with a warning, as
+a listing leaves out a table the caller cannot read.
 
 Catalogs are listed the same way as in the Athena JDBC driver: Athena's
 `ListDataCatalogs` returns catalogs registered in Athena, such as federated
@@ -414,8 +439,26 @@ message starting "From federation source"), on any page. As in the Athena JDBC
 driver, the driver then logs a warning and keeps the Glue catalogs listed so
 far. This is a known limitation: a failed page has no `NextToken` to continue
 from, so the Glue catalogs after it are not listed. Any other error from either
-listing fails the call. Databases are then listed per catalog with Athena's
-`ListDatabases`. All Athena catalog calls pass the connection's workgroup.
+listing fails the call. All Athena catalog calls pass the connection's workgroup.
+
+Databases are listed per catalog with Athena's `ListDatabases`, and a database
+that returns `MetadataException` skips the catalog with a warning. A database
+filter without wildcards is looked up by name with Athena's `GetDatabase`
+instead, in Glue-backed catalogs only: `AwsDataCatalog`, catalogs of type
+`GLUE`, and catalogs only Glue knows (such as S3 Tables). Lambda-backed
+catalogs (`LAMBDA`, and the `HIVE` and `FEDERATED` types, which also reach
+their source through Lambda) report any database name as found, so they are
+listed and matched by name. The type comes from the `ListDataCatalogs` or
+`GetDataCatalog` response the call already made to resolve the catalog; a
+catalog whose type is not known is listed. The lookup ignores case and the driver returns `Database.Name`, so as
+with catalogs a filter such as `DEFAULT` returns `default`, which listing would
+not match. A missing database surfaces as a `MetadataException` whose message
+names `EntityNotFoundException` and yields no rows; any other
+`MetadataException` skips the catalog with a warning. When the lookup is
+refused, by Athena or by Glue (see above), the driver logs a warning, lists
+the databases and matches the name case-sensitively, so the lookup never needs
+more permissions than listing. A Glue refusal does not say whether the
+database exists, so only the listing can answer.
 
 The default catalog is `AwsDataCatalog` (backed by AWS Glue). Additional catalogs appear when federated query connectors (e.g., for RDS, DynamoDB, etc.) are registered.
 

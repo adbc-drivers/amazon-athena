@@ -208,7 +208,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Fields, Schema};
     use aws_credential_types::Credentials;
     use aws_credential_types::provider::SharedCredentialsProvider;
-    use aws_sdk_athena::config::{BehaviorVersion, Region};
+    use aws_sdk_athena::config::{BehaviorVersion, Region, StalledStreamProtectionConfig};
     use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
     use aws_smithy_runtime_api::client::http::HttpClient;
     use aws_smithy_types::body::SdkBody;
@@ -285,6 +285,20 @@ mod tests {
             config = config.http_client(http_client);
         }
         config.build()
+    }
+
+    /// An SDK config whose stalled stream protection gives up on a silent body
+    /// after `grace` instead of the SDK's default.
+    fn offline_sdk_config_giving_up_after(grace: Duration) -> aws_sdk_athena::Config {
+        aws_sdk_athena::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .stalled_stream_protection(
+                StalledStreamProtectionConfig::enabled()
+                    .grace_period(grace)
+                    .build(),
+            )
+            .build()
     }
 
     fn open_at(
@@ -711,8 +725,11 @@ mod tests {
             held_two_batch_service_stub: (String, Sender<()>),
         ) -> Result<()> {
             let (endpoint, _release) = held_two_batch_service_stub;
-            let (_rt, reader) =
-                open_at(&endpoint, Duration::from_secs(1), CancellationToken::new());
+            let (_rt, reader) = open_at(
+                &endpoint,
+                Duration::from_millis(200),
+                CancellationToken::new(),
+            );
             let mut reader = reader?;
             let (outcome_tx, outcome_rx) = channel();
 
@@ -737,8 +754,12 @@ mod tests {
             held_two_batch_service_stub: (String, Sender<()>),
         ) -> Result<()> {
             let (endpoint, _release) = held_two_batch_service_stub;
-            let (_rt, reader) =
-                open_at(&endpoint, Duration::from_secs(30), CancellationToken::new());
+            let (_rt, reader) = open_with(
+                &endpoint,
+                offline_sdk_config_giving_up_after(Duration::from_millis(200)),
+                Duration::from_secs(30),
+                CancellationToken::new(),
+            );
             let mut reader = reader?;
             let (outcome_tx, outcome_rx) = channel();
 
