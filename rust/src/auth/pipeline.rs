@@ -51,6 +51,14 @@ where
     }
 }
 
+impl<In, Out> AuthStage<In> for Box<dyn AuthStage<In, Out = Out>> {
+    type Out = Out;
+
+    fn run(&self, input: In) -> Result<Out> {
+        (**self).run(input)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +113,15 @@ mod tests {
         let pipeline = Seed("a").then(inner).then(Append("d"));
 
         assert_that!(pipeline.run(()), ok(eq("abcd")));
+    }
+
+    #[test]
+    fn test_chains_a_boxed_stage() {
+        let first: Box<dyn AuthStage<(), Out = String>> = Box::new(Seed("a"));
+
+        let pipeline = first.then(Append("b"));
+
+        assert_that!(pipeline.run(()), ok(eq("ab")));
     }
 
     #[test]

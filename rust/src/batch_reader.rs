@@ -298,13 +298,15 @@ async fn fetch_result_set_metadata(
         })
 }
 
+/// Rows requested per `GetQueryResults` call: the most Athena returns.
+const MAX_RESULTS_PER_PAGE: i32 = 1000;
+
 pub(crate) struct AthenaBatchReader {
     client: Client,
     query_id: String,
     rt_handle: Handle,
     schema: SchemaRef,
     cells: Vec<Box<dyn CellDecoder + Send>>,
-    max_results: i32,
     next_token: Option<String>,
     is_done: bool,
     skip_header: bool,
@@ -317,7 +319,6 @@ impl AthenaBatchReader {
         client: Client,
         query_id: String,
         rt_handle: Handle,
-        max_results: u32,
         result_decoding: &dyn ResultDecoding,
         cancel_token: CancellationToken,
     ) -> Result<Self> {
@@ -330,7 +331,6 @@ impl AthenaBatchReader {
             rt_handle,
             schema,
             cells,
-            max_results: max_results.min(1000) as i32,
             next_token: None,
             is_done: false,
             skip_header: true,
@@ -358,7 +358,7 @@ impl Iterator for AthenaBatchReader {
         let client = self.client.clone();
         let query_id = self.query_id.clone();
         let next_token = self.next_token.clone();
-        let max_results = self.max_results;
+        let max_results = MAX_RESULTS_PER_PAGE;
 
         let api_start = Instant::now();
         let cancel_token = self.cancel_token.clone();
@@ -732,7 +732,6 @@ mod tests {
                 client,
                 "query-1".to_string(),
                 rt.handle().clone(),
-                1000,
                 trino_result_decoding(),
                 CancellationToken::new(),
             )

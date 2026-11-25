@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, AuthType, unchanged_base};
+use crate::auth::registry::{AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, unchanged_base};
 use crate::auth::stages::default_chain::DefaultChain;
 use adbc_core::error::Result;
 use aws_credential_types::provider::SharedCredentialsProvider;
@@ -23,10 +23,14 @@ pub(in crate::auth) static IAM: AuthType = AuthType {
     options: &[],
     configure_base: unchanged_base,
     build: build_iam,
+    load_timeout: DEFAULT_LOAD_TIMEOUT,
 };
 
 fn build_iam(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
-    DefaultChain { base: inputs.base }.run(())
+    DefaultChain {
+        base: inputs.base.clone(),
+    }
+    .run(())
 }
 
 #[cfg(test)]

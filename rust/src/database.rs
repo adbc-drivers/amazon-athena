@@ -22,7 +22,7 @@ use crate::state::{AthenaState, ConnectionConfiguration, validate_execution_mode
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
-use aws_config::ConfigLoader;
+use aws_config::{ConfigLoader, SdkConfig};
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_sdk_athena::config::IdentityCache;
 use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
@@ -39,6 +39,9 @@ pub struct AthenaDatabase {
     rt: Mutex<Option<Arc<Runtime>>>,
     connection_configuration: ConnectionConfiguration,
     profile_files: EnvConfigFiles,
+    /// Whether `athena.work_group` was set, which takes precedence over the
+    /// work group in the URI whichever is set first.
+    work_group_set: bool,
 }
 
 impl Default for AthenaDatabase {
@@ -51,6 +54,7 @@ impl Default for AthenaDatabase {
             glue_endpoint: None,
             connection_configuration: ConnectionConfiguration::default(),
             profile_files: EnvConfigFiles::default(),
+            work_group_set: false,
         }
     }
 }
@@ -87,6 +91,15 @@ fn parse_uri(uri: &str) -> Result<String> {
 }
 
 impl AthenaDatabase {
+    fn auth_inputs<'a>(&'a self, base: &'a SdkConfig) -> AuthInputs<'a> {
+        AuthInputs {
+            options: &self.auth_options,
+            base,
+            profile_files: &self.profile_files,
+            work_group: &self.connection_configuration.work_group,
+        }
+    }
+
     fn create_connection(
         &self,
         _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
@@ -139,20 +152,13 @@ impl AthenaDatabase {
                 builder.profile_files(self.profile_files.clone()),
                 auth_options,
             );
-            // XXX: it seems getting credentials can be very slow, and leads
-            // to confusing errors:
-            // https://github.com/awslabs/aws-sdk-rust/issues/1118
             builder = builder.identity_cache(
                 IdentityCache::lazy()
-                    .load_timeout(std::time::Duration::from_secs(30))
+                    .load_timeout(auth_type.load_timeout())
                     .build(),
             );
             let base = builder.load().await;
-            let provider = auth_type.build(AuthInputs {
-                options: auth_options,
-                base: &base,
-                profile_files: &self.profile_files,
-            })?;
+            let provider = auth_type.build(self.auth_inputs(&base))?;
             let config = base.to_builder().credentials_provider(provider).build();
             let credentials_provider = config.credentials_provider();
             let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
@@ -311,7 +317,10 @@ impl Optionable for AthenaDatabase {
         match (&key, &value) {
             (OptionDatabase::Uri, _) => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.connection_configuration.work_group = parse_uri(v)?;
+                let work_group = parse_uri(v)?;
+                if !self.work_group_set {
+                    self.connection_configuration.work_group = work_group;
+                }
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.athena_endpoint" => {
@@ -340,6 +349,7 @@ impl Optionable for AthenaDatabase {
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.work_group" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.connection_configuration.work_group = v.to_string();
+                self.work_group_set = true;
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.engine_version" => {
@@ -606,7 +616,6 @@ mod tests {
         use super::*;
 
         #[rstest]
-        #[case("athena.statement.read_batch_rows", "16384")]
         #[case("athena.work_group", "primary")]
         #[case("athena.auth.type", "iam")]
         fn test_returns_the_default(#[case] key: &str, #[case] expected: &str) {
@@ -677,7 +686,13 @@ mod tests {
             use super::*;
 
             fn workgroup_option_value_after_setting_uri(uri: &str) -> Result<String> {
-                let mut database = AthenaDatabase::default();
+                workgroup_option_value_after_setting_uri_on(&mut AthenaDatabase::default(), uri)
+            }
+
+            fn workgroup_option_value_after_setting_uri_on(
+                database: &mut AthenaDatabase,
+                uri: &str,
+            ) -> Result<String> {
                 database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()))?;
                 database.get_option_string(OptionDatabase::Other("athena.work_group".to_string()))
             }
@@ -694,6 +709,57 @@ mod tests {
                 let workgroup = workgroup_option_value_after_setting_uri("athena://");
 
                 assert_that!(workgroup, ok(eq("primary")));
+            }
+
+            #[rstest]
+            #[case::option_first(true)]
+            #[case::uri_first(false)]
+            fn test_the_work_group_option_takes_precedence(
+                #[case] option_first: bool,
+            ) -> Result<()> {
+                let mut database = AthenaDatabase::default();
+                let option = || {
+                    (
+                        OptionDatabase::Other("athena.work_group".to_string()),
+                        OptionValue::String("from_option".to_string()),
+                    )
+                };
+                let uri = || {
+                    (
+                        OptionDatabase::Uri,
+                        OptionValue::String("athena://from_uri".to_string()),
+                    )
+                };
+                let (first, second) = if option_first {
+                    (option(), uri())
+                } else {
+                    (uri(), option())
+                };
+
+                database.set_option(first.0, first.1)?;
+                database.set_option(second.0, second.1)?;
+
+                assert_that!(
+                    database
+                        .get_option_string(OptionDatabase::Other("athena.work_group".to_string())),
+                    ok(eq("from_option"))
+                );
+                Ok(())
+            }
+
+            #[test]
+            fn test_a_later_uri_replaces_the_work_group_of_an_earlier_one() -> Result<()> {
+                let mut database = AthenaDatabase::default();
+                database.set_option(
+                    OptionDatabase::Uri,
+                    OptionValue::String("athena://first".to_string()),
+                )?;
+
+                let workgroup =
+                    workgroup_option_value_after_setting_uri_on(&mut database, "athena://second");
+
+                assert_that!(workgroup, ok(eq("second")));
+                Ok(())
             }
 
             #[rstest]
@@ -1157,6 +1223,25 @@ mod tests {
                 authorization(&request),
                 contains_substring("/eu-west-3/athena/aws4_request")
             );
+        }
+    }
+
+    mod auth_inputs_test {
+        use super::*;
+
+        #[test]
+        fn test_passes_the_work_group_to_the_auth_type() {
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other("athena.work_group".to_string()),
+                OptionValue::String("analytics".to_string()),
+            )
+            .unwrap();
+            let base = SdkConfig::builder().build();
+
+            let inputs = db.auth_inputs(&base);
+
+            assert_that!(inputs.work_group, eq("analytics"));
         }
     }
 

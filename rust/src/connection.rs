@@ -311,7 +311,6 @@ impl Connection for AthenaConnection {
             self.state.client.clone(),
             desc.query_id,
             self.state.rt.handle().clone(),
-            self.state.connection_configuration.read_batch_rows,
             self.state
                 .engine
                 .result_decoding(ResultStorage::CustomerBucket),
