@@ -13,8 +13,8 @@
 # limitations under the License.
 
 name = "ADBC Driver Foundry Driver for Amazon Athena"
-description = "An ADBC driver for Amazon Athena developed by Columnar"
-publisher = "Columnar Technologies Inc."
+description = "An ADBC driver for Amazon Athena"
+publisher = "ADBC Drivers Contributors"
 license = "Apache-2.0"
 
 [ADBC]

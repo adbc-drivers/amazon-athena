@@ -20,27 +20,14 @@
 
 {{ heading|safe }}
 
-This driver provides access to [Amazon Athena][athena] (commonly referred to
-as just "Athena").
+This driver provides access to [Amazon Athena][athena], a serverless,
+interactive query service that analyzes data in Amazon S3 and other data
+sources using standard SQL. It supports Athena engine version 3 and Athena
+with the DuckDB engine.
 
-:::{note}
-This project is not affiliated with Amazon.
-:::
+## Installation
 
-## Installation & Quickstart
-
-:::{important}
-This driver is available from Columnar's private driver registry. Before
-installing it, create an account at
-[cloud.columnar.tech](https://cloud.columnar.tech) and click to activate
-a 14-day free trial. Then authenticate to the registry:
-
-```bash
-dbc auth login
-```
-:::
-
-The driver can be installed with [dbc](https://docs.columnar.tech/dbc):
+The Amazon Athena driver can be installed with [dbc](https://docs.columnar.tech/dbc):
 
 ```bash
 dbc install athena
@@ -48,20 +35,36 @@ dbc install athena
 
 ## Connecting
 
-No connection string is necessary to use the driver. Instead, make sure you are authenticated with AWS and, unless the work group already configures where results are stored, provide an S3 path for query results.
+No connection string is necessary to use the driver. By default, the driver
+uses the same credential mechanisms as the AWS CLI, and runs queries in the
+`primary` work group with the `AwsDataCatalog` catalog and the `default`
+database. Use the [options](#options) below to choose how to authenticate, the
+AWS region, the work group to run queries in, and more.
 
 ```python
 from adbc_driver_manager import dbapi
 
 dbapi.connect(
     driver="athena",
-    db_kwargs={"athena.statement.output_location": "s3://my-example-bucket/"},
+    db_kwargs={"athena.work_group": "my_work_group"},
 )
 ```
 
-Note: The example above is for Python using the [adbc-driver-manager](https://pypi.org/project/adbc-driver-manager) package but the process will be similar for other driver managers.  See [adbc-quickstarts](https://github.com/columnar-tech/adbc-quickstarts).
+Note: The example above is for Python using the
+[adbc-driver-manager](https://pypi.org/project/adbc-driver-manager) package
+but the process will be similar for other driver managers. See
+[adbc-quickstarts](https://github.com/columnar-tech/adbc-quickstarts).
 
-## Connection String Format
+When it connects, the driver reads the work group (`athena:GetWorkGroup`) to
+check that it exists and to find its engine.
+
+The driver reads the
+[AWS SDK environment variables](https://docs.aws.amazon.com/sdkref/latest/guide/environment-variables.html)
+and the shared `config` and `credentials` files, as the AWS CLI does. Options
+take precedence over environment variables, for example `athena.aws.region`
+over `AWS_REGION`.
+
+### Connection String Format
 
 Athena URI syntax:
 
@@ -79,11 +82,11 @@ Examples:
 - `athena://` (connects using the `primary` work group)
 - `athena://my-work-group` (connects using `my-work-group`)
 
-The URI sets the work group. All other connection options (AWS credentials,
-the result location, result fetcher, etc.) must be supplied as separate driver
-options. Options provided alongside the URI take precedence over values
-derived from it — for example, setting both `athena://my-work-group` and
-`athena.work_group` will use the value from `athena.work_group`.
+The URI only sets the work group. All other options (authentication, the
+result location, the result fetcher, etc.) must be supplied as separate driver
+options. `athena.work_group` takes precedence over the URI, whichever is set
+first: setting both `athena://my-work-group` and `athena.work_group` uses the
+value from `athena.work_group`.
 
 ```python
 from adbc_driver_manager import dbapi
@@ -91,7 +94,7 @@ from adbc_driver_manager import dbapi
 dbapi.connect(
     driver="athena",
     uri="athena://my-work-group",
-    db_kwargs={"athena.statement.output_location": "s3://my-example-bucket/"},
+    db_kwargs={"athena.aws.region": "eu-north-1"},
 )
 ```
 
@@ -99,31 +102,67 @@ dbapi.connect(
 
 {{ features|safe }}
 
+### Catalog and Schema Support
+
+Athena data catalogs are ADBC catalogs, and the databases in them are ADBC
+schemas. Listing catalogs returns the data sources registered in Athena, such
+as federated query catalogs, followed by the catalogs from AWS Glue, such as
+S3 Tables catalogs. Queries run in the catalog and database set by
+`athena.catalog` and `athena.schema`, which can be changed on a connection
+with the standard current catalog and current schema options.
+
 ### Types
 
 {{ types|safe }}
 
-{{ footnotes|safe }}
-
 ## Options
+
+### Options Affecting Where Queries Run
+
+``athena.work_group``
+: **Type:** string. **Default:** `primary`.
+
+  The work group to run queries in. The work group's settings, such as where
+  results are stored and which engine it uses, apply to the queries the driver
+  runs. Can only be set on the database.
+
+``athena.engine_version``
+: **Values:** `Athena engine version 3`, `DuckDB`. **Default:** not set (the
+  work group's engine).
+
+  Runs queries on the named engine instead of the work group's. Values are
+  case-sensitive. Fails the connection if the work group has
+  `EnforceWorkGroupConfiguration` enabled and uses another engine. Can only be
+  set on the database.
+
+``athena.catalog``
+: **Type:** string. **Default:** `AwsDataCatalog`.
+
+  The data catalog queries run in. Can be set on the database; on a
+  connection, use the standard current catalog option.
+
+``athena.schema``
+: **Type:** string. **Default:** `default`.
+
+  The database (ADBC schema) queries run in. Can be set on the database; on a
+  connection, use the standard current schema option.
 
 ### Options Affecting Queries
 
+The options in this section can be set on the database, a connection or a
+statement.
+
 ``athena.statement.output_location``
-: Type: string. Default: not set.
+: **Type:** string. **Default:** not set.
 
   S3 URI where Athena writes query results (e.g., `s3://my-bucket/prefix/`).
   Must start with `s3://`. Optional when the work group already configures
-  where results are stored.
-
-``athena.statement.read_batch_rows``
-: Type: integer. Default: `16384`.
-
-  Page size for the `GetQueryResults` API (clamped to 1000, Athena's maximum).
+  where results are stored. Can't be set when the work group uses managed
+  query results.
 
 ``athena.statement.result_fetcher``
-: Type: string (`"auto"`, `"GetQueryResults"` or `"GetQueryResultStream"`).
-  Default: `"auto"`.
+: **Values:** `auto`, `GetQueryResults`, `GetQueryResultStream`. **Default:**
+  `auto`.
 
   Controls how query results are retrieved. `GetQueryResults` uses the
   standard paginated `GetQueryResults` API. `GetQueryResultStream` reads the
@@ -136,41 +175,42 @@ dbapi.connect(
   refuses fails the statement; there is no fallback. `GetQueryResults`
   decodes the result text into the Arrow types.
 
-  `execute_update` reports a row count for update-count statements (the
-  `SubstatementType` values Athena lists as returning no result rows:
-  `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE_TABLE_AS_SELECT`, `COPY_TO`,
-  `COPY_FROM`, `UNLOAD`, `VACUUM_TABLE` and the rest of that set): from
-  `UpdateCount` through `GetQueryResults`, and from the single `Count` row the
-  stream returns. Other statements, and a statement the service keeps no
-  result for (`COPY` on a customer-managed bucket), report no count.
+  `GetQueryResults` is not recommended for more than a few thousand rows of
+  data.
 
-  `GetQueryResults` tends to be very slow and is not recommended for more than
-  a few thousand rows of data. It returns nested types as text.
+``athena.statement.result_reuse_by_age.enabled``
+: **Values:** `true`, `false`. **Default:** `false`.
 
-  `athena.statement.last_result_fetcher` can be read on a statement after it
-  ran and names the fetcher used: `GetQueryResults` or `GetQueryResultStream`.
+  Reuse the results of an earlier run of the same query, if Athena still has
+  them, instead of running the query again. `execute_schema` never reuses
+  results.
 
-``athena.engine_version``
-: Type: string (`"Athena engine version 3"` or `"DuckDB"`). Default: not set.
+``athena.statement.result_reuse_by_age.max_age_in_minutes``
+: **Type:** integer, from 1 to 10080. **Default:** not set (Athena uses 60).
+
+  The maximum age of results to reuse, in minutes. Only used when
+  `athena.statement.result_reuse_by_age.enabled` is `true`.
 
 ### Options Affecting API Requests
 
+The options in this section can only be set on the database.
+
 ``athena.aws.region``
-: Type: string. Default: not set (uses AWS SDK default, e.g. the `AWS_REGION`
-  environment variable).
+: **Type:** string. **Default:** not set (uses the AWS SDK default, e.g. the
+  `AWS_REGION` environment variable).
 
   AWS region to use when making requests, overriding the AWS SDK's default
   region resolution.
 
 ``athena.aws.athena_endpoint``
-: Type: string. Default: not set (uses AWS SDK default).
+: **Type:** string. **Default:** not set (uses the AWS SDK default).
 
   The endpoint to use when making Athena API requests, overriding the default
   endpoint constructed by the AWS SDK. Even though the endpoint often contains
   the region, the region must be set separately.
 
 ``athena.aws.glue_endpoint``
-: Type: string. Default: not set (uses AWS SDK default).
+: **Type:** string. **Default:** not set (uses the AWS SDK default).
 
   The endpoint to use when making Glue API requests, overriding the default
   endpoint constructed by the AWS SDK. The driver calls Glue when listing
@@ -181,42 +221,44 @@ dbapi.connect(
 
 ### Options Affecting AWS Authentication
 
+The options in this section can only be set on the database.
+
 ``athena.auth.type``
-: Type: string. Default: `iam`.
+: **Values:** `iam`, `access_key`, `profile`, `jwt_role`. **Default:** `iam`.
 
   How the driver gets AWS credentials: `iam` (the AWS SDK default credential
   chain), `access_key` (the keys in `athena.auth.access_key.*`), `profile`
-  (the shared-config profile in `athena.auth.profile.profile_name`) or `jwt_role`
-  (an IAM role assumed with a JSON Web Token; see
+  (the shared-config profile in `athena.auth.profile.profile_name`) or
+  `jwt_role` (an IAM role assumed with a JSON Web Token; see
   [Options Affecting JWT Authentication](#options-affecting-jwt-authentication)).
-  Case-insensitive.
-  Each auth type reads only the options under `athena.auth.<type>.`; setting
-  an option of another auth type fails the connection.
+  Case-insensitive. Each auth type reads only the options under
+  `athena.auth.<type>.`; setting an option of another auth type fails the
+  connection.
 
 ``athena.auth.profile.profile_name``
-: Type: string. Default: not set. Required when `athena.auth.type` is
-  `profile`, and rejected with the other auth types.
+: **Type:** string. **Default:** not set. Required when `athena.auth.type` is
+  `profile`.
 
   AWS shared-config profile name. Credentials come only from this profile:
   credentials in `AWS_*` environment variables are ignored unless the profile
   sets `credential_source = Environment`, and a profile that is not defined
-  fails the connection. The profile's region, endpoint and
-  retry settings also apply.
+  fails the connection. The profile's region, endpoint and retry settings also
+  apply.
 
 ``athena.auth.access_key.access_key_id``
-: Type: string. Default: not set. Required when `athena.auth.type` is
+: **Type:** string. **Default:** not set. Required when `athena.auth.type` is
   `access_key`.
 
   AWS access key ID. Not recommended for production.
 
 ``athena.auth.access_key.secret_access_key``
-: Type: string. Default: not set. Required when `athena.auth.type` is
+: **Type:** string. **Default:** not set. Required when `athena.auth.type` is
   `access_key`.
 
   AWS secret access key.
 
 ``athena.auth.access_key.session_token``
-: Type: string. Default: not set.
+: **Type:** string. **Default:** not set.
 
   AWS session token, for short-lived credentials. Used when `athena.auth.type`
   is `access_key`.
@@ -230,31 +272,40 @@ role's trust policy must allow the identity provider that issued the token.
 Once the token expires, open a new connection with a new token.
 
 ``athena.auth.jwt_role.web_identity_token``
-: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+: **Type:** string. **Default:** not set. Required when `athena.auth.type` is
+  `jwt_role`.
 
-  The JWT itself, not a path to a file.
+  The JWT itself, not a path to a file. Not returned when reading options.
 
 ``athena.auth.jwt_role.role_arn``
-: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+: **Type:** string. **Default:** not set. Required when `athena.auth.type` is
+  `jwt_role`.
 
   ARN of the IAM role to assume.
 
 ``athena.auth.jwt_role.role_session_name``
-: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+: **Type:** string. **Default:** not set. Required when `athena.auth.type` is
+  `jwt_role`.
 
   Name of the role session, which appears in AWS CloudTrail.
 
 ``athena.auth.jwt_role.role_session_duration_seconds``
-: Type: string. Default: not set (STS uses 3600).
+: **Type:** integer. **Default:** not set (STS uses 3600).
 
-  How long the role credentials last, in seconds, such as `"3600"`. Must be
+  How long the role credentials last, in seconds, such as `3600`. Must be
   within the range the role allows.
 
 ## Bound Parameters
 
-Set the SQL, bind an Arrow batch or stream with one column per `?`, then
-`execute` or `execute_update`. Each bound row runs as its own Athena query.
+Set the SQL with `?` placeholders, bind an Arrow batch or stream with one
+column per placeholder, then call `execute` or `execute_update`. Athena fills
+the placeholders from `StartQueryExecution`'s execution parameters; each bound
+row runs as its own Athena query, so binding many rows runs many queries.
 
 ## Compatibility
 
 {{ compatibility_info|safe }}
+
+{{ footnotes|safe }}
+
+[athena]: https://aws.amazon.com/athena/
