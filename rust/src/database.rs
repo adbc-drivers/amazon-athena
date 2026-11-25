@@ -15,7 +15,7 @@
 use crate::auth::options::AuthOptions;
 use crate::auth::registry::{self, AUTH_TYPE, AuthInputs, AuthType};
 use crate::connection::AthenaConnection;
-use crate::engine::EngineProfile;
+use crate::engine::{DUCKDB, EngineProfile, V3};
 use crate::error::ErrorHelper;
 use crate::results::stream::ResultStreamClient;
 use crate::state::{AthenaState, ConnectionConfiguration, validate_execution_mode};
@@ -175,8 +175,7 @@ impl AthenaDatabase {
         })?;
         let aws_region: Option<String> = config.region().map(|r| r.to_string());
 
-        let engine =
-            rt.block_on(self.load_engine(&athena_client, &connection_configuration.work_group))?;
+        let engine = rt.block_on(self.load_engine(&athena_client, connection_configuration))?;
         tracing::debug!(
             work_group = connection_configuration.work_group.as_str(),
             engine_version = engine.version_string(),
@@ -206,13 +205,14 @@ impl AthenaDatabase {
         Ok(AthenaConnection::new(state))
     }
 
-    /// Loads the specified work group and returns the engine it runs on.
+    /// Loads the specified work group and returns the engine the connection runs on.
     async fn load_engine(
         &self,
         athena_client: &aws_sdk_athena::Client,
-        work_group: &str,
+        configuration: &ConnectionConfiguration,
     ) -> Result<&'static EngineProfile> {
-        athena_client
+        let work_group = configuration.work_group.as_str();
+        let work_group_configuration = athena_client
             .get_work_group()
             .work_group(work_group)
             .send()
@@ -227,25 +227,43 @@ impl AthenaDatabase {
                 _ => ErrorHelper::from_aws(e)
                     .context("validate credentials")
                     .to_adbc(),
-            })
-            .and_then(|response| {
-                response
-                    .work_group
-                    .and_then(|wg| wg.configuration)
-                    .and_then(|c| c.engine_version)
-                    .and_then(|ev| ev.effective_engine_version)
-                    .ok_or_else(|| {
-                        ErrorHelper::invalid_state()
-                            .context("determine work group engine version")
-                            .message(format!(
-                                "engine version could not be determined from the work group {:?}",
-                                work_group
-                            ))
-                            .to_adbc()
-                    })
-            })
-            .and_then(|effective_engine_version| {
-                EngineProfile::from_version_string(&effective_engine_version).ok_or_else(|| {
+            })?
+            .work_group
+            .and_then(|wg| wg.configuration);
+        let enforces_configuration = work_group_configuration
+            .as_ref()
+            .and_then(|c| c.enforce_work_group_configuration)
+            .unwrap_or(false);
+        let effective_engine_version = work_group_configuration
+            .and_then(|c| c.engine_version)
+            .and_then(|ev| ev.effective_engine_version);
+        let work_group_engine = effective_engine_version
+            .as_deref()
+            .and_then(EngineProfile::from_version_string);
+        match configuration.engine_version {
+            Some(engine)
+                if enforces_configuration
+                    && work_group_engine.is_none_or(|current| !std::ptr::eq(current, engine)) =>
+            {
+                Err(ErrorHelper::invalid_argument()
+                    .context("set athena.engine_version")
+                    .message(format!(
+                        "work group {work_group:?} has EnforceWorkGroupConfiguration enabled, which allows only its own engine"
+                    ))
+                    .to_adbc())
+            }
+            Some(engine) => Ok(engine),
+            None => {
+                let effective_engine_version = effective_engine_version.ok_or_else(|| {
+                    ErrorHelper::invalid_state()
+                        .context("determine work group engine version")
+                        .message(format!(
+                            "engine version could not be determined from the work group {:?}",
+                            work_group
+                        ))
+                        .to_adbc()
+                })?;
+                work_group_engine.ok_or_else(|| {
                     ErrorHelper::invalid_argument()
                         .context("determine work group engine version")
                         .message(format!(
@@ -253,7 +271,8 @@ impl AthenaDatabase {
                         ))
                         .to_adbc()
                 })
-            })
+            }
+        }
     }
 }
 
@@ -326,6 +345,21 @@ impl Optionable for AthenaDatabase {
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.work_group" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.connection_configuration.work_group = v.to_string();
+                Ok(())
+            }
+            (OptionDatabase::Other(k), _) if k.as_str() == "athena.engine_version" => {
+                let v = ErrorHelper::option_as_string(&key, &value)?;
+                self.connection_configuration.engine_version =
+                    Some(EngineProfile::from_version_string(v).ok_or_else(|| {
+                        ErrorHelper::invalid_argument()
+                            .context("set athena.engine_version")
+                            .message(format!(
+                                "value must be one of {:?}, {:?}",
+                                V3.version_string(),
+                                DUCKDB.version_string()
+                            ))
+                            .to_adbc()
+                    })?);
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.catalog" => {
@@ -443,11 +477,13 @@ mod tests {
     }
 
     /// One request the fake AWS endpoint received.
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     struct SentRequest {
         target: String,
         uri: String,
         authorization: String,
+        content_length: String,
+        body: String,
     }
 
     /// An HTTP client that answers Athena and Glue requests with minimal valid
@@ -471,6 +507,8 @@ mod tests {
                 target: target.clone(),
                 uri: req.uri().to_string(),
                 authorization: header("authorization"),
+                content_length: header("content-length"),
+                body: String::from_utf8_lossy(req.body().bytes().unwrap_or_default()).to_string(),
             });
             let response = match target.as_str() {
                 "AmazonAthena.GetWorkGroup" => {
@@ -523,7 +561,9 @@ mod tests {
         #[case("athena.catalog", "my_catalog")]
         #[case("athena.schema", "my_schema")]
         #[case("athena.auth.type", "profile")]
-        #[case("athena.output_location", "s3://bucket/prefix/")]
+        #[case("athena.statement.output_location", "s3://bucket/prefix/")]
+        #[case("athena.engine_version", "Athena engine version 3")]
+        #[case("athena.engine_version", "DuckDB")]
         fn test_can_get_a_set_option(#[case] key: &str, #[case] value: &str) {
             let mut db = AthenaDatabase::default();
             db.set_option(
@@ -535,6 +575,35 @@ mod tests {
             let result = db.get_option_string(OptionDatabase::Other(key.to_string()));
 
             assert_that!(result, ok(eq(value)));
+        }
+
+        #[rstest]
+        #[case::engine_version_4("Athena engine version 4")]
+        #[case::old_duckdb_name("Athena DuckDB")]
+        #[case::auto("AUTO")]
+        #[case::lowercase("duckdb")]
+        fn test_rejects_an_unknown_engine_version(#[case] value: &str) {
+            let mut db = AthenaDatabase::default();
+
+            let result = db.set_option(
+                OptionDatabase::Other("athena.engine_version".to_string()),
+                OptionValue::String(value.to_string()),
+            );
+
+            assert_that!(
+                result,
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        contains_substring("\"Athena engine version 3\", \"DuckDB\"")
+                    ),
+                ])
+            );
+            assert_that!(
+                db.get_option_string(OptionDatabase::Other("athena.engine_version".to_string())),
+                err(field!(&Error.status, eq(Status::NotFound)))
+            );
         }
     }
 
@@ -1507,6 +1576,297 @@ mod tests {
                         )
                     ])
                 );
+            }
+        }
+
+        mod with_an_engine_version_override {
+            use super::*;
+            use adbc_core::Statement;
+            use adbc_core::options::OptionStatement;
+
+            fn work_group_body(
+                enforces_configuration: bool,
+                effective_engine_version: &str,
+            ) -> String {
+                format!(
+                    r#"{{"WorkGroup": {{"Name": "primary", "Configuration": {{"EnforceWorkGroupConfiguration": {enforces_configuration}, "EngineVersion": {{"EffectiveEngineVersion": {effective_engine_version:?}}}}}}}}}"#
+                )
+            }
+
+            fn connect(
+                configured_db: &AthenaDatabase,
+                work_group_body: String,
+                ran_on: &'static str,
+            ) -> (Result<AthenaConnection>, Arc<Mutex<Vec<SentRequest>>>) {
+                let sent = Arc::new(Mutex::new(Vec::new()));
+                let recorded = Arc::clone(&sent);
+                let http_client = infallible_client_fn(move |req| {
+                    let header = |name: &str| {
+                        req.headers()
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    let target = header("x-amz-target");
+                    recorded
+                        .lock()
+                        .expect("recorded requests poisoned")
+                        .push(SentRequest {
+                            target: target.clone(),
+                            uri: req.uri().to_string(),
+                            authorization: header("authorization"),
+                            content_length: header("content-length"),
+                            body: String::from_utf8_lossy(req.body().bytes().unwrap_or_default())
+                                .to_string(),
+                        });
+                    let body = match target.as_str() {
+                        "AmazonAthena.GetWorkGroup" => work_group_body.clone(),
+                        "AmazonAthena.StartQueryExecution" => {
+                            r#"{"QueryExecutionId": "query-1"}"#.to_string()
+                        }
+                        "AmazonAthena.GetQueryExecution" if ran_on.is_empty() => {
+                            r#"{"QueryExecution": {"QueryExecutionId": "query-1", "SubstatementType": "INSERT", "Status": {"State": "SUCCEEDED"}}}"#.to_string()
+                        }
+                        "AmazonAthena.GetQueryExecution" => format!(
+                            r#"{{"QueryExecution": {{"QueryExecutionId": "query-1", "SubstatementType": "INSERT", "Status": {{"State": "SUCCEEDED"}}, "EngineVersion": {{"EffectiveEngineVersion": {ran_on:?}}}}}}}"#
+                        ),
+                        "AmazonAthena.GetQueryResults" => r#"{"UpdateCount": 3}"#.to_string(),
+                        _ => String::new(),
+                    };
+                    http::Response::builder()
+                        .status(200)
+                        .body(body)
+                        .expect("could not build response")
+                });
+                let builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                    .http_client(http_client)
+                    .retry_config(aws_config::retry::RetryConfig::disabled());
+                (configured_db.create_connection(vec![], builder), sent)
+            }
+
+            fn connected(
+                configured_db: &AthenaDatabase,
+                work_group_body: String,
+            ) -> AthenaConnection {
+                connect(configured_db, work_group_body, "")
+                    .0
+                    .expect("create_connection failed")
+            }
+
+            fn set_engine_version(db: &mut AthenaDatabase, engine_version: &str) {
+                db.set_option(
+                    OptionDatabase::Other("athena.engine_version".to_string()),
+                    OptionValue::String(engine_version.to_string()),
+                )
+                .expect("set_option failed");
+            }
+
+            fn engine_version_option(connection: &AthenaConnection) -> Result<String> {
+                connection
+                    .get_option_string(OptionConnection::Other("athena.engine_version".to_string()))
+            }
+
+            fn requests(sent: &Arc<Mutex<Vec<SentRequest>>>) -> Vec<SentRequest> {
+                sent.lock()
+                    .map(|recorded| recorded.clone())
+                    .expect("recorded requests poisoned")
+            }
+
+            fn insert_count_and_fetcher(
+                connection: &mut AthenaConnection,
+            ) -> (Result<Option<i64>>, String) {
+                let mut statement = connection.new_statement().expect("new_statement failed");
+                statement
+                    .set_sql_query("INSERT INTO t VALUES (1)")
+                    .expect("set_sql_query failed");
+                let count = statement.execute_update();
+                let fetcher = statement
+                    .get_option_string(OptionStatement::Other(
+                        "athena.statement.last_result_fetcher".to_string(),
+                    ))
+                    .unwrap_or_default();
+                (count, fetcher)
+            }
+
+            #[rstest]
+            #[case::engine_version_3_on_a_duckdb_work_group("DuckDB", "Athena engine version 3")]
+            #[case::duckdb_on_an_engine_version_3_work_group("Athena engine version 3", "DuckDB")]
+            fn test_reports_the_override_as_the_vendor_version(
+                mut configured_db: AthenaDatabase,
+                #[case] effective_engine_version: &str,
+                #[case] engine_version: &str,
+            ) {
+                set_engine_version(&mut configured_db, engine_version);
+
+                let connection = connected(
+                    &configured_db,
+                    work_group_body(false, effective_engine_version),
+                );
+
+                assert_that!(vendor_version(&connection), eq(engine_version));
+                assert_that!(engine_version_option(&connection), ok(eq(engine_version)));
+            }
+
+            #[rstest]
+            fn test_connects_when_the_work_group_engine_is_unrecognized(
+                mut configured_db: AthenaDatabase,
+            ) {
+                set_engine_version(&mut configured_db, "Athena engine version 3");
+
+                let connection = connected(
+                    &configured_db,
+                    work_group_body(false, "Athena engine version 4"),
+                );
+
+                assert_that!(vendor_version(&connection), eq("Athena engine version 3"));
+            }
+
+            #[rstest]
+            #[case::another_engine("DuckDB")]
+            #[case::an_unrecognized_engine("Athena engine version 4")]
+            fn test_rejects_the_override_when_the_work_group_enforces_another_engine(
+                mut configured_db: AthenaDatabase,
+                #[case] effective_engine_version: &str,
+            ) {
+                set_engine_version(&mut configured_db, "Athena engine version 3");
+
+                let (result, _) = connect(
+                    &configured_db,
+                    work_group_body(true, effective_engine_version),
+                    "",
+                );
+
+                assert_that!(
+                    result.map(|_| ()),
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidArguments)),
+                        field!(
+                            Error.message,
+                            contains_substring(
+                                "work group \"primary\" has EnforceWorkGroupConfiguration enabled"
+                            )
+                        )
+                    ])
+                );
+            }
+
+            #[rstest]
+            fn test_accepts_the_override_when_the_work_group_does_not_report_enforcement(
+                mut configured_db: AthenaDatabase,
+            ) {
+                set_engine_version(&mut configured_db, "Athena engine version 3");
+
+                let connection = connected(
+                    &configured_db,
+                    r#"{"WorkGroup": {"Name": "primary", "Configuration": {"EngineVersion": {"EffectiveEngineVersion": "DuckDB"}}}}"#.to_string(),
+                );
+
+                assert_that!(vendor_version(&connection), eq("Athena engine version 3"));
+            }
+
+            #[rstest]
+            fn test_accepts_the_override_naming_the_engine_of_a_work_group_enforcing_its_configuration(
+                mut configured_db: AthenaDatabase,
+            ) {
+                set_engine_version(&mut configured_db, "DuckDB");
+
+                let connection = connected(&configured_db, work_group_body(true, "DuckDB"));
+
+                assert_that!(engine_version_option(&connection), ok(eq("DuckDB")));
+            }
+
+            #[rstest]
+            fn test_sends_the_override_as_the_engine_version_of_a_query(
+                mut configured_db: AthenaDatabase,
+            ) {
+                set_engine_version(&mut configured_db, "Athena engine version 3");
+                let (connection, sent) = connect(
+                    &configured_db,
+                    work_group_body(false, "DuckDB"),
+                    "Athena engine version 3",
+                );
+                let mut connection = connection.expect("create_connection failed");
+
+                let _ = insert_count_and_fetcher(&mut connection);
+
+                let started = requests(&sent)
+                    .into_iter()
+                    .filter(|request| request.target == "AmazonAthena.StartQueryExecution")
+                    .collect::<Vec<_>>();
+                assert_that!(started, len(eq(1)));
+                let body: serde_json::Value = serde_json::from_str(&started[0].body)
+                    .expect("StartQueryExecution body is not JSON");
+                assert_that!(body["EngineVersion"], eq("Athena engine version 3"));
+                assert_that!(body["WorkGroup"], eq("primary"));
+                assert_that!(body["QueryString"], eq("INSERT INTO t VALUES (1)"));
+                assert_that!(
+                    started[0].content_length,
+                    eq(&started[0].body.len().to_string())
+                );
+            }
+
+            #[rstest]
+            fn test_fetches_results_the_way_the_override_engine_does(
+                mut configured_db: AthenaDatabase,
+            ) {
+                set_engine_version(&mut configured_db, "Athena engine version 3");
+                let (connection, sent) = connect(
+                    &configured_db,
+                    work_group_body(false, "DuckDB"),
+                    "Athena engine version 3",
+                );
+                let mut connection = connection.expect("create_connection failed");
+
+                let (count, fetcher) = insert_count_and_fetcher(&mut connection);
+
+                assert_that!(count, ok(some(eq(&3))));
+                assert_that!(fetcher, eq("GetQueryResults"));
+                assert_that!(
+                    requests(&sent)
+                        .into_iter()
+                        .map(|request| request.uri)
+                        .collect::<Vec<_>>(),
+                    not(contains(contains_substring("result-stream")))
+                );
+            }
+
+            #[rstest]
+            fn test_fails_a_query_the_service_ran_on_another_engine(
+                mut configured_db: AthenaDatabase,
+            ) {
+                set_engine_version(&mut configured_db, "Athena engine version 3");
+                let (connection, _) =
+                    connect(&configured_db, work_group_body(false, "DuckDB"), "DuckDB");
+                let mut connection = connection.expect("create_connection failed");
+
+                let (count, _) = insert_count_and_fetcher(&mut connection);
+
+                assert_that!(
+                    count,
+                    err(all![
+                        field!(&Error.status, eq(Status::InvalidState)),
+                        field!(
+                            Error.message,
+                            contains_substring(
+                                "ran on \"DuckDB\" instead of athena.engine_version"
+                            )
+                        )
+                    ])
+                );
+            }
+
+            #[rstest]
+            fn test_reads_results_when_the_service_reports_no_engine_version(
+                mut configured_db: AthenaDatabase,
+            ) {
+                set_engine_version(&mut configured_db, "Athena engine version 3");
+                let (connection, _) = connect(&configured_db, work_group_body(false, "DuckDB"), "");
+                let mut connection = connection.expect("create_connection failed");
+
+                let (count, _) = insert_count_and_fetcher(&mut connection);
+
+                assert_that!(count, ok(some(eq(&3))));
             }
         }
     }

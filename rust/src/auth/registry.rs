@@ -15,6 +15,7 @@
 use super::options::AuthOptions;
 use super::types::access_key::ACCESS_KEY;
 use super::types::iam::IAM;
+use super::types::jwt_role::JWT_ROLE;
 use super::types::profile::PROFILE_AUTH;
 use super::types::sagemaker_iam::SAGEMAKER_IAM;
 use crate::error::ErrorHelper;
@@ -46,7 +47,7 @@ pub(crate) struct AuthInputs<'a> {
     pub(crate) work_group: &'a str,
 }
 
-static AUTH_TYPES: &[&AuthType] = &[&IAM, &ACCESS_KEY, &PROFILE_AUTH, &SAGEMAKER_IAM];
+static AUTH_TYPES: &[&AuthType] = &[&IAM, &ACCESS_KEY, &PROFILE_AUTH, &JWT_ROLE, &SAGEMAKER_IAM];
 
 pub(crate) static DEFAULT: &AuthType = &IAM;
 

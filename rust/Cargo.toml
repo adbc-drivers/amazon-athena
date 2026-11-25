@@ -39,6 +39,10 @@ aws-sdk-glue = { version = "1.185.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
+aws-sdk-sts = { version = "1.120.0", default-features = false, features = [
+    "default-https-client",
+    "rt-tokio",
+] }
 aws-runtime = "1"
 aws-smithy-runtime = { version = "1", features = ["client"] }
 aws-smithy-runtime-api = "1"
@@ -70,6 +74,10 @@ debug = true
 # performance of exception handling might be affected" but this isn't a big
 # deal
 linker_messages = "allow"
+
+[lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"
 
 [dev-dependencies]
 aws-config = { version = "1.12.0", features = ["test-util"] }

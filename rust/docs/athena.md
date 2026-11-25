@@ -54,7 +54,8 @@ No connection string is necessary to use the driver. Instead, make sure you are 
 from adbc_driver_manager import dbapi
 
 dbapi.connect(
-    driver="athena", db_kwargs={"athena.output_location": "s3://my-example-bucket/"}
+    driver="athena",
+    db_kwargs={"athena.statement.output_location": "s3://my-example-bucket/"},
 )
 ```
 
@@ -90,7 +91,7 @@ from adbc_driver_manager import dbapi
 dbapi.connect(
     driver="athena",
     uri="athena://my-work-group",
-    db_kwargs={"athena.output_location": "s3://my-example-bucket/"},
+    db_kwargs={"athena.statement.output_location": "s3://my-example-bucket/"},
 )
 ```
 
@@ -108,7 +109,7 @@ dbapi.connect(
 
 ### Options Affecting Queries
 
-``athena.output_location``
+``athena.statement.output_location``
 : Type: string. Default: not set.
 
   S3 URI where Athena writes query results (e.g., `s3://my-bucket/prefix/`).
@@ -132,9 +133,8 @@ dbapi.connect(
   and `GetQueryResults` otherwise. Values are case-insensitive.
 
   `GetQueryResultStream` is rejected on engine version 3. A stream the service
-  refuses fails the statement; there is no fallback. On the DuckDB engine,
-  `GetQueryResults` returns every column as a string and the stream returns
-  the engine's Arrow types.
+  refuses fails the statement; there is no fallback. `GetQueryResults`
+  decodes the result text into the Arrow types.
 
   `execute_update` reports a row count for update-count statements (the
   `SubstatementType` values Athena lists as returning no result rows:
@@ -149,6 +149,9 @@ dbapi.connect(
 
   `athena.statement.last_result_fetcher` can be read on a statement after it
   ran and names the fetcher used: `GetQueryResults` or `GetQueryResultStream`.
+
+``athena.engine_version``
+: Type: string (`"Athena engine version 3"` or `"DuckDB"`). Default: not set.
 
 ### Options Affecting API Requests
 
@@ -183,11 +186,15 @@ dbapi.connect(
 
   How the driver gets AWS credentials: `iam` (the AWS SDK default credential
   chain), `access_key` (the keys in `athena.auth.access_key.*`), `profile`
-  (the shared-config profile in `athena.auth.profile.profile_name`) or
-  `sagemaker_iam` (the credentials of an Athena connection of a SageMaker
-  Unified Studio project, see below). Case-insensitive. Each auth type reads
-  only the options under `athena.auth.<type>.`; setting an option of another
-  auth type fails the connection.
+  (the shared-config profile in `athena.auth.profile.profile_name`), `jwt_role`
+  (an IAM role assumed with a JSON Web Token; see
+  [Options Affecting JWT Authentication](#options-affecting-jwt-authentication))
+  or `sagemaker_iam` (the credentials of an Athena connection of a SageMaker
+  Unified Studio project; see
+  [Options Affecting SageMaker Unified Studio Authentication](#options-affecting-sagemaker-unified-studio-authentication)).
+  Case-insensitive.
+  Each auth type reads only the options under `athena.auth.<type>.`; setting
+  an option of another auth type fails the connection.
 
 ``athena.auth.profile.profile_name``
 : Type: string. Default: not set. Required when `athena.auth.type` is
@@ -216,6 +223,35 @@ dbapi.connect(
 
   AWS session token, for short-lived credentials. Used when `athena.auth.type`
   is `access_key`.
+
+### Options Affecting JWT Authentication
+
+With `athena.auth.type` set to `jwt_role`, Athena and Glue requests are signed
+with the credentials of an IAM role assumed with a JSON Web Token
+(`sts:AssumeRoleWithWebIdentity`); no other AWS credentials are needed. The
+role's trust policy must allow the identity provider that issued the token.
+Once the token expires, open a new connection with a new token.
+
+``athena.auth.jwt_role.web_identity_token``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+
+  The JWT itself, not a path to a file.
+
+``athena.auth.jwt_role.role_arn``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+
+  ARN of the IAM role to assume.
+
+``athena.auth.jwt_role.role_session_name``
+: Type: string. Default: not set. Required when `athena.auth.type` is `jwt_role`.
+
+  Name of the role session, which appears in AWS CloudTrail.
+
+``athena.auth.jwt_role.role_session_duration_seconds``
+: Type: string. Default: not set (STS uses 3600).
+
+  How long the role credentials last, in seconds, such as `"3600"`. Must be
+  within the range the role allows.
 
 ### Options Affecting SageMaker Unified Studio Authentication
 

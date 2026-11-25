@@ -15,6 +15,7 @@
 mod auth;
 mod backoff;
 mod batch_reader;
+mod column_types;
 mod connection;
 mod database;
 mod driver;

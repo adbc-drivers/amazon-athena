@@ -21,9 +21,9 @@ Authentication lives in `rust/src/auth/`. Everything there is crate-private.
 Each `athena.auth.type` value is one entry in the registry. The registry's
 shared machinery (`AuthType`, `AUTH_TYPES`, `lookup`, option validation)
 lives in `auth/registry.rs`; each entry lives in its own module under
-`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`, `sagemaker_iam.rs`)
-with any option keys it adds, its build function and its tests. An entry
-declares:
+`auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`, `jwt_role.rs`,
+`sagemaker_iam.rs`) with any option keys it adds, its build function and its
+tests. An entry declares:
 
 - its name (`lookup` ignores ASCII case and maps an empty value to `iam`),
 - the options it accepts, which of them are required, and which are
@@ -71,6 +71,13 @@ the connection. Other sources are used only when the profile names them
 
 `access_key` returns a provider over static credentials. The base config
 still builds the default chain; `access_key` does not use it.
+
+`jwt_role` runs two stages:
+
+- `StaticJwt` turns the `web_identity_token` option into a `Jwt`.
+- `WebIdentity` takes that `Jwt` and returns a provider that calls STS
+  `AssumeRoleWithWebIdentity` (unsigned) with it, the role ARN, session name
+  and optional duration.
 
 ## sagemaker_iam
 
@@ -135,14 +142,15 @@ function, in its module under `auth/types/`, constructs its stages from the
 options and runs them.
 
 Each stage has its own file under `auth/stages/` (`default_chain.rs`,
-`profile_chain.rs`, `static_keys.rs`, `datazone_vending.rs`), and the auth
-types compose them:
+`profile_chain.rs`, `static_keys.rs`, `static_jwt.rs`, `web_identity.rs`,
+`datazone_vending.rs`), and the auth types compose them:
 
 | Auth type | Pipeline | Stage config |
 |---|---|---|
 | `iam` | `DefaultChain` | the base config |
 | `access_key` | `StaticKeys` | access key id, secret access key, session token |
 | `profile` | `ProfileChain` | the profile name, the base config and the loader's profile files |
+| `jwt_role` | `StaticJwt`, then `WebIdentity` | the token; the base config, the role ARN, the session name and the duration |
 | `sagemaker_iam` | the selected `DefaultChain`, `StaticKeys` or `ProfileChain`, then `DataZoneVending` | the selected source's options, then the base config, domain and project ids, domain region, endpoint and work group |
 
 Stages are synchronous and run when the connection is built.

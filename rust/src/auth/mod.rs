@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod jwt;
 pub(crate) mod options;
 mod pipeline;
 pub(crate) mod registry;
 mod select;
 mod stages;
+mod sts;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod types;

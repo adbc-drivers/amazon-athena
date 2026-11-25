@@ -78,6 +78,7 @@ pub(crate) struct ConnectionConfiguration {
     pub(crate) reuse_results: bool,
     pub(crate) reuse_results_max_age_minutes: Option<i32>,
     pub(crate) aws_region: Option<String>,
+    pub(crate) engine_version: Option<&'static EngineProfile>,
 }
 
 impl Default for ConnectionConfiguration {
@@ -92,6 +93,7 @@ impl Default for ConnectionConfiguration {
             reuse_results: false,
             reuse_results_max_age_minutes: None,
             aws_region: None,
+            engine_version: None,
         }
     }
 }
@@ -130,11 +132,11 @@ pub(crate) fn validate_execution_mode(
         .to_adbc())
 }
 
-/// Validate a value for `athena.output_location`.
+/// Validate a value for `athena.statement.output_location`.
 pub(crate) fn validate_output_location(value: &str) -> Result<()> {
     if !value.starts_with("s3://") {
         return Err(ErrorHelper::invalid_argument()
-            .context("set athena.output_location")
+            .context("set athena.statement.output_location")
             .message("value must start with s3://")
             .to_adbc());
     }
@@ -156,7 +158,7 @@ impl ConnectionConfiguration {
     /// or an error if the key is recognised but the value is invalid.
     pub(crate) fn try_set_option(&mut self, key: &str, value: &OptionValue) -> Result<bool> {
         match key {
-            "athena.output_location" => {
+            "athena.statement.output_location" => {
                 let v = ErrorHelper::option_as_string(&key, value)?;
                 validate_output_location(v)?;
                 self.output_location = Some(v.to_string());
@@ -177,15 +179,15 @@ impl ConnectionConfiguration {
                 })?;
                 Ok(true)
             }
-            "athena.query.reuse_results" => {
+            "athena.statement.result_reuse_by_age.enabled" => {
                 self.reuse_results = ErrorHelper::option_as_bool(&key, value)?;
                 Ok(true)
             }
-            "athena.query.reuse_results.max_age_minutes" => {
+            "athena.statement.result_reuse_by_age.max_age_in_minutes" => {
                 let n = ErrorHelper::option_as_int(&key, value)?;
                 if !(1..=10080).contains(&n) {
                     return Err(ErrorHelper::invalid_argument()
-                        .context("set athena.query.reuse_results.max_age_minutes")
+                        .context("set athena.statement.result_reuse_by_age.max_age_in_minutes")
                         .message("value must be between 1 and 10080 (inclusive)")
                         .to_adbc());
                 }
@@ -203,15 +205,20 @@ impl ConnectionConfiguration {
         // TODO(lidavidm): implement generic converter for OptionValue in
         // driverbase so we don't have to stringify here
         match key {
-            "athena.output_location" => self.output_location.clone().map(Ok),
+            "athena.statement.output_location" => self.output_location.clone().map(Ok),
             "athena.statement.result_fetcher" => Some(Ok(self.execution_mode.to_string())),
+            "athena.engine_version" => self
+                .engine_version
+                .map(|engine| Ok(engine.version_string().to_string())),
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),
             "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
             "athena.aws.region" => self.aws_region.clone().map(Ok),
-            "athena.query.reuse_results" => Some(Ok(self.reuse_results.to_string())),
-            "athena.query.reuse_results.max_age_minutes" => self
+            "athena.statement.result_reuse_by_age.enabled" => {
+                Some(Ok(self.reuse_results.to_string()))
+            }
+            "athena.statement.result_reuse_by_age.max_age_in_minutes" => self
                 .reuse_results_max_age_minutes
                 .map(|v| Ok(v.to_string())),
             _ => None,
