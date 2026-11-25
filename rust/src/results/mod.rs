@@ -91,7 +91,6 @@ impl ResultFetcher for GetQueryResults {
             state.client.clone(),
             query_id.to_string(),
             state.rt.handle().clone(),
-            state.connection_configuration.read_batch_rows,
             state.engine.result_decoding(storage),
             cancel_token,
         )?))

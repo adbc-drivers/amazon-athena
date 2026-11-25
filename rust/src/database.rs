@@ -616,7 +616,6 @@ mod tests {
         use super::*;
 
         #[rstest]
-        #[case("athena.statement.read_batch_rows", "16384")]
         #[case("athena.work_group", "primary")]
         #[case("athena.auth.type", "iam")]
         fn test_returns_the_default(#[case] key: &str, #[case] expected: &str) {

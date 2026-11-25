@@ -74,7 +74,6 @@ pub(crate) struct ConnectionConfiguration {
     pub(crate) work_group: String,
     pub(crate) catalog: String,
     pub(crate) schema: String,
-    pub(crate) read_batch_rows: u32,
     pub(crate) reuse_results: bool,
     pub(crate) reuse_results_max_age_minutes: Option<i32>,
     pub(crate) aws_region: Option<String>,
@@ -89,7 +88,6 @@ impl Default for ConnectionConfiguration {
             work_group: "primary".to_string(),
             catalog: "AwsDataCatalog".to_string(),
             schema: "default".to_string(),
-            read_batch_rows: 16384,
             reuse_results: false,
             reuse_results_max_age_minutes: None,
             aws_region: None,
@@ -169,16 +167,6 @@ impl ConnectionConfiguration {
                 self.execution_mode = v.parse()?;
                 Ok(true)
             }
-            "athena.statement.read_batch_rows" => {
-                let v = ErrorHelper::option_as_string(&key, value)?;
-                self.read_batch_rows = v.parse::<u32>().map_err(|e| {
-                    ErrorHelper::invalid_argument()
-                        .context("set athena.statement.read_batch_rows")
-                        .message(format!("{e}"))
-                        .to_adbc()
-                })?;
-                Ok(true)
-            }
             "athena.statement.result_reuse_by_age.enabled" => {
                 self.reuse_results = ErrorHelper::option_as_bool(&key, value)?;
                 Ok(true)
@@ -213,7 +201,6 @@ impl ConnectionConfiguration {
             "athena.work_group" => Some(Ok(self.work_group.clone())),
             "athena.catalog" => Some(Ok(self.catalog.clone())),
             "athena.schema" => Some(Ok(self.schema.clone())),
-            "athena.statement.read_batch_rows" => Some(Ok(self.read_batch_rows.to_string())),
             "athena.aws.region" => self.aws_region.clone().map(Ok),
             "athena.statement.result_reuse_by_age.enabled" => {
                 Some(Ok(self.reuse_results.to_string()))
