@@ -39,6 +39,9 @@ pub struct AthenaDatabase {
     rt: Mutex<Option<Arc<Runtime>>>,
     connection_configuration: ConnectionConfiguration,
     profile_files: EnvConfigFiles,
+    /// Whether `athena.work_group` was set, which takes precedence over the
+    /// work group in the URI whichever is set first.
+    work_group_set: bool,
 }
 
 impl Default for AthenaDatabase {
@@ -51,6 +54,7 @@ impl Default for AthenaDatabase {
             glue_endpoint: None,
             connection_configuration: ConnectionConfiguration::default(),
             profile_files: EnvConfigFiles::default(),
+            work_group_set: false,
         }
     }
 }
@@ -313,7 +317,10 @@ impl Optionable for AthenaDatabase {
         match (&key, &value) {
             (OptionDatabase::Uri, _) => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                self.connection_configuration.work_group = parse_uri(v)?;
+                let work_group = parse_uri(v)?;
+                if !self.work_group_set {
+                    self.connection_configuration.work_group = work_group;
+                }
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.athena_endpoint" => {
@@ -342,6 +349,7 @@ impl Optionable for AthenaDatabase {
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.work_group" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.connection_configuration.work_group = v.to_string();
+                self.work_group_set = true;
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.engine_version" => {
@@ -679,7 +687,13 @@ mod tests {
             use super::*;
 
             fn workgroup_option_value_after_setting_uri(uri: &str) -> Result<String> {
-                let mut database = AthenaDatabase::default();
+                workgroup_option_value_after_setting_uri_on(&mut AthenaDatabase::default(), uri)
+            }
+
+            fn workgroup_option_value_after_setting_uri_on(
+                database: &mut AthenaDatabase,
+                uri: &str,
+            ) -> Result<String> {
                 database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()))?;
                 database.get_option_string(OptionDatabase::Other("athena.work_group".to_string()))
             }
@@ -696,6 +710,57 @@ mod tests {
                 let workgroup = workgroup_option_value_after_setting_uri("athena://");
 
                 assert_that!(workgroup, ok(eq("primary")));
+            }
+
+            #[rstest]
+            #[case::option_first(true)]
+            #[case::uri_first(false)]
+            fn test_the_work_group_option_takes_precedence(
+                #[case] option_first: bool,
+            ) -> Result<()> {
+                let mut database = AthenaDatabase::default();
+                let option = || {
+                    (
+                        OptionDatabase::Other("athena.work_group".to_string()),
+                        OptionValue::String("from_option".to_string()),
+                    )
+                };
+                let uri = || {
+                    (
+                        OptionDatabase::Uri,
+                        OptionValue::String("athena://from_uri".to_string()),
+                    )
+                };
+                let (first, second) = if option_first {
+                    (option(), uri())
+                } else {
+                    (uri(), option())
+                };
+
+                database.set_option(first.0, first.1)?;
+                database.set_option(second.0, second.1)?;
+
+                assert_that!(
+                    database
+                        .get_option_string(OptionDatabase::Other("athena.work_group".to_string())),
+                    ok(eq("from_option"))
+                );
+                Ok(())
+            }
+
+            #[test]
+            fn test_a_later_uri_replaces_the_work_group_of_an_earlier_one() -> Result<()> {
+                let mut database = AthenaDatabase::default();
+                database.set_option(
+                    OptionDatabase::Uri,
+                    OptionValue::String("athena://first".to_string()),
+                )?;
+
+                let workgroup =
+                    workgroup_option_value_after_setting_uri_on(&mut database, "athena://second");
+
+                assert_that!(workgroup, ok(eq("second")));
+                Ok(())
             }
 
             #[rstest]
