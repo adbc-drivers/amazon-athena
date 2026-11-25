@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod expiring_cache;
 mod jwt;
 pub(crate) mod options;
 mod pipeline;
 pub(crate) mod registry;
+mod select;
 mod stages;
 mod sts;
 #[cfg(test)]

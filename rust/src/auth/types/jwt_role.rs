@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, required, unchanged_base};
+use crate::auth::registry::{
+    AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec, required, unchanged_base,
+};
 use crate::auth::stages::static_jwt::StaticJwt;
 use crate::auth::stages::web_identity::WebIdentity;
 use crate::error::ErrorHelper;
@@ -53,6 +55,7 @@ pub(in crate::auth) static JWT_ROLE: AuthType = AuthType {
     ],
     configure_base: unchanged_base,
     build: build_jwt_role,
+    load_timeout: DEFAULT_LOAD_TIMEOUT,
 };
 
 fn build_jwt_role(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
@@ -131,6 +134,7 @@ mod tests {
                     options: &options,
                     base: &base,
                     profile_files: &build_empty_profile_files(),
+                    work_group: "primary",
                 })
                 .unwrap_or_else(|e| panic!("build failed: {e}"));
 
@@ -174,6 +178,7 @@ mod tests {
                 options: &options,
                 base: &base,
                 profile_files: &build_empty_profile_files(),
+                work_group: "primary",
             });
 
             assert_that!(
