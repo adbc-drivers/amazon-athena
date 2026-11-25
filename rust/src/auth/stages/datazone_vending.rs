@@ -173,11 +173,9 @@ fn credentials(connection: GetConnectionOutput) -> provider::Result {
             connection.r#type.as_str()
         )));
     }
-    let Some(issued) = connection.connection_credentials else {
-        return Err(CredentialsError::provider_error(format!(
-            "connection {name:?} returned no credentials"
-        )));
-    };
+    let issued = connection.connection_credentials.ok_or_else(|| {
+        CredentialsError::provider_error(format!("connection {name:?} returned no credentials"))
+    })?;
     let (access_key_id, secret_access_key) = match (issued.access_key_id, issued.secret_access_key)
     {
         (Some(access_key_id), Some(secret_access_key))

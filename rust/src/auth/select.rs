@@ -65,15 +65,14 @@ fn entry_for_type<'r, Out>(
     options: &AuthOptions,
 ) -> Result<&'r StageEntry<Out>> {
     let type_key = format!("{prefix}.type");
-    let Some(value) = options.get(&type_key).filter(|value| !value.is_empty()) else {
-        return Err(invalid(format!("requires: {type_key}")));
-    };
-    let Some(picked) = registry
+    let value = options
+        .get(&type_key)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid(format!("requires: {type_key}")))?;
+    let picked = registry
         .iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(value))
-    else {
-        return Err(invalid(format!("invalid {type_key}: {value:?}")));
-    };
+        .ok_or_else(|| invalid(format!("invalid {type_key}: {value:?}")))?;
     for entry in registry.iter().filter(|entry| entry.name != picked.name) {
         let sibling = format!("{prefix}.{}.", entry.name);
         if let Some(key) = options.keys().find(|key| key.starts_with(&sibling)) {
