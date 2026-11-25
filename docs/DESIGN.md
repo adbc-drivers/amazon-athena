@@ -373,6 +373,15 @@ Athena's 256-character limit, are not pushed down (the latter with a warning). B
 connection's workgroup. A database that returns `MetadataException` is skipped
 with a warning rather than failing the whole call.
 
+The lookups take shorter names than catalogs, databases and tables can have,
+and Athena rejects a longer name with an `InvalidRequestException`.
+`GetDatabase` and `GetTableMetadata` accept database and table names up to 128
+characters, while Glue allows 255; `GetDataCatalog` accepts catalog names up
+to 256 characters and Glue's `GetCatalog` IDs up to 255. A filter without
+wildcards that is longer than a lookup accepts is never looked up: the names
+are listed and matched instead. A table lookup in a database whose name is
+longer than 128 characters is listed the same way.
+
 Athena reports a refused metadata call in one of two ways. When Athena itself
 refuses (for example without `athena:GetDatabase`), the call fails with a
 top-level `AccessDeniedException`. When Glue or Lake Formation refuses (for

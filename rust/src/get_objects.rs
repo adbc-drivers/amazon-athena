@@ -38,6 +38,16 @@ const GLUE_VIEW_TYPE: &str = "VIRTUAL_VIEW";
 const DEFAULT_CATALOG: &str = "AwsDataCatalog";
 /// Maximum length of the `ListTableMetadata` `Expression` parameter.
 const MAX_EXPRESSION_LENGTH: usize = 256;
+/// Maximum length of the catalog name both `GetDataCatalog` (256) and Glue's
+/// `GetCatalog` (255) accept.
+const MAX_CATALOG_LOOKUP_NAME_LENGTH: usize = 255;
+/// Maximum length of the database and table names `GetDatabase`,
+/// `GetTableMetadata` and `ListTableMetadata` accept. Glue allows longer names.
+const MAX_LOOKUP_NAME_LENGTH: usize = 128;
+
+fn longer_than(name: &str, limit: usize) -> bool {
+    name.chars().count() > limit
+}
 
 /// Athena's implementation of driverbase's [`GetObjectsImpl`], which
 /// `driverbase::get_objects::get_objects` drives to build the result of
@@ -94,8 +104,9 @@ struct AthenaCatalog {
 enum Lookup {
     Found(String),
     NotFound,
-    /// The lookup was not allowed, so the names have to be listed instead.
-    Denied,
+    /// The lookup cannot answer, because it was not allowed or cannot take the
+    /// name, so the names have to be listed instead.
+    ListInstead,
 }
 
 /// Convert a Glue catalog ID (`<account>:<name>`) into the catalog name Athena
@@ -322,7 +333,7 @@ impl AthenaGetObjects {
             return match self.rt_handle.block_on(self.find_catalog(&name))? {
                 Lookup::Found(name) => Ok(vec![name]),
                 Lookup::NotFound => Ok(vec![]),
-                Lookup::Denied => self.rt_handle.block_on(self.find_listed_catalog(name)),
+                Lookup::ListInstead => self.rt_handle.block_on(self.find_listed_catalog(name)),
             };
         }
         let filter = filter.map(CatalogFilter::new).transpose()?;
@@ -365,6 +376,9 @@ impl AthenaGetObjects {
             self.record_glue_backed(DEFAULT_CATALOG);
             return Ok(Lookup::Found(DEFAULT_CATALOG.to_string()));
         }
+        if longer_than(name, MAX_CATALOG_LOOKUP_NAME_LENGTH) {
+            return Ok(Lookup::ListInstead);
+        }
         let athena_lookup = self
             .client
             .get_data_catalog()
@@ -394,7 +408,7 @@ impl AthenaGetObjects {
                         "could not look up Athena catalog, listing catalogs instead: {}",
                         err.message().unwrap_or_default()
                     );
-                    Ok(Some(Lookup::Denied))
+                    Ok(Some(Lookup::ListInstead))
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get data catalog")),
             })?;
@@ -421,7 +435,7 @@ impl AthenaGetObjects {
                         catalog = name,
                         "could not look up Glue catalog, listing catalogs instead: {err}"
                     );
-                    Ok(Lookup::Denied)
+                    Ok(Lookup::ListInstead)
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get Glue catalog")),
             })
@@ -536,14 +550,14 @@ impl AthenaGetObjects {
             if name.is_empty() {
                 return Ok(vec![]);
             }
-            if self.is_glue_backed(catalog) {
+            if self.is_glue_backed(catalog) && !longer_than(&name, MAX_LOOKUP_NAME_LENGTH) {
                 match self
                     .rt_handle
                     .block_on(self.find_database(catalog, &name))?
                 {
                     Lookup::Found(name) => return Ok(vec![name]),
                     Lookup::NotFound => return Ok(vec![]),
-                    Lookup::Denied => {}
+                    Lookup::ListInstead => {}
                 }
             }
             return Ok(self
@@ -592,7 +606,7 @@ impl AthenaGetObjects {
                         "could not look up database, listing databases instead: {}",
                         err.message().unwrap_or_default()
                     );
-                    Ok(Lookup::Denied)
+                    Ok(Lookup::ListInstead)
                 }
                 Some(GetDatabaseError::MetadataException(err)) => {
                     tracing::warn!(catalog, "could not get database, skipping catalog: {err}");
@@ -605,7 +619,7 @@ impl AthenaGetObjects {
                         "could not look up database, listing databases instead: {}",
                         err.message().unwrap_or_default()
                     );
-                    Ok(Lookup::Denied)
+                    Ok(Lookup::ListInstead)
                 }
                 _ => Err(ErrorHelper::from_aws(e).context("get database")),
             })
@@ -650,8 +664,11 @@ impl AthenaGetObjects {
         if table_types.is_empty() || table_filter == Some("") {
             return Ok(vec![]);
         }
-        let tables = match table_filter {
-            Some(pattern) if !contains_wildcards(pattern) => {
+        let tables = match table_filter.filter(|pattern| !contains_wildcards(pattern)) {
+            Some(pattern)
+                if !longer_than(db_schema, MAX_LOOKUP_NAME_LENGTH)
+                    && !longer_than(&unescape_like(pattern), MAX_LOOKUP_NAME_LENGTH) =>
+            {
                 self.get_table(catalog, db_schema, &unescape_like(pattern))?
             }
             _ => self.list_tables(catalog, db_schema, table_filter)?,
@@ -955,6 +972,10 @@ mod tests {
         ErrorMetadata::builder().code(code).message(message).build()
     }
 
+    fn name_of_length(length: usize) -> String {
+        "a".repeat(length)
+    }
+
     fn metadata_exception() -> MetadataException {
         MetadataException::builder()
             .message("database not accessible")
@@ -1217,6 +1238,21 @@ mod tests {
                 let catalogs = get_objects.get_catalogs(Some(""));
 
                 assert_that!(catalogs, ok(is_empty()));
+            }
+
+            #[rstest]
+            #[case::longer_than_glue_accepts(256)]
+            #[case::longer_than_athena_accepts(257)]
+            fn test_lists_catalogs_for_a_name_longer_than_a_lookup_accepts(#[case] length: usize) {
+                let name = name_of_length(length);
+                let listed = name.clone();
+                let listing = mock!(Client::list_data_catalogs)
+                    .then_output(move || catalogs_page(&[&listed], None));
+                let (_rt, get_objects) = offline_get_objects_with_glue(&[&listing], &[]);
+
+                let catalogs = get_objects.get_catalogs(Some(&name));
+
+                assert_that!(catalogs, ok(elements_are![eq(&name)]));
             }
 
             #[rstest]
@@ -2149,6 +2185,32 @@ mod tests {
                 );
             }
 
+            #[test]
+            fn test_looks_up_a_name_as_long_as_get_database_accepts() {
+                let name = name_of_length(128);
+                let lookup = athena_has_database("registered");
+                let (_rt, get_objects) = offline_get_objects_in_glue_catalog(&[&lookup]);
+
+                get_objects
+                    .get_db_schemas("my_catalog", Some(&name))
+                    .unwrap();
+
+                assert_that!(lookup.num_calls(), eq(1));
+            }
+
+            #[test]
+            fn test_lists_databases_for_a_name_longer_than_get_database_accepts() {
+                let name = name_of_length(129);
+                let listed = name.clone();
+                let listing = mock!(Client::list_databases)
+                    .then_output(move || databases_page(&[&listed], None));
+                let (_rt, get_objects) = offline_get_objects_in_glue_catalog(&[&listing]);
+
+                let databases = get_objects.get_db_schemas("my_catalog", Some(&name));
+
+                assert_that!(databases, ok(elements_are![eq(&name)]));
+            }
+
             mod when_the_lookup_is_denied {
                 use super::*;
 
@@ -2646,6 +2708,29 @@ mod tests {
             }
         }
 
+        mod when_the_database_name_is_longer_than_athena_accepts {
+            use super::*;
+
+            #[test]
+            fn test_lists_the_tables_for_a_name_filter() {
+                let listing =
+                    list_tables(vec![table("orders", None, &[]), table("other", None, &[])]);
+                let (_rt, get_objects) = offline_get_objects(&[&listing]);
+
+                let tables = get_objects.get_tables(
+                    "AwsDataCatalog",
+                    &name_of_length(129),
+                    Some("orders"),
+                    None,
+                );
+
+                assert_that!(
+                    tables,
+                    ok(elements_are![field!(TableInfo.table_name, eq("orders"))])
+                );
+            }
+        }
+
         mod when_the_name_filter_has_no_wildcards {
             use super::*;
 
@@ -2776,6 +2861,33 @@ mod tests {
                         field!(&Error.status, eq(Status::InvalidArguments)),
                         field!(Error.message, contains_substring("get table metadata")),
                     ])
+                );
+            }
+
+            #[test]
+            fn test_gets_a_name_as_long_as_get_table_metadata_accepts() {
+                let name = name_of_length(128);
+                let lookup = get_table(table(&name, None, &[]));
+                let (_rt, get_objects) = offline_get_objects(&[&lookup]);
+
+                get_objects
+                    .get_tables("AwsDataCatalog", "default", Some(&name), None)
+                    .unwrap();
+
+                assert_that!(lookup.num_calls(), eq(1));
+            }
+
+            #[test]
+            fn test_lists_tables_for_a_name_longer_than_get_table_metadata_accepts() {
+                let name = name_of_length(129);
+                let listing = list_tables(vec![table(&name, None, &[]), table("other", None, &[])]);
+                let (_rt, get_objects) = offline_get_objects(&[&listing]);
+
+                let tables = get_objects.get_tables("AwsDataCatalog", "default", Some(&name), None);
+
+                assert_that!(
+                    tables,
+                    ok(elements_are![field!(TableInfo.table_name, eq(&name))])
                 );
             }
 
