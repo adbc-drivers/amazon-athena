@@ -128,6 +128,7 @@ handling for the options shared by database, connection and statement; each
 | `athena.auth.sagemaker_iam.profile.profile_name` | database only | Named profile, credentials only (required for type `"profile"`) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
+| `uri` | database only | `athena://[work-group]`; sets the work group, `"primary"` when the host is empty; `athena.work_group` takes precedence whichever is set first |
 | `athena.engine_version` | database only | `"Athena engine version 3"` or `"DuckDB"` (case-sensitive); runs queries on that engine instead of the work group's |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
 | `athena.schema` | database, connection (as `CurrentSchema`) | Glue database (schema) for the query execution context; default `"default"` |
