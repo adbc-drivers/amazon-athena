@@ -27,4 +27,48 @@ impl AuthOptions {
     pub(crate) fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)
     }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.values.keys().map(String::as_str)
+    }
+
+    /// The options under `prefix.`, keyed by the rest of their name.
+    pub(crate) fn under(&self, prefix: &str) -> AuthOptions {
+        let prefix = format!("{prefix}.");
+        AuthOptions {
+            values: self
+                .values
+                .iter()
+                .filter_map(|(key, value)| {
+                    key.strip_prefix(&prefix)
+                        .map(|rest| (rest.to_string(), value.clone()))
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::auth::test_support::build_options;
+    use googletest::prelude::*;
+
+    #[test]
+    fn test_keeps_only_the_options_under_the_prefix_without_it() {
+        let options = build_options(&[
+            ("athena.auth.x.k", "under"),
+            ("athena.auth.y.k", "outside"),
+            ("athena.auth.xy.k", "shares the text"),
+        ]);
+
+        let under = options.under("athena.auth.x");
+
+        assert_that!(
+            under
+                .keys()
+                .map(|key| (key, under.get(key)))
+                .collect::<Vec<_>>(),
+            eq(&vec![("k", Some("under"))])
+        );
+    }
 }

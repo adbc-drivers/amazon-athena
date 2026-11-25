@@ -74,6 +74,7 @@ pub(crate) async fn resolve_auth_type(
             options,
             base,
             profile_files: &build_empty_profile_files(),
+            work_group: "primary",
         })
         .unwrap_or_else(|e| panic!("build failed: {e}"))
         .provide_credentials()

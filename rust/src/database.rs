@@ -22,7 +22,7 @@ use crate::state::{AthenaState, ConnectionConfiguration, validate_execution_mode
 use adbc_core::error::{Error, Result};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Optionable};
-use aws_config::ConfigLoader;
+use aws_config::{ConfigLoader, SdkConfig};
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_sdk_athena::config::IdentityCache;
 use aws_sdk_athena::operation::get_work_group::GetWorkGroupError;
@@ -91,6 +91,15 @@ fn parse_uri(uri: &str) -> Result<String> {
 }
 
 impl AthenaDatabase {
+    fn auth_inputs<'a>(&'a self, base: &'a SdkConfig) -> AuthInputs<'a> {
+        AuthInputs {
+            options: &self.auth_options,
+            base,
+            profile_files: &self.profile_files,
+            work_group: &self.connection_configuration.work_group,
+        }
+    }
+
     fn create_connection(
         &self,
         _opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
@@ -143,20 +152,13 @@ impl AthenaDatabase {
                 builder.profile_files(self.profile_files.clone()),
                 auth_options,
             );
-            // XXX: it seems getting credentials can be very slow, and leads
-            // to confusing errors:
-            // https://github.com/awslabs/aws-sdk-rust/issues/1118
             builder = builder.identity_cache(
                 IdentityCache::lazy()
-                    .load_timeout(std::time::Duration::from_secs(30))
+                    .load_timeout(auth_type.load_timeout())
                     .build(),
             );
             let base = builder.load().await;
-            let provider = auth_type.build(AuthInputs {
-                options: auth_options,
-                base: &base,
-                profile_files: &self.profile_files,
-            })?;
+            let provider = auth_type.build(self.auth_inputs(&base))?;
             let config = base.to_builder().credentials_provider(provider).build();
             let credentials_provider = config.credentials_provider();
             let mut athena_config = aws_sdk_athena::config::Builder::from(&config);
@@ -1222,6 +1224,25 @@ mod tests {
                 authorization(&request),
                 contains_substring("/eu-west-3/athena/aws4_request")
             );
+        }
+    }
+
+    mod auth_inputs_test {
+        use super::*;
+
+        #[test]
+        fn test_passes_the_work_group_to_the_auth_type() {
+            let mut db = AthenaDatabase::default();
+            db.set_option(
+                OptionDatabase::Other("athena.work_group".to_string()),
+                OptionValue::String("analytics".to_string()),
+            )
+            .unwrap();
+            let base = SdkConfig::builder().build();
+
+            let inputs = db.auth_inputs(&base);
+
+            assert_that!(inputs.work_group, eq("analytics"));
         }
     }
 
