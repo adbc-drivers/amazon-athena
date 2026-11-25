@@ -35,59 +35,61 @@ def pytest_generate_tests(metafunc) -> None:
 
 
 # ---------------------------------------------------------------------------
-# athena.output_location
+# athena.statement.output_location
 # ---------------------------------------------------------------------------
 
 
 def test_output_location_database(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """athena.output_location set on the database should be retrievable."""
+    """athena.statement.output_location set on the database should be retrievable."""
     location = "s3://example-bucket/prefix/"
     params = {
         **db_kwargs,
-        "athena.output_location": location,
+        "athena.statement.output_location": location,
     }
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
-        got = db.get_option("athena.output_location")
+        got = db.get_option("athena.statement.output_location")
         assert got == location
 
 
 def test_output_location_connection(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """athena.output_location set on the connection should be retrievable."""
+    """athena.statement.output_location set on the connection should be retrievable."""
     location = "s3://example-bucket/connection-prefix/"
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
     ):
-        conn.set_options(**{"athena.output_location": location})
-        got = conn.get_option("athena.output_location")
+        conn.set_options(**{"athena.statement.output_location": location})
+        got = conn.get_option("athena.statement.output_location")
         assert got == location
 
 
 def test_output_location_statement(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """athena.output_location set on a statement should be retrievable."""
+    """athena.statement.output_location set on a statement should be retrievable."""
     location = "s3://example-bucket/statement-prefix/"
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
-        stmt.set_options(**{"athena.output_location": location})
-        got = stmt.get_option("athena.output_location")
+        stmt.set_options(**{"athena.statement.output_location": location})
+        got = stmt.get_option("athena.statement.output_location")
         assert got == location
 
 
 def test_output_location_validation(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Setting athena.output_location to a non-s3:// value should fail."""
-    params = {k: v for k, v in db_kwargs.items() if k != "athena.output_location"}
-    params["athena.output_location"] = "not-s3://bucket/"
+    """Setting athena.statement.output_location to a non-s3:// value should fail."""
+    params = {
+        k: v for k, v in db_kwargs.items() if k != "athena.statement.output_location"
+    }
+    params["athena.statement.output_location"] = "not-s3://bucket/"
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="s3://"):
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
 
@@ -223,6 +225,66 @@ def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
             cur.execute("SELECT 1 AS n")
             assert cur.fetchall() == [(1,)]
             assert cur.adbc_statement.get_option(option) == "GetQueryResultStream"
+
+
+# ---------------------------------------------------------------------------
+# athena.engine_version
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value", ["Athena engine version 4", "Athena DuckDB", "AUTO", "duckdb"]
+)
+def test_engine_version_invalid(
+    db_kwargs: dict[str, typing.Any], driver_path: str, value: str
+) -> None:
+    """Setting athena.engine_version to anything but an engine's exact name fails."""
+    params = {**db_kwargs, "athena.engine_version": value}
+    with pytest.raises(
+        adbc_driver_manager.ProgrammingError,
+        match='value must be one of "Athena engine version 3", "DuckDB"',
+    ):
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
+
+
+def test_engine_version_set_on_database(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """athena.engine_version naming the connection's own engine is accepted by
+    the service and readable from the database and the connection."""
+    with adbc_driver_manager.dbapi.connect(
+        driver=driver_path, db_kwargs=db_kwargs, autocommit=True
+    ) as conn:
+        engine_version = conn.adbc_get_info()["vendor_version"]
+    params = {**db_kwargs, "athena.engine_version": engine_version}
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
+        assert db.get_option("athena.engine_version") == engine_version
+        with adbc_driver_manager.AdbcConnection(db) as conn:
+            assert conn.get_option("athena.engine_version") == engine_version
+    with adbc_driver_manager.dbapi.connect(
+        driver=driver_path, db_kwargs=params, autocommit=True
+    ) as conn:
+        assert conn.adbc_get_info()["vendor_version"] == engine_version
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 AS n")
+            assert cur.fetchall() == [(1,)]
+
+
+def test_engine_version_not_settable(
+    db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """athena.engine_version must not be settable on a connection or statement."""
+    with (
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
+        adbc_driver_manager.AdbcConnection(db) as conn,
+    ):
+        with pytest.raises(adbc_driver_manager.NotSupportedError):
+            conn.set_options(**{"athena.engine_version": "DuckDB"})
+        with (
+            adbc_driver_manager.AdbcStatement(conn) as stmt,
+            pytest.raises(adbc_driver_manager.NotSupportedError),
+        ):
+            stmt.set_options(**{"athena.engine_version": "DuckDB"})
 
 
 # ---------------------------------------------------------------------------
@@ -440,20 +502,22 @@ def test_execute_partitions(
 
 
 # ---------------------------------------------------------------------------
-# athena.query.reuse_results / athena.query.reuse_results.max_age_minutes
+# athena.statement.result_reuse_by_age.enabled / athena.statement.result_reuse_by_age.max_age_in_minutes
 # ---------------------------------------------------------------------------
 
 
 def test_reuse_results_default(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Default value of athena.query.reuse_results should be 'false'."""
+    """Default value of athena.statement.result_reuse_by_age.enabled should be 'false'."""
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
     ):
-        assert stmt.get_option("athena.query.reuse_results") == "false"
+        assert (
+            stmt.get_option("athena.statement.result_reuse_by_age.enabled") == "false"
+        )
 
 
 @pytest.mark.parametrize(
@@ -470,8 +534,8 @@ def test_reuse_results_default(
 def test_reuse_results_roundtrip(
     db_kwargs: dict[str, typing.Any], driver_path: str, level: str, value: str
 ) -> None:
-    """athena.query.reuse_results should be settable and retrievable at all levels."""
-    option = "athena.query.reuse_results"
+    """athena.statement.result_reuse_by_age.enabled should be settable and retrievable at all levels."""
+    option = "athena.statement.result_reuse_by_age.enabled"
     if level == "database":
         params = {**db_kwargs, option: value}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
@@ -496,14 +560,14 @@ def test_reuse_results_roundtrip(
 def test_reuse_results_invalid(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Setting athena.query.reuse_results to a non-boolean value should fail."""
+    """Setting athena.statement.result_reuse_by_age.enabled to a non-boolean value should fail."""
     with (
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db,
         adbc_driver_manager.AdbcConnection(db) as conn,
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
     ):
-        stmt.set_options(**{"athena.query.reuse_results": "yes"})
+        stmt.set_options(**{"athena.statement.result_reuse_by_age.enabled": "yes"})
 
 
 @pytest.mark.parametrize(
@@ -519,8 +583,8 @@ def test_reuse_results_invalid(
 def test_reuse_results_max_age_roundtrip(
     db_kwargs: dict[str, typing.Any], driver_path: str, level: str, value: str
 ) -> None:
-    """athena.query.reuse_results.max_age_minutes should be settable at all levels."""
-    option = "athena.query.reuse_results.max_age_minutes"
+    """athena.statement.result_reuse_by_age.max_age_in_minutes should be settable at all levels."""
+    option = "athena.statement.result_reuse_by_age.max_age_in_minutes"
     if level == "database":
         params = {**db_kwargs, option: value}
         with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
@@ -557,7 +621,7 @@ def test_reuse_results_max_age_unset(
             )
         ),
     ):
-        stmt.get_option("athena.query.reuse_results.max_age_minutes")
+        stmt.get_option("athena.statement.result_reuse_by_age.max_age_in_minutes")
 
 
 @pytest.mark.parametrize("value", ["0", "10081", "-1", "not_a_number"])
@@ -571,7 +635,9 @@ def test_reuse_results_max_age_invalid(
         adbc_driver_manager.AdbcStatement(conn) as stmt,
         pytest.raises(adbc_driver_manager.ProgrammingError),
     ):
-        stmt.set_options(**{"athena.query.reuse_results.max_age_minutes": value})
+        stmt.set_options(
+            **{"athena.statement.result_reuse_by_age.max_age_in_minutes": value}
+        )
 
 
 @pytest.fixture(scope="module")
@@ -600,10 +666,10 @@ def test_reuse_results_same_location(
     conn: adbc_driver_manager.dbapi.Connection,
     partitions_table: str,
 ) -> None:
-    """Running the same query twice with reuse_results=true should return the same S3 location."""
+    """Running the same query twice with result reuse enabled should return the same S3 location."""
     opts = {
         "athena.statement.result_fetcher": "GetQueryResults",
-        "athena.query.reuse_results": "true",
+        "athena.statement.result_reuse_by_age.enabled": "true",
     }
     query = f'SELECT * FROM "{partitions_table}"'
 

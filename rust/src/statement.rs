@@ -13,10 +13,12 @@
 // limitations under the License.
 
 use crate::backoff::Backoff;
-use crate::engine::SqlDialect;
+use crate::engine::{EngineProfile, SqlDialect};
 use crate::error::ErrorHelper;
 use crate::partition::PartitionDescriptor;
-use crate::results::{GetQueryResults, ResultFetcher, is_update_count_statement, select_fetcher};
+use crate::results::{
+    GetQueryResults, ResultFetcher, ResultStorage, is_update_count_statement, select_fetcher,
+};
 use crate::sql::{null_literals, placeholder_count, render_rows, schema_only_statement};
 use crate::state::{AthenaState, ConnectionConfiguration, ExecutionMode};
 use adbc_core::error::{Error, Result};
@@ -25,6 +27,7 @@ use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use aws_sdk_athena::Client;
+use aws_smithy_types::body::SdkBody;
 use driverbase::error::ErrorHelper as _;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -66,6 +69,12 @@ struct QueryResult {
     /// S3 URI where Athena wrote the result CSV; populated for all query types.
     output_location: Option<String>,
     substatement_type: Option<String>,
+}
+
+impl QueryResult {
+    fn storage(&self) -> ResultStorage {
+        ResultStorage::from_output_location(self.output_location.as_deref())
+    }
 }
 
 /// Submit a query to Athena and poll until it completes.
@@ -133,6 +142,26 @@ async fn submit_and_wait(
         return Err(cancelled_by_caller("start query execution"));
     }
 
+    let mut start_query = start_query.customize();
+    if let Some(engine) = connection_configuration.engine_version {
+        let member = format!(",\"EngineVersion\":\"{}\"}}", engine.version_string());
+        start_query = start_query.map_request(move |mut request| {
+            let body = request
+                .body()
+                .bytes()
+                .ok_or_else(|| std::io::Error::other("StartQueryExecution body is not buffered"))?;
+            let end = body.iter().rposition(|byte| *byte == b'}').ok_or_else(|| {
+                std::io::Error::other("StartQueryExecution body is not a JSON object")
+            })?;
+            let mut patched = body[..end].to_vec();
+            patched.extend_from_slice(member.as_bytes());
+            request
+                .headers_mut()
+                .insert("content-length", patched.len().to_string());
+            *request.body_mut() = SdkBody::from(patched);
+            Ok::<_, std::io::Error>(request)
+        });
+    }
     let start_resp = start_query.send().await.map_err(|e| {
         ErrorHelper::from_aws(e)
             .context("start query execution")
@@ -216,6 +245,21 @@ async fn submit_and_wait(
                     polls = poll_count,
                     "query succeeded",
                 );
+                if let Some(engine) = connection_configuration.engine_version
+                    && let Some(effective_engine_version) = execution
+                        .engine_version()
+                        .and_then(|ev| ev.effective_engine_version())
+                    && EngineProfile::from_version_string(effective_engine_version)
+                        .is_some_and(|ran_on| !std::ptr::eq(ran_on, engine))
+                {
+                    return Err(ErrorHelper::invalid_state()
+                        .context("execute query")
+                        .message(format!(
+                            "query {query_id:?} ran on {effective_engine_version:?} instead of athena.engine_version {:?}",
+                            engine.version_string()
+                        ))
+                        .to_adbc());
+                }
                 let output_location = execution
                     .result_configuration()
                     .and_then(|rc| rc.output_location())
@@ -270,7 +314,7 @@ impl QueryRunner {
             &self.current_query_id,
             reuse_results,
         ))?;
-        let fetcher = select_fetcher(&self.state, result.output_location.as_deref());
+        let fetcher = select_fetcher(&self.state, result.storage());
         Ok((result, fetcher))
     }
 
@@ -281,7 +325,12 @@ impl QueryRunner {
         reuse_results: bool,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let (result, fetcher) = self.run(query, parameters, reuse_results)?;
-        fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone())
+        fetcher.fetch(
+            &self.state,
+            &result.query_id,
+            result.storage(),
+            self.cancel_token.clone(),
+        )
     }
 }
 
@@ -449,6 +498,22 @@ impl AthenaStatement {
         Ok((result, fetcher))
     }
 
+    fn fetch_query(
+        &mut self,
+        query: &str,
+        parameters: &[String],
+        reuse_results: bool,
+    ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        let (result, fetcher) =
+            self.run_query_and_select_fetcher(query, parameters, reuse_results)?;
+        fetcher.fetch(
+            &self.state,
+            &result.query_id,
+            result.storage(),
+            self.cancel_token.clone(),
+        )
+    }
+
     fn placeholder_count(&self, query: &str) -> Result<usize> {
         match self.prepared_placeholders {
             Some(count) => Ok(count),
@@ -498,7 +563,12 @@ impl AthenaStatement {
                 .to_adbc()
         })?;
         let schema = GetQueryResults
-            .schema(&self.state, &result.query_id, self.cancel_token.clone())?
+            .schema(
+                &self.state,
+                &result.query_id,
+                ResultStorage::CustomerBucket,
+                self.cancel_token.clone(),
+            )?
             .as_ref()
             .clone();
         let query_id = result.query_id;
@@ -534,13 +604,10 @@ impl Statement for AthenaStatement {
         let query = self.require_query()?;
         let reuse_results = self.state.connection_configuration.reuse_results;
         let Some(mut rows) = self.take_bound_rows(&query)? else {
-            let (result, fetcher) =
-                self.run_query_and_select_fetcher(&query, &[], reuse_results)?;
-            return fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone());
+            return self.fetch_query(&query, &[], reuse_results);
         };
         let first = rows.next().ok_or_else(no_bound_rows)??;
-        let (result, fetcher) = self.run_query_and_select_fetcher(&query, &first, reuse_results)?;
-        let current = fetcher.fetch(&self.state, &result.query_id, self.cancel_token.clone())?;
+        let current = self.fetch_query(&query, &first, reuse_results)?;
         Ok(Box::new(ChainedResults {
             runner: self.runner(),
             query,
@@ -605,8 +672,12 @@ impl Statement for AthenaStatement {
                 };
                 let (result, fetcher) =
                     self.run_query_and_select_fetcher(&schema_only, &parameters, false)?;
-                let schema =
-                    fetcher.schema(&self.state, &result.query_id, self.cancel_token.clone())?;
+                let schema = fetcher.schema(
+                    &self.state,
+                    &result.query_id,
+                    result.storage(),
+                    self.cancel_token.clone(),
+                )?;
                 Ok(schema.as_ref().clone())
             }
             None => Ok(Schema::empty()),
@@ -848,12 +919,7 @@ mod tests {
     }
 
     fn two_row_body() -> Bytes {
-        let schema = Schema::new(vec![
-            Field::new("c_int", DataType::Int32, true).with_metadata(HashMap::from([(
-                "ATHENA:type".to_string(),
-                "INTEGER".to_string(),
-            )])),
-        ]);
+        let schema = Schema::new(vec![athena_field("c_int", DataType::Int32, "INTEGER")]);
         let batch = RecordBatch::try_new(
             Arc::new(schema.clone()),
             vec![Arc::new(Int32Array::from(vec![Some(3), None]))],
@@ -975,10 +1041,10 @@ mod tests {
     }
 
     fn athena_field(name: &str, data_type: DataType, athena_type: &str) -> Field {
-        Field::new(name, data_type, true).with_metadata(HashMap::from([(
-            "ATHENA:type".to_string(),
-            athena_type.to_string(),
-        )]))
+        Field::new(name, data_type, true).with_metadata(HashMap::from([
+            ("ATHENA:type".to_string(), athena_type.to_string()),
+            ("ATHENA:type_details".to_string(), athena_type.to_string()),
+        ]))
     }
 
     fn engine_v3() -> &'static EngineProfile {

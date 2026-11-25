@@ -54,7 +54,8 @@ No connection string is necessary to use the driver. Instead, make sure you are 
 from adbc_driver_manager import dbapi
 
 dbapi.connect(
-    driver="athena", db_kwargs={"athena.output_location": "s3://my-example-bucket/"}
+    driver="athena",
+    db_kwargs={"athena.statement.output_location": "s3://my-example-bucket/"},
 )
 ```
 
@@ -90,7 +91,7 @@ from adbc_driver_manager import dbapi
 dbapi.connect(
     driver="athena",
     uri="athena://my-work-group",
-    db_kwargs={"athena.output_location": "s3://my-example-bucket/"},
+    db_kwargs={"athena.statement.output_location": "s3://my-example-bucket/"},
 )
 ```
 
@@ -108,7 +109,7 @@ dbapi.connect(
 
 ### Options Affecting Queries
 
-``athena.output_location``
+``athena.statement.output_location``
 : Type: string. Default: not set.
 
   S3 URI where Athena writes query results (e.g., `s3://my-bucket/prefix/`).
@@ -132,9 +133,8 @@ dbapi.connect(
   and `GetQueryResults` otherwise. Values are case-insensitive.
 
   `GetQueryResultStream` is rejected on engine version 3. A stream the service
-  refuses fails the statement; there is no fallback. On the DuckDB engine,
-  `GetQueryResults` returns every column as a string and the stream returns
-  the engine's Arrow types.
+  refuses fails the statement; there is no fallback. `GetQueryResults`
+  decodes the result text into the Arrow types.
 
   `execute_update` reports a row count for update-count statements (the
   `SubstatementType` values Athena lists as returning no result rows:
@@ -149,6 +149,9 @@ dbapi.connect(
 
   `athena.statement.last_result_fetcher` can be read on a statement after it
   ran and names the fetcher used: `GetQueryResults` or `GetQueryResultStream`.
+
+``athena.engine_version``
+: Type: string (`"Athena engine version 3"` or `"DuckDB"`). Default: not set.
 
 ### Options Affecting API Requests
 

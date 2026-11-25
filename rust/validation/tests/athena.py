@@ -66,10 +66,13 @@ class AthenaQuirks(model.DriverQuirks):
     )
     setup = model.DriverSetup(
         database={
-            "athena.output_location": model.FromEnv(
+            "athena.statement.output_location": model.FromEnv(
                 "ATHENA_OUTPUT_LOCATION", optional=True
             ),
             "athena.work_group": model.FromEnv("ATHENA_WORK_GROUP", optional=True),
+            "athena.engine_version": model.FromEnv(
+                "ATHENA_ENGINE_VERSION", optional=True
+            ),
         },
         connection={},
         statement={},

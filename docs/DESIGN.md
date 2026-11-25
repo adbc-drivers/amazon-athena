@@ -25,17 +25,20 @@
 | `connection.rs` | `AthenaConnection` — implements `adbc_core::Connection` |
 | `statement.rs` | `AthenaStatement` — implements `adbc_core::Statement` |
 | `state.rs` | `AthenaState` — shared state cloned from connection into each statement |
-| `batch_reader.rs` | `AthenaBatchReader` (JSON API path) and `SingleBatchReader` |
+| `column_types/` | `TypeName`, the column type name parser; `glue_type_to_arrow`, the Glue column type mapping behind `get_table_schema` |
+| `batch_reader.rs` | `AthenaBatchReader`, the `GetQueryResults` text reader, the `CellDecoder` appenders it is given (`PrimitiveAppender<T>` and the boolean, string, binary and decimal ones), and `SingleBatchReader` |
 | `get_objects.rs` | `AthenaGetObjects` — implements `driverbase::GetObjectsImpl` |
 | `auth/` | Auth type registry, `AuthOptions` (the auth option values), one module per auth type, and the stages they chain; see [auth.md](auth.md) |
 | `engine/mod.rs` | `EngineProfile`, one static per recognized engine, resolved at connect and kept on `AthenaState` |
 | `engine/dialect.rs` | `SqlDialect`, an engine's SQL quoting and schema-only query; `TrinoDialect`, `DuckDbDialect` |
 | `engine/routing.rs` | `ResultRouting`, the result fetchers an engine accepts and the one `auto` selects on it; `TrinoRouting`, `DuckDbRouting` |
+| `engine/decoding/` | `ResultDecoding` and the shared scalar decoders (`mod.rs`); `TrinoDecoding` (`trino_decoding.rs`) and `DuckDbDecoding` (`duckdb_decoding.rs`), each engine's `ColumnInfo` to Arrow type and cell decoder mapping for `GetQueryResults` text, keyed by result storage |
 | `error.rs` | `ErrorHelper` marker type used as the driverbase error helper |
 | `backoff.rs` | `Backoff` — shared exponential-backoff-with-jitter utility used by all retry/timeout loops |
 | `results/mod.rs` | `ResultFetcher`: the two ways to read a finished query's results (`GetQueryResults`, `GetQueryResultStream`), their selection from the execution mode, the engine and the query's result storage |
 | `results/stream/mod.rs` | `ResultStreamClient`, the `GetQueryResultStream` call, with the endpoint resolution it needs, built at connect; `open_result_stream`, the entry point the fetcher calls. Everything the public SDK lacks for the stream lives here |
 | `results/stream/ipc_reader.rs` | `IpcReader`, the Arrow IPC stream reader that forwards the schema and batches as served, over `StreamBody`, the blocking `Read` adapter on the response body |
+| `results/wkb_from_wkt.rs` | `wkb_from_wkt`, the well-known text to well-known binary decoder for DuckDB `GEOMETRY` cells in a customer-managed bucket |
 | `sql/lexer.rs` | SQL lexer: `tokens` iterates a statement's tokens under the engine's `LexingRules` |
 | `sql/tokenizer.rs` | `tokenize`: a statement's placeholder count, leading keyword and unterminated tokens |
 | `sql/text.rs` | `placeholder_count` and `schema_only_statement` (the `LIMIT 0` wrapper behind `execute_schema`) |
@@ -97,7 +100,7 @@ handling for the options shared by database, connection and statement; each
 
 | Option | Levels | Notes |
 |---|---|---|
-| `athena.output_location` | database, connection, statement | Must start with `s3://` |
+| `athena.statement.output_location` | database, connection, statement | Must start with `s3://` |
 | `athena.aws.region` | database only | AWS region |
 | `athena.auth.type` | database only | `"iam"` (default), `"access_key"`, `"profile"`, `"jwt_role"` or `"jwt_identity_center"`; case-insensitive |
 | `athena.auth.profile.profile_name` | database only | Named profile (required for `"profile"`) |
@@ -116,11 +119,12 @@ handling for the options shared by database, connection and statement; each
 | `athena.auth.jwt_identity_center.idc_region` | database only | Region of the SSO-OIDC calls (optional, `"jwt_identity_center"`; default: the connection's region) |
 | `athena.statement.result_fetcher` | database, connection, statement | `"auto"` (default), `"GetQueryResults"` or `"GetQueryResultStream"`; case-insensitive |
 | `athena.work_group` | database only | Athena workgroup name; default `"primary"` |
+| `athena.engine_version` | database only | `"Athena engine version 3"` or `"DuckDB"` (case-sensitive); runs queries on that engine instead of the work group's |
 | `athena.catalog` | database, connection (as `CurrentCatalog`) | Glue data catalog for the query execution context; default `"AwsDataCatalog"` |
 | `athena.schema` | database, connection (as `CurrentSchema`) | Glue database (schema) for the query execution context; default `"default"` |
 | `athena.statement.read_batch_rows` | database, connection, statement | `GetQueryResults` API page size (clamped to 1000); default `16384` |
-| `athena.query.reuse_results` | database, connection, statement | Enable query result reuse (`"true"`/`"false"`); default `"false"` |
-| `athena.query.reuse_results.max_age_minutes` | database, connection, statement | Max age in minutes of a cached result to reuse; valid range 1–10080; default unset (AWS uses 60) |
+| `athena.statement.result_reuse_by_age.enabled` | database, connection, statement | Enable query result reuse (`"true"`/`"false"`); default `"false"` |
+| `athena.statement.result_reuse_by_age.max_age_in_minutes` | database, connection, statement | Max age in minutes of a cached result to reuse; valid range 1–10080; default unset (AWS uses 60) |
 | `athena.statement.last_result_fetcher` | statement (read only) | The fetcher the last statement used: `GetQueryResults` or `GetQueryResultStream` |
 
 ### Validation tests (`rust/validation/`)
@@ -205,7 +209,26 @@ Results are stored as a CSV file in S3 and then paged back through the `GetQuery
 - Does **not** require any user-managed S3 staging bucket
 - Schema is available via `ResultSetMetadata` → `ColumnInfo` (includes type name, precision, scale, nullable)
 
-**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration. On the DuckDB engine this path maps every column to `Utf8`.
+**Caveats:** String-to-Arrow conversion is required for every value, which is CPU-intensive for large result sets. However, this is the simplest approach and requires no additional configuration.
+
+Each column is decoded by the engine's `ResultDecoding` (`engine/decoding/`), selected with `state.engine.result_decoding(storage)`. It reads the `ColumnInfo` type name through `TypeName` (`column_types/`), maps its base to an Arrow type, writes the field metadata the stream fetcher writes (`ATHENA:type` with the bare type name, `ATHENA:type_details` with the full spelling, and `ATHENA:type_precision` and `ATHENA:type_scale` for decimals) and supplies the cell decoder. A name with text after its parameters, such as the `[]` list suffix, decodes as a string. The reader never names an engine.
+
+Engine version 3 keeps the Trino mapping above with the canonical names `VARBINARY` and `FLOAT`. DuckDB writes the service's spelling in `ATHENA:type_details` (`DECIMAL(18,3)`, `INTEGER[]`) and the bare name in `ATHENA:type` (`DECIMAL`, `ARRAY`), as the stream does, and decodes:
+
+| DuckDB type | Arrow type | Text |
+|---|---|---|
+| `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)` | as engine version 3 | as engine version 3; `inf`, `-inf` and `nan` are floats |
+| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | `UInt8` to `UInt64` | digits |
+| `HUGEINT` | `Decimal128(38, 0)` | digits over the full `i128` range, as in DuckDB's own Arrow export |
+| `DATE` | `Date32` | `YYYY-MM-DD`, wide years, ` (BC)` suffix; `infinity` is `2147483647`, `-infinity` is `-2147483647` |
+| `TIME`, `TIME_NS` | `Time64(us)`, `Time64(ns)` | `HH:MM:SS[.f]`; `24:00:00` is `86400000000` microseconds, one past the Arrow range |
+| `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` | `Timestamp(us)`, zoned as `UTC` | `YYYY-MM-DD HH:MM:SS[.ffffff]`, wide years, ` (BC)`, offsets such as `+00` or `+05:30` converted to UTC; `infinity` is `9223372036854775807`, `-infinity` its negative |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `Timestamp(s)`, `Timestamp(ms)`, `Timestamp(ns)` | the same text; the sentinels in the column's unit |
+| `BLOB` | `Binary` | DuckDB escape text: printable bytes literal, others `\xHH` |
+| `GEOMETRY` | `Binary` (WKB) | customer bucket: WKT; managed results: WKB in `BLOB` escape text |
+| `VARCHAR`, `UUID`, `JSON`, `ENUM`, `INTERVAL`, `TIME WITH TIME ZONE`, `UHUGEINT`, lists, `STRUCT`, `MAP`, `UNION`, `TUPLE` | `Utf8` | passed through |
+
+Only `GEOMETRY` differs by storage, so the decoding is keyed by storage. Text no decoder accepts fails the read with `INVALID_DATA`. Years beyond 262142 are rejected (the chrono limit).
 
 #### Method C: `GetQueryResultStream` (the DuckDB engine, the `auto` default)
 
@@ -288,7 +311,7 @@ Using double-quotes in DDL or backticks in DML results in a `MALFORMED_QUERY` er
 
 ### Athena → Arrow Type Mapping
 
-Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. `ColumnInfo` in `GetQueryResults` returns Trino type names (e.g. `integer`, `varchar`, `timestamp with time zone`), while the `GetTableMetadata` API returns Hive/Glue type names (e.g. `int`, `string`, `varchar(10)`, `decimal(10,2)`, `array<int>`). For primitive types, `get_table_schema` maps the Hive names back to the same canonical `ATHENA:type` metadata used by the query path (see `glue_type_to_arrow` in `connection.rs`). Complex types (`array<...>`, `map<...>`, `struct<...>`) retain the raw Glue spelling (uppercased), which differs from the query path's Trino spelling (`ARRAY`, `MAP`, `ROW`); no schema tests currently exercise complex types.
+Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names for DML. `ColumnInfo` in `GetQueryResults` returns Trino type names (e.g. `integer`, `varchar`, `timestamp with time zone`), while the `GetTableMetadata` API returns Hive/Glue type names (e.g. `int`, `string`, `varchar(10)`, `decimal(10,2)`, `array<int>`). `get_table_schema` folds the Hive spelling to the engine's result type name (`int` to `integer`, `binary` to `varbinary` or DuckDB `blob`) and takes the Arrow type and the field metadata from the same result decoding the query path uses, so a column agrees between `get_table_schema` and `execute`; only cell decoders differ by result storage, and a schema uses none, so the managed-results decoding serves every table. `ATHENA:type` is the bare name (`ARRAY`, `MAP`, `STRUCT`; engine version 3 results say `ROW` for a struct) and `ATHENA:type_details` the Glue spelling upper-cased (`INT`, `DECIMAL(10,2)`, `ARRAY<INT>`).
 
 | Athena Type | Arrow Type | Notes |
 |---|---|---|
@@ -610,7 +633,7 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.work_group` | string | `primary` | Athena workgroup |
 | `athena.catalog` | string | `AwsDataCatalog` | Default data catalog (query execution context) |
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |
-| `athena.output_location` | string | — | S3 URI for query results (e.g. `s3://bucket/prefix/`) |
+| `athena.statement.output_location` | string | — | S3 URI for query results (e.g. `s3://bucket/prefix/`) |
 | `athena.statement.result_fetcher` | string | `auto` | `auto`, `GetQueryResults` or `GetQueryResultStream`: controls result retrieval method |
 
 ---

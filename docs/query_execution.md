@@ -20,7 +20,7 @@ In `statement.rs`, we start query execution and get the query ID. We
 then poll and wait for it to finish. We use an exponential
 backoff with a cap and some jitter when waiting in between polls. This is implemented via a `Backoff` struct.
 
-We also support both `execute` (which returns a `RecordBatchReader`) and `execute_update` (which executes DDL/DML like `CREATE EXTERNAL TABLE` and `INSERT INTO` without returning a result set reader). The query configuration propagates dynamically parsed driver options like `athena.output_location`.
+We also support both `execute` (which returns a `RecordBatchReader`) and `execute_update` (which executes DDL/DML like `CREATE EXTERNAL TABLE` and `INSERT INTO` without returning a result set reader). The query configuration propagates dynamically parsed driver options like `athena.statement.output_location`.
 
 Arrow conversion has been entirely moved to `batch_reader.rs`.
 

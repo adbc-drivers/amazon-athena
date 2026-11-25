@@ -14,6 +14,7 @@
 
 use super::ResultStreamClient;
 use crate::error::ErrorHelper;
+use crate::results::ATHENA_TYPE;
 use adbc_core::error::Result;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_ipc::reader::StreamReader;
@@ -27,8 +28,6 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 type ArrowResult<T> = std::result::Result<T, ArrowError>;
-
-const ATHENA_TYPE_KEY: &str = "ATHENA:type";
 
 pub(super) struct IpcReader<R: Read> {
     inner: StreamReader<R>,
@@ -109,13 +108,13 @@ impl<R: Read> RecordBatchReader for IpcReader<R> {
 fn require_athena_type(field: &Field) -> Result<()> {
     if field
         .metadata()
-        .get(ATHENA_TYPE_KEY)
+        .get(ATHENA_TYPE)
         .is_some_and(|athena_type| !athena_type.is_empty())
     {
         Ok(())
     } else {
         Err(schema_error(format!(
-            "field {:?} is missing the required {ATHENA_TYPE_KEY} metadata",
+            "field {:?} is missing the required {ATHENA_TYPE} metadata",
             field.name()
         )))
     }
@@ -399,7 +398,7 @@ mod tests {
 
     fn typed_field(name: &str, data_type: DataType, athena_type: &str) -> Field {
         Field::new(name, data_type, true).with_metadata(HashMap::from([(
-            ATHENA_TYPE_KEY.to_string(),
+            ATHENA_TYPE.to_string(),
             athena_type.to_string(),
         )]))
     }
@@ -413,7 +412,7 @@ mod tests {
         Field::new(name, data_type, true).with_metadata(HashMap::from([
             (EXTENSION_NAME_KEY.to_string(), extension.to_string()),
             ("ARROW:extension:metadata".to_string(), String::new()),
-            (ATHENA_TYPE_KEY.to_string(), athena_type.to_string()),
+            (ATHENA_TYPE.to_string(), athena_type.to_string()),
         ]))
     }
 
@@ -603,7 +602,7 @@ mod tests {
 
         #[rstest]
         #[case::absent(HashMap::new())]
-        #[case::empty(HashMap::from([(ATHENA_TYPE_KEY.to_string(), String::new())]))]
+        #[case::empty(HashMap::from([(ATHENA_TYPE.to_string(), String::new())]))]
         fn test_fails_when_a_field_lacks_the_athena_type(
             #[case] metadata: HashMap<String, String>,
         ) -> Result<()> {
@@ -646,7 +645,7 @@ mod tests {
             let schema = reader.schema();
 
             assert_that!(
-                metadata_value(field(&schema, name)?, ATHENA_TYPE_KEY),
+                metadata_value(field(&schema, name)?, ATHENA_TYPE),
                 some(eq(athena_type))
             );
             Ok(())
@@ -672,10 +671,7 @@ mod tests {
                 metadata_value(column, EXTENSION_NAME_KEY),
                 some(eq(extension))
             );
-            assert_that!(
-                metadata_value(column, ATHENA_TYPE_KEY),
-                some(eq(athena_type))
-            );
+            assert_that!(metadata_value(column, ATHENA_TYPE), some(eq(athena_type)));
             Ok(())
         }
     }
