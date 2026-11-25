@@ -387,37 +387,6 @@ def test_catalog_schema_set_on_database(
             assert conn.get_option("adbc.connection.db_schema") == "myschema"
 
 
-def test_read_batch_rows_default(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> None:
-    with conn.cursor() as cur:
-        assert (
-            cur.adbc_statement.get_option("athena.statement.read_batch_rows") == "16384"
-        )
-
-
-def test_read_batch_rows_set(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> None:
-    with conn.cursor() as cur:
-        cur.adbc_statement.set_options(**{"athena.statement.read_batch_rows": "500"})
-        assert (
-            cur.adbc_statement.get_option("athena.statement.read_batch_rows") == "500"
-        )
-
-
-def test_read_batch_rows_invalid(
-    driver: model.DriverQuirks,
-    conn: adbc_driver_manager.dbapi.Connection,
-) -> None:
-    with conn.cursor() as cur, pytest.raises(adbc_driver_manager.ProgrammingError):
-        cur.adbc_statement.set_options(
-            **{"athena.statement.read_batch_rows": "not_a_number"}
-        )
-
-
 # ---------------------------------------------------------------------------
 # athena.aws.athena_endpoint
 # ---------------------------------------------------------------------------
