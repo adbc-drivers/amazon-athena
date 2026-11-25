@@ -373,11 +373,20 @@ Athena's 256-character limit, are not pushed down (the latter with a warning). B
 connection's workgroup. A database that returns `MetadataException` is skipped
 with a warning rather than failing the whole call.
 
-Unlike the catalog and database lookups, a denied `GetTableMetadata` lookup
-fails the call instead of falling back to listing. `ListTableMetadata` returns
-the same metadata, columns included, but `get_table_schema` can only use
-`GetTableMetadata`, so `athena:GetTableMetadata` is a required permission and a
-fallback would only hide its absence until the first `get_table_schema`.
+Athena reports a refused metadata call in one of two ways. When Athena itself
+refuses (for example without `athena:GetDatabase`), the call fails with a
+top-level `AccessDeniedException`. When Glue or Lake Formation refuses (for
+example without `glue:GetDatabase`), Athena returns a `MetadataException` whose
+message ends in `(Service: AmazonDataCatalog; ... Error Code:
+AccessDeniedException; ...)`, whether or not the object exists.
+
+Unlike the catalog and database lookups, a `GetTableMetadata` lookup Athena
+refuses fails the call instead of falling back to listing. `ListTableMetadata`
+returns the same metadata, columns included, but `get_table_schema` can only
+use `GetTableMetadata`, so `athena:GetTableMetadata` is a required permission
+and a fallback would only hide its absence until the first `get_table_schema`.
+A lookup Glue or Lake Formation refuses leaves the table out with a warning, as
+a listing leaves out a table the caller cannot read.
 
 Catalogs are listed the same way as in the Athena JDBC driver: Athena's
 `ListDataCatalogs` returns catalogs registered in Athena, such as federated
@@ -429,9 +438,10 @@ with catalogs a filter such as `DEFAULT` returns `default`, which listing would
 not match. A missing database surfaces as a `MetadataException` whose message
 names `EntityNotFoundException` and yields no rows; any other
 `MetadataException` skips the catalog with a warning. When the lookup is
-denied (`AccessDeniedException`), the driver logs a warning, lists the
-databases and matches the name case-sensitively, so the lookup never needs
-more permissions than listing.
+refused, by Athena or by Glue (see above), the driver logs a warning, lists
+the databases and matches the name case-sensitively, so the lookup never needs
+more permissions than listing. A Glue refusal does not say whether the
+database exists, so only the listing can answer.
 
 The default catalog is `AwsDataCatalog` (backed by AWS Glue). Additional catalogs appear when federated query connectors (e.g., for RDS, DynamoDB, etc.) are registered.
 

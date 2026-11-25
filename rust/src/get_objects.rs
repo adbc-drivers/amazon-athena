@@ -250,6 +250,14 @@ fn is_database_not_found(err: &impl ProvideErrorMetadata) -> bool {
         .is_some_and(|m| m.contains("EntityNotFoundException"))
 }
 
+/// Whether a `MetadataException` reports that Glue or Lake Formation refused
+/// the call. Athena passes such a refusal on in the message, as
+/// `Error Code: AccessDeniedException`, whether or not the object exists.
+fn is_refused_by_glue(err: &impl ProvideErrorMetadata) -> bool {
+    err.message()
+        .is_some_and(|m| m.contains("Error Code: AccessDeniedException"))
+}
+
 fn is_table_not_found(err: &impl ProvideErrorMetadata) -> bool {
     err.message()
         .is_some_and(|m| m.contains("Entity Not Found") || m.contains("No such table"))
@@ -577,6 +585,15 @@ impl AthenaGetObjects {
                 Some(GetDatabaseError::MetadataException(err)) if is_database_not_found(err) => {
                     Ok(Lookup::NotFound)
                 }
+                Some(err @ GetDatabaseError::MetadataException(_)) if is_refused_by_glue(err) => {
+                    tracing::warn!(
+                        catalog,
+                        database = name,
+                        "could not look up database, listing databases instead: {}",
+                        err.message().unwrap_or_default()
+                    );
+                    Ok(Lookup::Denied)
+                }
                 Some(GetDatabaseError::MetadataException(err)) => {
                     tracing::warn!(catalog, "could not get database, skipping catalog: {err}");
                     Ok(Lookup::NotFound)
@@ -665,6 +682,17 @@ impl AthenaGetObjects {
                 Ok(output) => Ok(output.table_metadata.into_iter().collect()),
                 Err(e) => match e.as_service_error() {
                     Some(err) if is_table_not_found(err) => Ok(vec![]),
+                    Some(GetTableMetadataError::MetadataException(err))
+                        if is_refused_by_glue(err) =>
+                    {
+                        tracing::warn!(
+                            catalog,
+                            db_schema,
+                            table = table_name,
+                            "could not get table metadata, leaving the table out: {err}"
+                        );
+                        Ok(vec![])
+                    }
                     Some(GetTableMetadataError::MetadataException(err)) => {
                         tracing::warn!(
                             catalog,
@@ -1962,6 +1990,20 @@ mod tests {
                 ))
             }
 
+            fn refused_by_glue() -> GetDatabaseError {
+                let message = "User: arn:aws:sts::123456789012:assumed-role/r/s is not \
+                     authorized to perform: glue:GetDatabase on resource: \
+                     arn:aws:glue:us-east-2:123456789012:catalog with an explicit deny in an \
+                     identity-based policy (Service: AmazonDataCatalog; Status Code: 400; \
+                     Error Code: AccessDeniedException; Request ID: r; Proxy: null)";
+                GetDatabaseError::MetadataException(
+                    MetadataException::builder()
+                        .message(message)
+                        .meta(error_meta("MetadataException", message))
+                        .build(),
+                )
+            }
+
             #[test]
             fn test_looks_up_the_database_in_the_catalog() {
                 let rule = mock!(Client::get_database)
@@ -2110,46 +2152,80 @@ mod tests {
             mod when_the_lookup_is_denied {
                 use super::*;
 
-                fn offline_get_objects_after_denial(listing: &Rule) -> (Runtime, AthenaGetObjects) {
-                    let lookup = athena_fails_the_lookup(access_denied);
+                fn offline_get_objects_after_denial(
+                    denial: fn() -> GetDatabaseError,
+                    listing: &Rule,
+                ) -> (Runtime, AthenaGetObjects) {
+                    let lookup = athena_fails_the_lookup(denial);
                     offline_get_objects_in_glue_catalog(&[&lookup, listing])
                 }
 
-                #[test]
-                fn test_returns_the_database_from_the_listing() {
+                #[rstest]
+                #[case::by_athena(access_denied)]
+                #[case::by_glue(refused_by_glue)]
+                fn test_returns_the_database_from_the_listing(
+                    #[case] denial: fn() -> GetDatabaseError,
+                ) {
                     let listing = list_databases(&["default", "sales"]);
-                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(denial, &listing);
 
                     let databases = get_objects.get_db_schemas("my_catalog", Some("sales"));
 
                     assert_that!(databases, ok(elements_are![eq("sales")]));
                 }
 
-                #[test]
-                fn test_matches_the_listing_case_sensitively() {
+                #[rstest]
+                #[case::by_athena(access_denied)]
+                #[case::by_glue(refused_by_glue)]
+                fn test_returns_nothing_when_the_listing_does_not_have_the_database(
+                    #[case] denial: fn() -> GetDatabaseError,
+                ) {
+                    let listing = list_databases(&["default"]);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(denial, &listing);
+
+                    let databases = get_objects.get_db_schemas("my_catalog", Some("sales"));
+
+                    assert_that!(databases, ok(is_empty()));
+                }
+
+                #[rstest]
+                #[case::by_athena(access_denied)]
+                #[case::by_glue(refused_by_glue)]
+                fn test_matches_the_listing_case_sensitively(
+                    #[case] denial: fn() -> GetDatabaseError,
+                ) {
                     let listing = list_databases(&["sales"]);
-                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(denial, &listing);
 
                     let databases = get_objects.get_db_schemas("my_catalog", Some("SALES"));
 
                     assert_that!(databases, ok(is_empty()));
                 }
 
-                #[test]
-                fn test_matches_the_listing_against_the_unescaped_name() {
+                #[rstest]
+                #[case::by_athena(access_denied)]
+                #[case::by_glue(refused_by_glue)]
+                fn test_matches_the_listing_against_the_unescaped_name(
+                    #[case] denial: fn() -> GetDatabaseError,
+                ) {
                     let listing = list_databases(&["my_db", "myxdb"]);
-                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(denial, &listing);
 
                     let databases = get_objects.get_db_schemas("my_catalog", Some("my\\_db"));
 
                     assert_that!(databases, ok(elements_are![eq("my_db")]));
                 }
 
-                #[test]
                 #[traced_test]
-                fn test_logs_a_warning() {
+                #[rstest]
+                #[case::by_athena(access_denied, "not authorized to perform: athena:GetDatabase")]
+                #[case::by_glue(refused_by_glue, "not authorized to perform: glue:GetDatabase")]
+                fn test_logs_a_warning(
+                    #[case] denial: fn() -> GetDatabaseError,
+                    #[case] reason: &str,
+                ) {
                     let listing = list_databases(&["sales"]);
-                    let (_rt, get_objects) = offline_get_objects_after_denial(&listing);
+                    let (_rt, get_objects) = offline_get_objects_after_denial(denial, &listing);
 
                     get_objects
                         .get_db_schemas("my_catalog", Some("sales"))
@@ -2160,7 +2236,7 @@ mod tests {
                             lines,
                             &[
                                 "could not look up database, listing databases instead",
-                                "not authorized to perform: athena:GetDatabase",
+                                reason,
                                 r#"catalog="my_catalog""#,
                                 r#"database="sales""#,
                             ],
@@ -2703,8 +2779,57 @@ mod tests {
                 );
             }
 
+            fn refused_by_glue() -> GetTableMetadataError {
+                let message = "User: arn:aws:sts::123456789012:assumed-role/r/s is not \
+                     authorized to perform: glue:GetTable on resource: \
+                     arn:aws:glue:us-east-2:123456789012:catalog with an explicit deny in an \
+                     identity-based policy (Service: AmazonDataCatalog; Status Code: 400; \
+                     Error Code: AccessDeniedException; Request ID: r; Proxy: null)";
+                GetTableMetadataError::MetadataException(
+                    MetadataException::builder()
+                        .message(message)
+                        .meta(error_meta("MetadataException", message))
+                        .build(),
+                )
+            }
+
             #[test]
-            fn test_fails_instead_of_listing_when_the_lookup_is_denied() {
+            fn test_returns_nothing_when_glue_refuses_the_lookup() {
+                let lookup = mock!(Client::get_table_metadata).then_error(refused_by_glue);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup]);
+
+                let tables =
+                    get_objects.get_tables("AwsDataCatalog", "default", Some("orders"), None);
+
+                assert_that!(tables, ok(is_empty()));
+            }
+
+            #[test]
+            #[traced_test]
+            fn test_logs_a_warning_when_glue_refuses_the_lookup() {
+                let lookup = mock!(Client::get_table_metadata).then_error(refused_by_glue);
+                let (_rt, get_objects) = offline_get_objects(&[&lookup]);
+
+                get_objects
+                    .get_tables("my_catalog", "my_db", Some("orders"), None)
+                    .unwrap();
+
+                logs_assert(|lines| {
+                    one_warning_containing(
+                        lines,
+                        &[
+                            "could not get table metadata, leaving the table out",
+                            "not authorized to perform: glue:GetTable",
+                            r#"catalog="my_catalog""#,
+                            r#"db_schema="my_db""#,
+                            r#"table="orders""#,
+                        ],
+                    )
+                });
+            }
+
+            #[test]
+            fn test_fails_instead_of_listing_when_athena_refuses_the_lookup() {
                 let lookup = mock!(Client::get_table_metadata).then_error(|| {
                     GetTableMetadataError::generic(error_meta(
                         "AccessDeniedException",
