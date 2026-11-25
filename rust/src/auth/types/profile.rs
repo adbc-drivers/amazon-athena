@@ -14,11 +14,14 @@
 
 use crate::auth::options::AuthOptions;
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec, required};
+use crate::auth::registry::{AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec};
+use crate::auth::select::Selectable;
 use crate::auth::stages::profile_chain::ProfileChain;
 use adbc_core::error::Result;
 use aws_config::ConfigLoader;
 use aws_credential_types::provider::SharedCredentialsProvider;
+
+const PREFIX: &str = "athena.auth.profile";
 
 pub(crate) const PROFILE: &str = "athena.auth.profile.profile_name";
 
@@ -45,12 +48,7 @@ fn configure_profile_base(builder: ConfigLoader, options: &AuthOptions) -> Confi
 }
 
 fn build_profile(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
-    ProfileChain {
-        profile: required(inputs.options, PROFILE)?,
-        base: inputs.base,
-        profile_files: inputs.profile_files,
-    }
-    .run(())
+    ProfileChain::from_options(&inputs.options.under(PREFIX), PREFIX, &inputs)?.run(())
 }
 
 #[cfg(test)]
@@ -132,6 +130,7 @@ mod tests {
                     options: &build_options(&[(PROFILE, "dev")]),
                     base: &base,
                     profile_files: &files,
+                    work_group: "primary",
                 })
                 .unwrap_or_else(|e| panic!("build failed: {e}"))
                 .provide_credentials()

@@ -138,6 +138,7 @@ mod tests {
                     options: &options,
                     base: &base,
                     profile_files: &build_empty_profile_files(),
+                    work_group: "primary",
                 })
                 .unwrap_or_else(|e| panic!("build failed: {e}"));
 
@@ -170,6 +171,7 @@ mod tests {
                 options: &options,
                 base: &base,
                 profile_files: &profile_files,
+                work_group: "primary",
             };
 
             let stage = identity_center_exchange(&inputs).unwrap_or_else(|e| panic!("{e}"));

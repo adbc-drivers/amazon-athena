@@ -17,6 +17,7 @@ mod jwt;
 pub(crate) mod options;
 mod pipeline;
 pub(crate) mod registry;
+mod select;
 mod stages;
 mod sts;
 #[cfg(test)]

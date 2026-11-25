@@ -134,6 +134,7 @@ mod tests {
                     options: &options,
                     base: &base,
                     profile_files: &build_empty_profile_files(),
+                    work_group: "primary",
                 })
                 .unwrap_or_else(|e| panic!("build failed: {e}"));
 
@@ -177,6 +178,7 @@ mod tests {
                 options: &options,
                 base: &base,
                 profile_files: &build_empty_profile_files(),
+                work_group: "primary",
             });
 
             assert_that!(

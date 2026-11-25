@@ -17,3 +17,4 @@ pub(in crate::auth) mod iam;
 pub(in crate::auth) mod jwt_identity_center;
 pub(in crate::auth) mod jwt_role;
 pub(crate) mod profile;
+pub(in crate::auth) mod sagemaker_iam;

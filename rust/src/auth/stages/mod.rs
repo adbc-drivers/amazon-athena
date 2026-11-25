@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod datazone_vending;
 pub(crate) mod default_chain;
 pub(crate) mod identity_center_exchange;
 pub(crate) mod profile_chain;

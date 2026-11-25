@@ -14,11 +14,14 @@
 
 use crate::auth::pipeline::AuthStage;
 use crate::auth::registry::{
-    AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec, required, unchanged_base,
+    AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec, unchanged_base,
 };
+use crate::auth::select::Selectable;
 use crate::auth::stages::static_keys::StaticKeys;
 use adbc_core::error::Result;
 use aws_credential_types::provider::SharedCredentialsProvider;
+
+const PREFIX: &str = "athena.auth.access_key";
 
 pub(in crate::auth) const ACCESS_KEY_ID: &str = "athena.auth.access_key.access_key_id";
 pub(in crate::auth) const SECRET_ACCESS_KEY: &str = "athena.auth.access_key.secret_access_key";
@@ -49,12 +52,7 @@ pub(in crate::auth) static ACCESS_KEY: AuthType = AuthType {
 };
 
 fn build_access_key(inputs: AuthInputs<'_>) -> Result<SharedCredentialsProvider> {
-    StaticKeys {
-        access_key_id: required(inputs.options, ACCESS_KEY_ID)?,
-        secret_access_key: required(inputs.options, SECRET_ACCESS_KEY)?,
-        session_token: inputs.options.get(SESSION_TOKEN),
-    }
-    .run(())
+    StaticKeys::from_options(&inputs.options.under(PREFIX), PREFIX, &inputs)?.run(())
 }
 
 #[cfg(test)]
