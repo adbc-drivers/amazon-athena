@@ -148,12 +148,9 @@ impl AthenaDatabase {
                 builder.profile_files(self.profile_files.clone()),
                 auth_options,
             );
-            // XXX: it seems getting credentials can be very slow, and leads
-            // to confusing errors:
-            // https://github.com/awslabs/aws-sdk-rust/issues/1118
             builder = builder.identity_cache(
                 IdentityCache::lazy()
-                    .load_timeout(std::time::Duration::from_secs(30))
+                    .load_timeout(auth_type.load_timeout())
                     .build(),
             );
             let base = builder.load().await;

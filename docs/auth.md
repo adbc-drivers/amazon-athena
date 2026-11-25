@@ -22,8 +22,8 @@ Each `athena.auth.type` value is one entry in the registry. The registry's
 shared machinery (`AuthType`, `AUTH_TYPES`, `lookup`, option validation)
 lives in `auth/registry.rs`; each entry lives in its own module under
 `auth/types/` (`iam.rs`, `access_key.rs`, `profile.rs`, `jwt_role.rs`,
-`sagemaker_iam.rs`) with any option keys it adds, its build function and its
-tests. An entry declares:
+`jwt_identity_center.rs`, `sagemaker_iam.rs`) with any option keys it adds,
+its build function and its tests. An entry declares:
 
 - its name (`lookup` ignores ASCII case and maps an empty value to `iam`),
 - the options it accepts, which of them are required, and which are
@@ -31,7 +31,9 @@ tests. An entry declares:
 - a `configure_base` function, which adjusts the `ConfigLoader` before the
   base config is loaded (`unchanged_base` when there is nothing to adjust),
 - a build function, which runs the auth type's pipeline and rejects option
-  combinations the required flags cannot express.
+  combinations the required flags cannot express,
+- a `load_timeout`, the bound on each credential load (`DEFAULT_LOAD_TIMEOUT`,
+  30 seconds, unless it needs longer).
 
 `create_connection` treats every auth type the same way:
 
@@ -79,6 +81,18 @@ still builds the default chain; `access_key` does not use it.
   `AssumeRoleWithWebIdentity` (unsigned) with it, the role ARN, session name
   and optional duration.
 
+`jwt_identity_center` runs `StaticJwt`, then `IdentityCenterExchange`, which
+takes the `Jwt` and:
+
+- runs `WebIdentity` with it for the application role, whose credentials sign
+  the two calls below;
+- exchanges the JWT with SSO-OIDC `CreateTokenWithIAM` for an identity
+  context, then calls STS `AssumeRole` for the access role with that context
+  on every `provide_credentials`.
+
+The IdC token is cached process-wide and renewed before it expires, with its
+refresh token when it has one.
+
 ## sagemaker_iam
 
 `sagemaker_iam` signs Athena and Glue with the credentials of an Athena
@@ -102,8 +116,9 @@ The options are described in
    it in `stages/mod.rs`, or reuse existing ones.
 2. Add a module under `auth/types/`, declared in `types/mod.rs`, with the
    entry's static `AuthType`: name, options (under `athena.auth.<name>.`), a
-   `configure_base` function, and a build function that runs a pipeline of
-   those stages and returns a `SharedCredentialsProvider`. The build function
+   `configure_base` function, a build function that runs a pipeline of those
+   stages and returns a `SharedCredentialsProvider`, and a `load_timeout`
+   (`DEFAULT_LOAD_TIMEOUT` unless it needs longer). The build function
    receives the loader's profile files as `AuthInputs::profile_files` and the
    connection's work group as `AuthInputs::work_group`.
 3. Add the entry to `AUTH_TYPES` in `auth/registry.rs`. Parsing
@@ -142,8 +157,9 @@ function, in its module under `auth/types/`, constructs its stages from the
 options and runs them.
 
 Each stage has its own file under `auth/stages/` (`default_chain.rs`,
-`profile_chain.rs`, `static_keys.rs`, `static_jwt.rs`, `web_identity.rs`,
-`datazone_vending.rs`), and the auth types compose them:
+`identity_center_exchange.rs`, `profile_chain.rs`, `static_keys.rs`,
+`static_jwt.rs`, `web_identity.rs`, `datazone_vending.rs`), and the auth types
+compose them:
 
 | Auth type | Pipeline | Stage config |
 |---|---|---|
@@ -151,6 +167,7 @@ Each stage has its own file under `auth/stages/` (`default_chain.rs`,
 | `access_key` | `StaticKeys` | access key id, secret access key, session token |
 | `profile` | `ProfileChain` | the profile name, the base config and the loader's profile files |
 | `jwt_role` | `StaticJwt`, then `WebIdentity` | the token; the base config, the role ARN, the session name and the duration |
+| `jwt_identity_center` | `StaticJwt`, then `IdentityCenterExchange` (which runs `WebIdentity` for the application role) | the token; the base config, the application role ARN, the IdC application ARN, the access role ARN, the session name and the IdC region |
 | `sagemaker_iam` | the selected `DefaultChain`, `StaticKeys` or `ProfileChain`, then `DataZoneVending` | the selected source's options, then the base config, domain and project ids, domain region, endpoint and work group |
 
 Stages are synchronous and run when the connection is built.

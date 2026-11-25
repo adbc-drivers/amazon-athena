@@ -15,6 +15,7 @@
 use std::fmt;
 
 /// A raw JSON Web Token. Its `Debug` output never shows the token.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Jwt(String);
 
 impl Jwt {

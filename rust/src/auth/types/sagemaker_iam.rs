@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, AuthType, OptionSpec, invalid, required, unchanged_base};
+use crate::auth::registry::{
+    AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec, invalid, required, unchanged_base,
+};
 use crate::auth::select::{StageEntry, select_stage};
 use crate::auth::stages::datazone_vending::DataZoneVending;
 use crate::auth::stages::default_chain::DefaultChain;
@@ -96,6 +98,7 @@ pub(in crate::auth) static SAGEMAKER_IAM: AuthType = AuthType {
     ],
     configure_base: unchanged_base,
     build: build_sagemaker_iam,
+    load_timeout: DEFAULT_LOAD_TIMEOUT,
 };
 
 fn is_https_url(value: &str) -> bool {

@@ -14,7 +14,7 @@
 
 use crate::auth::options::AuthOptions;
 use crate::auth::pipeline::AuthStage;
-use crate::auth::registry::{AuthInputs, AuthType, OptionSpec};
+use crate::auth::registry::{AuthInputs, AuthType, DEFAULT_LOAD_TIMEOUT, OptionSpec};
 use crate::auth::select::Selectable;
 use crate::auth::stages::profile_chain::ProfileChain;
 use adbc_core::error::Result;
@@ -34,6 +34,7 @@ pub(in crate::auth) static PROFILE_AUTH: AuthType = AuthType {
     }],
     configure_base: configure_profile_base,
     build: build_profile,
+    load_timeout: DEFAULT_LOAD_TIMEOUT,
 };
 
 // Selects the named profile for the non-credential settings the loader reads
