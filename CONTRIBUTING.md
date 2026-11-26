@@ -15,7 +15,7 @@
 # How to Contribute
 
 All contributors are expected to follow the [Code of
-Conduct](https://github.com/adbc-drivers/snowflake?tab=coc-ov-file#readme).
+Conduct](https://github.com/adbc-drivers/athena?tab=coc-ov-file#readme).
 
 ## Reporting Issues and Making Feature Requests
 
