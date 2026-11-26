@@ -16,17 +16,20 @@
 
 This repository contains an [ADBC driver](https://arrow.apache.org/adbc/) for
 [Amazon Athena](https://aws.amazon.com/athena/), a serverless, interactive
-query service, implemented in Rust.
+query service.
 
 ## Installation
 
-At a future date, pre-packaged builds of the driver in this repo will be made
-available for various platforms from the
-[ADBC driver registry](https://dbc-cdn.columnar.tech/) hosted by
-[Columnar](https://columnar.tech). These will be installable with tools such as
-[dbc](https://columnar.tech/dbc).
+Pre-packaged builds of the drivers in this repo have been made available for
+various platforms from the [Columnar](https://columnar.tech) CDN. These can be
+installed by any tool that supports [ADBC](https://arrow.apache.org/adbc/)
+Driver Manifests, such as [dbc](https://columnar.tech/dbc):
 
-In the meantime, see [Building](#building).
+```sh
+dbc install athena
+```
+
+See [Building](#building) if you would rather build the driver yourself.
 
 ## Building
 
