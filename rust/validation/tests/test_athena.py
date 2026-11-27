@@ -330,9 +330,9 @@ def test_work_group_not_settable(
 def test_work_group_set_via_uri(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
-    """Setting the URI to athena://work_group should set athena.work_group."""
+    """Setting the URI to athena:///work_group should set athena.work_group."""
     work_group = "gha-integration-athena"
-    params = {**db_kwargs, "uri": f"athena://{work_group}"}
+    params = {**db_kwargs, "uri": f"athena:///{work_group}"}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
         assert db.get_option("athena.work_group") == work_group
 
@@ -344,7 +344,7 @@ def test_work_group_option_overrides_uri(
     work_group = "gha-integration-athena"
     params = {
         **db_kwargs,
-        "uri": "athena://some-other-work-group",
+        "uri": "athena:///some-other-work-group",
         "athena.work_group": work_group,
     }
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
