@@ -20,7 +20,7 @@ query service.
 
 ## Installation
 
-Pre-packaged builds of the drivers in this repo have been made available for
+Pre-packaged builds of the drivers in this repo are available for
 various platforms from the [Columnar](https://columnar.tech) CDN. These can be
 installed by any tool that supports [ADBC](https://arrow.apache.org/adbc/)
 Driver Manifests, such as [dbc](https://columnar.tech/dbc):
