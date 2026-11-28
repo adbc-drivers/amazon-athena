@@ -42,6 +42,9 @@ pub struct AthenaDatabase {
     /// Whether `athena.work_group` was set, which takes precedence over the
     /// work group in the URI whichever is set first.
     work_group_set: bool,
+    /// Whether `athena.aws.region` was set, which takes precedence over the
+    /// region in the URI whichever is set first.
+    region_set: bool,
 }
 
 impl Default for AthenaDatabase {
@@ -55,39 +58,88 @@ impl Default for AthenaDatabase {
             connection_configuration: ConnectionConfiguration::default(),
             profile_files: EnvConfigFiles::default(),
             work_group_set: false,
+            region_set: false,
         }
     }
 }
 
-/// Parse an ADBC URI of the form `athena://[work-group]`.
-///
-/// Returns the work group name, defaulting to `"primary"` when the host is
-/// absent or empty.  Returns an error if the scheme is not `athena`.
-fn parse_uri(uri: &str) -> Result<String> {
-    let parsed = Uri::new(uri).map_err(|e| {
-        ErrorHelper::invalid_argument()
-            .context("parse URI")
-            .message(format!("{e}"))
-            .to_adbc()
-    })?;
+const URI_FORM: &str = "athena://[region][/work_group]";
 
+/// The settings an `athena://[region][/work_group]` URI carries.
+#[derive(Debug, PartialEq)]
+struct UriSettings {
+    region: Option<String>,
+    work_group: String,
+}
+
+fn uri_error(message: impl Into<String>) -> adbc_core::error::Error {
+    ErrorHelper::invalid_argument()
+        .context("parse URI")
+        .message(message.into())
+        .to_adbc()
+}
+
+/// Whether `name` has the shape of an AWS region name, such as `us-east-1`,
+/// `us-gov-west-1` or `eusc-de-east-1`: two or more lowercase words, then a
+/// number.
+fn is_region_name(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('-').collect();
+    let [first, middle @ .., last] = parts.as_slice() else {
+        return false;
+    };
+    first.len() >= 2
+        && first.chars().all(|c| c.is_ascii_lowercase())
+        && !middle.is_empty()
+        && middle
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase()))
+        && !last.is_empty()
+        && last.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Parse an ADBC URI of the form `athena://[region][/work_group]`. The work
+/// group defaults to `"primary"`; without a region, the AWS SDK's default
+/// region applies.
+fn parse_uri(uri: &str) -> Result<UriSettings> {
+    let parsed = Uri::new(uri).map_err(|e| uri_error(e.to_string()))?;
     if parsed.scheme().as_str() != "athena" {
-        return Err(ErrorHelper::invalid_argument()
-            .context("parse URI")
-            .message(format!(
-                "URI scheme must be \"athena\" (got {:?})",
-                parsed.scheme().as_str()
-            ))
-            .to_adbc());
+        return Err(uri_error(format!(
+            "URI scheme must be \"athena\" (got {:?})",
+            parsed.scheme().as_str()
+        )));
     }
-
-    let host = parsed.host().map(|h| h.as_str()).unwrap_or("").trim();
-
-    if host.is_empty() {
-        Ok("primary".to_string())
+    if parsed.user_info().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(uri_error(format!(
+            "the URI takes only a region and a work group: {URI_FORM}"
+        )));
+    }
+    let host = parsed.host().map(|h| h.as_str()).unwrap_or("");
+    let region = if host.is_empty() {
+        None
+    } else if is_region_name(host) {
+        Some(host.to_string())
     } else {
-        Ok(host.to_string())
+        return Err(uri_error(format!(
+            "{host:?} is not an AWS region name; the URI form is {URI_FORM}"
+        )));
+    };
+    let path = parsed.path().as_str();
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.contains('/') {
+        return Err(uri_error(format!(
+            "the URI path takes only a work group: {URI_FORM}"
+        )));
     }
+    let work_group = if path.is_empty() { "primary" } else { path };
+    Ok(UriSettings {
+        region,
+        work_group: work_group.to_string(),
+    })
 }
 
 impl AthenaDatabase {
@@ -317,9 +369,12 @@ impl Optionable for AthenaDatabase {
         match (&key, &value) {
             (OptionDatabase::Uri, _) => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
-                let work_group = parse_uri(v)?;
+                let settings = parse_uri(v)?;
                 if !self.work_group_set {
-                    self.connection_configuration.work_group = work_group;
+                    self.connection_configuration.work_group = settings.work_group;
+                }
+                if !self.region_set {
+                    self.connection_configuration.aws_region = settings.region;
                 }
                 Ok(())
             }
@@ -344,6 +399,7 @@ impl Optionable for AthenaDatabase {
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.aws.region" => {
                 let v = ErrorHelper::option_as_string(&key, &value)?;
                 self.connection_configuration.aws_region = Some(v.to_string());
+                self.region_set = true;
                 Ok(())
             }
             (OptionDatabase::Other(k), _) if k.as_str() == "athena.work_group" => {
@@ -679,103 +735,144 @@ mod tests {
         }
     }
 
-    mod set_work_group_option {
+    mod set_uri_option {
         use super::*;
 
-        mod uri {
-            use super::*;
+        fn uri(value: &str) -> (OptionDatabase, String) {
+            (OptionDatabase::Uri, value.to_string())
+        }
 
-            fn workgroup_option_value_after_setting_uri(uri: &str) -> Result<String> {
-                workgroup_option_value_after_setting_uri_on(&mut AthenaDatabase::default(), uri)
+        fn option(key: &str, value: &str) -> (OptionDatabase, String) {
+            (OptionDatabase::Other(key.to_string()), value.to_string())
+        }
+
+        fn database_with(options: Vec<(OptionDatabase, String)>) -> Result<AthenaDatabase> {
+            let mut database = AthenaDatabase::default();
+            for (key, value) in options {
+                database.set_option(key, OptionValue::String(value))?;
             }
+            Ok(database)
+        }
 
-            fn workgroup_option_value_after_setting_uri_on(
-                database: &mut AthenaDatabase,
-                uri: &str,
-            ) -> Result<String> {
-                database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()))?;
-                database.get_option_string(OptionDatabase::Other("athena.work_group".to_string()))
-            }
+        fn value_of(database: &AthenaDatabase, key: &str) -> Option<String> {
+            database
+                .get_option_string(OptionDatabase::Other(key.to_string()))
+                .ok()
+        }
 
-            #[test]
-            fn test_sets_the_workgroup_from_the_host() {
-                let workgroup = workgroup_option_value_after_setting_uri("athena://myworkgroup");
+        #[rstest]
+        #[case::nothing("athena://", None, "primary")]
+        #[case::a_region("athena://us-east-1", Some("us-east-1"), "primary")]
+        #[case::a_region_and_a_slash("athena://us-east-1/", Some("us-east-1"), "primary")]
+        #[case::a_work_group("athena:///my_work_group", None, "my_work_group")]
+        #[case::both(
+            "athena://eu-north-1/my_work_group",
+            Some("eu-north-1"),
+            "my_work_group"
+        )]
+        #[case::a_trailing_slash(
+            "athena://eu-north-1/my_work_group/",
+            Some("eu-north-1"),
+            "my_work_group"
+        )]
+        #[case::a_gov_cloud_region("athena://us-gov-west-1/wg", Some("us-gov-west-1"), "wg")]
+        #[case::a_sovereign_cloud_region(
+            "athena://eusc-de-east-1/wg",
+            Some("eusc-de-east-1"),
+            "wg"
+        )]
+        fn test_sets_the_region_and_work_group(
+            #[case] value: &str,
+            #[case] region: Option<&str>,
+            #[case] work_group: &str,
+        ) -> Result<()> {
+            let database = database_with(vec![uri(value)])?;
 
-                assert_that!(workgroup, ok(eq("myworkgroup")));
-            }
+            assert_that!(
+                value_of(&database, "athena.aws.region").as_deref(),
+                eq(region)
+            );
+            assert_that!(
+                value_of(&database, "athena.work_group").as_deref(),
+                some(eq(work_group))
+            );
+            Ok(())
+        }
 
-            #[test]
-            fn test_empty_host_sets_the_primary_workgroup() {
-                let workgroup = workgroup_option_value_after_setting_uri("athena://");
+        #[test]
+        fn test_a_later_uri_replaces_an_earlier_one() -> Result<()> {
+            let database = database_with(vec![
+                uri("athena://us-east-1/first"),
+                uri("athena:///second"),
+            ])?;
 
-                assert_that!(workgroup, ok(eq("primary")));
-            }
+            assert_that!(value_of(&database, "athena.aws.region"), none());
+            assert_that!(
+                value_of(&database, "athena.work_group").as_deref(),
+                some(eq("second"))
+            );
+            Ok(())
+        }
 
-            #[rstest]
-            #[case::option_first(true)]
-            #[case::uri_first(false)]
-            fn test_the_work_group_option_takes_precedence(
-                #[case] option_first: bool,
-            ) -> Result<()> {
-                let mut database = AthenaDatabase::default();
-                let option = || {
-                    (
-                        OptionDatabase::Other("athena.work_group".to_string()),
-                        OptionValue::String("from_option".to_string()),
-                    )
-                };
-                let uri = || {
-                    (
-                        OptionDatabase::Uri,
-                        OptionValue::String("athena://from_uri".to_string()),
-                    )
-                };
-                let (first, second) = if option_first {
-                    (option(), uri())
-                } else {
-                    (uri(), option())
-                };
+        #[rstest]
+        #[case::option_first(true)]
+        #[case::uri_first(false)]
+        fn test_the_options_take_precedence(#[case] option_first: bool) -> Result<()> {
+            let options = vec![
+                option("athena.aws.region", "eu-west-1"),
+                option("athena.work_group", "from_option"),
+            ];
+            let from_uri = uri("athena://us-east-1/from_uri");
+            let all = if option_first {
+                options.into_iter().chain([from_uri]).collect()
+            } else {
+                [from_uri].into_iter().chain(options).collect()
+            };
 
-                database.set_option(first.0, first.1)?;
-                database.set_option(second.0, second.1)?;
+            let database = database_with(all)?;
 
-                assert_that!(
-                    database
-                        .get_option_string(OptionDatabase::Other("athena.work_group".to_string())),
-                    ok(eq("from_option"))
-                );
-                Ok(())
-            }
+            assert_that!(
+                value_of(&database, "athena.aws.region").as_deref(),
+                some(eq("eu-west-1"))
+            );
+            assert_that!(
+                value_of(&database, "athena.work_group").as_deref(),
+                some(eq("from_option"))
+            );
+            Ok(())
+        }
 
-            #[test]
-            fn test_a_later_uri_replaces_the_work_group_of_an_earlier_one() -> Result<()> {
-                let mut database = AthenaDatabase::default();
-                database.set_option(
-                    OptionDatabase::Uri,
-                    OptionValue::String("athena://first".to_string()),
-                )?;
+        #[rstest]
+        #[case::another_scheme("jdbc:athena://us-east-1", "URI scheme must be \"athena\"")]
+        #[case::https("https://us-east-1", "URI scheme must be \"athena\"")]
+        #[case::a_work_group_as_host(
+            "athena://my-work-group",
+            "\"my-work-group\" is not an AWS region name"
+        )]
+        #[case::an_upper_case_region("athena://US-EAST-1", "is not an AWS region name")]
+        #[case::two_path_segments("athena://us-east-1/a/b", "the URI path takes only a work group")]
+        #[case::a_query(
+            "athena://us-east-1/wg?catalog=c",
+            "the URI takes only a region and a work group"
+        )]
+        #[case::a_port(
+            "athena://us-east-1:443/wg",
+            "the URI takes only a region and a work group"
+        )]
+        #[case::user_info(
+            "athena://user@us-east-1/wg",
+            "the URI takes only a region and a work group"
+        )]
+        fn test_rejects(#[case] value: &str, #[case] message: &str) {
+            let result = database_with(vec![uri(value)]);
 
-                let workgroup =
-                    workgroup_option_value_after_setting_uri_on(&mut database, "athena://second");
-
-                assert_that!(workgroup, ok(eq("second")));
-                Ok(())
-            }
-
-            #[rstest]
-            #[case("jdbc:athena://myworkgroup")]
-            #[case("https://myworkgroup")]
-            fn test_rejects_a_non_athena_scheme(#[case] uri: &str) {
-                let mut database = AthenaDatabase::default();
-
-                let result =
-                    database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()));
-
-                assert_that!(
-                    result,
-                    err(field!(&Error.status, eq(Status::InvalidArguments)))
-                );
-            }
+            assert_that!(
+                result.map(|_| ()),
+                err(all![
+                    field!(&Error.status, eq(Status::InvalidArguments)),
+                    field!(Error.message, contains_substring(message))
+                ])
+            );
         }
     }
 
