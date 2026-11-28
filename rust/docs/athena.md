@@ -69,32 +69,36 @@ over `AWS_REGION`.
 Athena URI syntax:
 
 ```
-athena://[WorkGroup]
+athena://[region][/work_group]
 ```
 
 Components:
 
 - `Scheme`: `athena://` (required)
-- `WorkGroup`: Athena work group name (optional, defaults to `primary`)
+- `region`: AWS region, such as `us-east-1` (optional; without it, the AWS SDK
+  default applies, e.g. the `AWS_REGION` environment variable)
+- `work_group`: Athena work group name (optional, defaults to `primary`)
 
 Examples:
 
-- `athena://` (connects using the `primary` work group)
-- `athena://my-work-group` (connects using `my-work-group`)
+- `athena://` (the default region and the `primary` work group)
+- `athena://eu-north-1` (the `primary` work group in `eu-north-1`)
+- `athena://eu-north-1/my_work_group` (`my_work_group` in `eu-north-1`)
+- `athena:///my_work_group` (`my_work_group` in the default region)
 
-The URI only sets the work group. All other options (authentication, the
-result location, the result fetcher, etc.) must be supplied as separate driver
-options. `athena.work_group` takes precedence over the URI, whichever is set
-first: setting both `athena://my-work-group` and `athena.work_group` uses the
-value from `athena.work_group`.
+The URI only sets the region and the work group. All other options
+(authentication, the result location, the result fetcher, etc.) must be
+supplied as separate driver options. `athena.aws.region` and
+`athena.work_group` take precedence over the URI, whichever is set first: setting
+both `athena://eu-north-1/my_work_group` and `athena.work_group` uses the value
+from `athena.work_group`.
 
 ```python
 from adbc_driver_manager import dbapi
 
 dbapi.connect(
     driver="athena",
-    uri="athena://my-work-group",
-    db_kwargs={"athena.aws.region": "eu-north-1"},
+    uri="athena://eu-north-1/my_work_group",
 )
 ```
 
