@@ -19,10 +19,10 @@ sql-type-name = "DECIMAL"
 field-type-name = "DECIMAL"
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_decimal (
+CREATE TABLE test_decimal (
     idx INT,
     res DECIMAL(10,2)
-) LOCATION '{athena_tables}/decimal_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/decimal_{uuid}/');
 
 INSERT INTO test_decimal (idx, res) VALUES (1, 123.45),
   (2, 0.00),

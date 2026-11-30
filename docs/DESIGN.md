@@ -764,6 +764,33 @@ to use instead of the target's, for running a target in another account).
 Credentials and the region come from the usual AWS environment variables or
 profile.
 
+### SQL dialect
+
+Engine version 3 takes Hive DDL with backticks (`CREATE EXTERNAL TABLE …
+LOCATION …`) and Trino DML with double quotes; the DuckDB engine parses all
+SQL as DuckDB, with double quotes, and creates tables with
+`CREATE TABLE … WITH (type = 'hive' | 'iceberg', location = …)` (a `type` is
+required). It accepts the Hive column types and the literals the query cases
+use (`STRING`, `BINARY`, `TINYINT`, `REAL`, `X'…'`, `TIMESTAMP '…'`). The
+cases are written for the DuckDB engine, the default, and engine version 3 is
+handled as the exception, so that removing engine version 3 support later
+means deleting its overrides:
+
+- `queries/` holds the cases in DuckDB SQL with DuckDB results, setup included
+  (`CREATE TABLE <t> (<columns>) WITH (type = 'hive', location = '<path>')`).
+  Results that differ from the framework's cases are microsecond timestamps
+  and times, `BLOB` for binary, `arrow.bool8` for booleans (forwarded as the
+  engine serves them) and `TIMESTAMPTZ` instead of Trino's
+  `TIMESTAMP(3) WITH TIME ZONE` and `TIMESTAMP '… UTC'` (DuckDB rejects the
+  first and reads the second as a `TIMESTAMP` without a time zone).
+- `queries-v3/` holds the engine version 3 versions of the cases whose SQL or
+  results differ; only v3 targets list it, after `queries/`.
+- On v3 targets, `split_statement` rewrites the DuckDB setup to
+  `CREATE EXTERNAL TABLE <t> (<columns>) LOCATION '<path>'`.
+- `create_table`, `create_table_as`, `quote_ddl_identifier` (used by
+  `drop_table`) and `numbers_query` give each engine's SQL to the tests that
+  create tables or need a row source (DuckDB's `range`, Trino's `sequence`).
+
 ### CI environment
 
 CI runs in the GitHub Actions environment `Athena CI`, in `us-east-1`. Use a
@@ -831,6 +858,13 @@ The others follow the table: `adbc-ci-duckdb-managed-enforced` and
 engine names are the ones `GetWorkGroup` reports as `EffectiveEngineVersion`,
 which the driver reads at connect.
 
+**Second schema.** The connection tests set the current schema to `myschema`
+in `AwsDataCatalog`, so the account needs that Glue database:
+
+```shell
+aws glue create-database --database-input Name=myschema
+```
+
 **Secondary catalog.** The connection tests use a second catalog,
 `s3tablescatalog/columnar-test-ghatestcatalog` with the schema `myschema`
 (`secondary_catalog` and `secondary_schema` in `tests/athena.py`): an S3
@@ -849,17 +883,10 @@ the S3 console (Table buckets) once per account and region.
 
 ### Future improvements
 
-- **Query cases for DuckDB.** The query cases in `queries/` and the tables
-  tests create (`create_table_as`, the `sample_table` and `get_table_schema`
-  overrides, `drop_table`) use engine version 3 SQL: Hive DDL with backticks
-  and Trino CTAS. The DuckDB engine parses all SQL as DuckDB, so on the default
-  target these fail until they are written for DuckDB. Move them to layered
-  query directories: `queries/` for DuckDB, `queries-v3/` for the engine
-  version 3 overrides, and `queries-bucket/` for the DuckDB customer-bucket
-  overrides where `GetQueryResults` decoding gives other types than the stream.
-  Each target's `queries_paths` lists the directories it uses; a later
-  directory overrides a case of the same name. The SQL dialect (`drop_table`,
-  `quote_one_identifier`, `create_table_as`) moves onto the target's engine.
+- **Customer-bucket overrides for DuckDB**, should DuckDB's `GetQueryResults`
+  decoding give other types than the stream for some cases: a
+  `queries-duckdb-bucket/` directory after `queries/` on the `duckdb-bucket`
+  targets.
 - **A Lambda-backed federated catalog**, to test `GetObjects` on catalogs that
   report any database name as found and are listed instead of looked up.
 - **A restricted role** the CI role can assume, without `glue:GetDatabase`,

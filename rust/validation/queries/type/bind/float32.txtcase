@@ -23,10 +23,10 @@ field-type-name = "FLOAT"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_float32 (
+CREATE TABLE test_bind_float32 (
     idx INT,
     res FLOAT
-) LOCATION '{athena_tables}/bind_float32_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_float32_{uuid}/')
 
 // part: bind_query
 

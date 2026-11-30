@@ -23,10 +23,10 @@ field-type-name = "VARCHAR"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_string_view (
+CREATE TABLE test_bind_string_view (
     idx INT,
     res STRING
-) LOCATION '{athena_tables}/bind_string_view_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_string_view_{uuid}/')
 
 // part: bind_query
 

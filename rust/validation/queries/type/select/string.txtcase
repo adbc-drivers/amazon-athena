@@ -15,10 +15,10 @@
 // part: metadata
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_string (
+CREATE TABLE test_string (
     idx INT,
     res VARCHAR(1000)
-) LOCATION '{athena_tables}/string_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/string_{uuid}/');
 
 INSERT INTO test_string (idx, res) VALUES (1, 'hello'),
   (2, ''),

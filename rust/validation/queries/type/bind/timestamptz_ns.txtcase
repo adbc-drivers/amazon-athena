@@ -23,10 +23,10 @@ field-type-name = "TIMESTAMP WITH TIME ZONE"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_timestamptz_ns (
+CREATE TABLE test_bind_timestamptz_ns (
     idx INT,
     res TIMESTAMP
-) LOCATION '{athena_tables}/bind_timestamptz_ns_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_timestamptz_ns_{uuid}/')
 
 // part: bind_query
 
@@ -59,7 +59,7 @@ INSERT INTO test_bind_timestamptz_ns (idx, res) VALUES ($1, $2)
 
 // part: query
 
-SELECT CAST(res AS TIMESTAMP(3) WITH TIME ZONE) AS res FROM test_bind_timestamptz_ns ORDER BY idx
+SELECT CAST(res AS TIMESTAMPTZ) AS res FROM test_bind_timestamptz_ns ORDER BY idx
 
 // part: expected_schema
 
@@ -68,7 +68,7 @@ SELECT CAST(res AS TIMESTAMP(3) WITH TIME ZONE) AS res FROM test_bind_timestampt
     "children": [
         {
             "name": "res",
-            "format": "tsm:UTC",
+            "format": "tsu:UTC",
             "flags": ["nullable"]
         }
     ]
@@ -76,7 +76,7 @@ SELECT CAST(res AS TIMESTAMP(3) WITH TIME ZONE) AS res FROM test_bind_timestampt
 
 // part: expected
 
-{"res": 1684158330123}
-{"res": 946684800234}
-{"res": -14182939655}
+{"res": 1684158330123000}
+{"res": 946684800234000}
+{"res": -14182939655000}
 {"res": null}

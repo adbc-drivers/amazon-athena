@@ -23,10 +23,10 @@ field-type-name = "BOOLEAN"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_boolean (
+CREATE TABLE test_bind_boolean (
     idx INT,
     res BOOLEAN
-) LOCATION '{athena_tables}/bind_boolean_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_boolean_{uuid}/')
 
 // part: bind_query
 

@@ -15,10 +15,10 @@
 // part: metadata
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_date (
+CREATE TABLE test_date (
     idx INT,
     res DATE
-) LOCATION '{athena_tables}/date_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/date_{uuid}/');
 
 INSERT INTO test_date (idx, res) VALUES (1, DATE '2023-05-15'),
   (2, DATE '0001-01-01'),

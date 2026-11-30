@@ -14,11 +14,17 @@
 
 // part: metadata
 
+[setup]
+drop = "test_binary"
+
+[tags]
+sql-type-name = "BLOB"
+
 // part: setup_query
-CREATE EXTERNAL TABLE test_binary (
+CREATE TABLE test_binary (
     idx INT,
     res BINARY
-) LOCATION '{athena_tables}/binary_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/binary_{uuid}/');
 
 INSERT INTO test_binary (idx, res) VALUES (1, X'e38193e38293e381abe381a1e381afe38081e4b896e7958cefbc81'),
   (2, X'00'),

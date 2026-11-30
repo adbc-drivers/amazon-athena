@@ -35,10 +35,10 @@ get-table-schema = "VARCHAR"
 }
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_time (
+CREATE TABLE test_time (
     idx INT,
     res STRING
-) LOCATION '{athena_tables}/time_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/time_{uuid}/');
 
 INSERT INTO test_time (idx, res) VALUES (1, '13:45:31.123456'),
   (2, '00:00:00'),
@@ -62,8 +62,8 @@ SELECT CAST(res AS TIME) AS res FROM test_time ORDER BY idx
 }
 
 // part: expected
-{"res": 49531123000}
+{"res": 49531123456}
 {"res": 0}
-{"res": 86399999000}
+{"res": 86399999999}
 {"res": 45045500000}
 {"res": null}

@@ -15,10 +15,10 @@
 // part: metadata
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_boolean (
+CREATE TABLE test_boolean (
     idx INT,
     res BOOLEAN
-) LOCATION '{athena_tables}/boolean_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/boolean_{uuid}/');
 
 INSERT INTO test_boolean (idx, res) VALUES (1, TRUE),
   (2, FALSE),

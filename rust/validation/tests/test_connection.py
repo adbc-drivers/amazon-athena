@@ -45,7 +45,7 @@ class TestConnection(connection_tests.TestConnection):
         with conn.cursor() as cursor:
             driver.try_drop_table(cursor, table_name=table_name)
             cursor.execute(
-                athena.create_table_as(
+                driver.create_table_as(
                     table_name,
                     "SELECT * FROM (VALUES (1, CAST(NULL AS VARCHAR)),"
                     " (CAST(NULL AS INTEGER), 'foo'), (42, 'spam')) AS t(ints, strs)",

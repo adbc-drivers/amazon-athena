@@ -24,10 +24,10 @@ broken-driver = "the driver refuses Float16 parameters as not implemented"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_float16 (
+CREATE TABLE test_bind_float16 (
     idx INT,
     res FLOAT
-) LOCATION '{athena_tables}/bind_float16_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_float16_{uuid}/')
 
 // part: bind_query
 

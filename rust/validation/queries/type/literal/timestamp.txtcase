@@ -21,11 +21,11 @@ SELECT TIMESTAMP '2023-05-15 13:45:30.000' AS res
     "children": [
         {
             "name": "res",
-            "format": "tsm:",
+            "format": "tsu:",
             "flags": ["nullable"]
         }
     ]
 }
 
 // part: expected
-{"res": 1684158330000}
+{"res": 1684158330000000}

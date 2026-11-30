@@ -90,12 +90,14 @@ def get_target(version: str) -> Target:
 ATHENA_TABLES_LOCATION_ENV_VAR = "ATHENA_TABLES_LOCATION"
 
 
-def create_table_as(table_name: str, select: str) -> str:
-    return (
-        f'CREATE TABLE "{table_name}" WITH ('
-        f"external_location = '{_athena_tables()}/{table_name}_{uuid.uuid4().hex}/'"
-        f") AS {select}"
-    )
+# A query case's `CREATE TABLE <name> (<columns>) WITH (type = 'hive',
+# location = '<path>')` setup statement (DuckDB engine), which split_statement
+# rewrites to Hive DDL for engine version 3.
+_HIVE_TABLE = re.compile(
+    r"^CREATE\s+TABLE\s+(?P<table>.*?\))\s*WITH\s*\(\s*type\s*=\s*'hive'\s*,"
+    r"\s*location\s*=\s*(?P<location>'[^']*')\s*\)$",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def _athena_tables() -> str:
@@ -152,35 +154,85 @@ class AthenaQuirks(model.DriverQuirks):
         return f"Table {table_name} not found" in str(error)
 
     @property
-    def queries_paths(self) -> tuple[Path]:
-        return (Path(__file__).parent.parent / "queries",)
+    def queries_paths(self) -> tuple[Path, ...]:
+        root = Path(__file__).parent.parent
+        if self.on_v3:
+            # The cases are written for the DuckDB engine; those whose SQL or
+            # results differ on engine version 3 are overridden here.
+            return (root / "queries", root / "queries-v3")
+        return (root / "queries",)
+
+    @property
+    def on_duckdb(self) -> bool:
+        return self.target.engine == "duckdb"
+
+    @property
+    def on_v3(self) -> bool:
+        return self.target.engine == "v3"
+
+    def quote_ddl_identifier(self, identifier: str) -> str:
+        """Quote an identifier for DDL: double quotes on the DuckDB engine
+        (which parses all SQL as DuckDB), backticks on engine version 3 (Hive
+        DDL)."""
+        if self.on_v3:
+            return "`" + identifier.replace("`", "``") + "`"
+        return self.quote_one_identifier(identifier)
+
+    def create_table(self, name: str, columns: str, location: str) -> str:
+        """DDL for a table with the given columns whose data is at location."""
+        if self.on_v3:
+            return f"CREATE EXTERNAL TABLE {name} ({columns}) LOCATION '{location}'"
+        return f"CREATE TABLE {name} ({columns}) WITH (type = 'hive', location = '{location}')"
+
+    def create_table_as(self, table_name: str, select: str) -> str:
+        """DDL for a table filled from select, stored under ATHENA_TABLES_LOCATION."""
+        location = f"{_athena_tables()}/{table_name}_{uuid.uuid4().hex}/"
+        if self.on_v3:
+            return (
+                f'CREATE TABLE "{table_name}" WITH '
+                f"(external_location = '{location}') AS {select}"
+            )
+        return (
+            f'CREATE TABLE "{table_name}" WITH '
+            f"(type = 'hive', location = '{location}') AS {select}"
+        )
+
+    def numbers_query(self, count: int) -> str:
+        """A query returning the integers 0 to count - 1 in a column n."""
+        if self.on_v3:
+            return f"SELECT n FROM UNNEST(sequence(0, {count - 1})) AS t(n)"
+        return f"SELECT range AS n FROM range({count})"
 
     def query_override(self, context: str, default: str) -> str:
         if context == "TestStatement.sample_table":
-            return (
-                "CREATE EXTERNAL TABLE `sample_table` (id INT, value VARCHAR(100)) "
-                f"LOCATION '{_athena_tables()}/sample_table_{uuid.uuid4().hex}/'"
+            return self.create_table(
+                self.quote_ddl_identifier("sample_table"),
+                "id INT, value VARCHAR(100)",
+                f"{_athena_tables()}/sample_table_{uuid.uuid4().hex}/",
             )
         if context == "TestConnection.test_get_table_schema_schema":
             # The base query is a Trino DML `CREATE TABLE "myschema"."..." (...)`,
             # which Athena rejects: a managed CREATE TABLE requires CTAS, and
-            # bare VARCHAR is invalid in Hive DDL. Rewrite as a Hive external
-            # table (backtick-quoted, sized VARCHAR, explicit LOCATION).
-            return (
-                "CREATE EXTERNAL TABLE "
-                "`myschema`.`test_get_table_schema_schema` "
-                "(spam INT, eggs VARCHAR(100)) "
-                f"LOCATION '{_athena_tables()}/"
-                "test_get_table_schema_schema/'"
+            # bare VARCHAR is invalid in Hive DDL. Rewrite as a table with an
+            # explicit location and a sized VARCHAR.
+            name = ".".join(
+                self.quote_ddl_identifier(part)
+                for part in ("myschema", "test_get_table_schema_schema")
+            )
+            return self.create_table(
+                name,
+                "spam INT, eggs VARCHAR(100)",
+                f"{_athena_tables()}/test_get_table_schema_schema/",
             )
         return super().query_override(context, default)
 
-    # Athena has two SQL parsers with different quoting rules:
+    # Engine version 3 has two SQL parsers with different quoting rules:
     #   - DDL (Hive SQL): CREATE EXTERNAL TABLE, DROP TABLE → backtick-quoted
     #   - DML (Trino SQL): SELECT, INSERT INTO, CTAS        → double-quoted (ANSI)
     # Using the wrong quote style in either context produces MALFORMED_QUERY.
-    # quote_one_identifier is used for DML (verification SELECTs, etc.),
-    # while drop_table is overridden below to emit Hive-style DDL with backticks.
+    # The DuckDB engine parses all SQL as DuckDB and takes double quotes
+    # everywhere. quote_one_identifier is used for DML (verification SELECTs,
+    # etc.); quote_ddl_identifier for DDL, including drop_table below.
     # See DESIGN.md §5 for the full explanation.
 
     def quote_one_identifier(self, identifier: str) -> str:
@@ -197,17 +249,15 @@ class AthenaQuirks(model.DriverQuirks):
         if_exists: bool = True,
         temporary: bool = False,
     ) -> str:
-        # Backticks for DDL (Hive SQL parser). The base class uses
-        # quote_one_identifier here, which would produce double-quotes that
-        # Athena's DDL parser rejects.
+        # The base class uses quote_one_identifier here, which would produce
+        # double-quotes that engine version 3's DDL parser rejects.
         if temporary:
             raise NotImplementedError
 
-        def quote(ident: str) -> str:
-            return "`" + ident.replace("`", "``") + "`"
-
         name = ".".join(
-            quote(part) for part in (catalog_name, schema_name, table_name) if part
+            self.quote_ddl_identifier(part)
+            for part in (catalog_name, schema_name, table_name)
+            if part
         )
         if if_exists:
             return f"DROP TABLE IF EXISTS {name}"
@@ -226,6 +276,8 @@ class AthenaQuirks(model.DriverQuirks):
             s = p.strip().replace("{uuid}", run_id)
             if "{athena_tables}" in s:
                 s = s.replace("{athena_tables}", _athena_tables())
+            if self.on_v3 and (hive := _HIVE_TABLE.match(s)):
+                s = f"CREATE EXTERNAL TABLE {hive['table']} LOCATION {hive['location']}"
             if s:
                 statements.append(s)
         return statements

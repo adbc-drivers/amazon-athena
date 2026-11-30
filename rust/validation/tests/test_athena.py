@@ -487,9 +487,7 @@ def test_execute_partitions(
             ):
                 cur.adbc_execute_partitions("SELECT 1 AS n")
             return
-        partitions, _schema = cur.adbc_execute_partitions(
-            "SELECT * FROM TABLE(sequence(start => 1, stop => 100))"
-        )
+        partitions, _schema = cur.adbc_execute_partitions(driver.numbers_query(100))
 
         assert len(partitions) == 1
         desc = json.loads(partitions[0])
@@ -647,14 +645,18 @@ def partitions_table(
     conn: adbc_driver_manager.dbapi.Connection,
 ) -> typing.Generator[str, None, None]:
     """Create a 100-row table for execute_partitions tests; drop on teardown."""
+    if driver.target.storage == "managed":
+        pytest.skip(
+            "result locations are read through execute_partitions, which needs a bucket"
+        )
     table_name = "test_execute_partitions"
     with conn.cursor() as cur:
         driver.try_drop_table(cur, table_name=table_name)
         cur.execute(
-            athena.create_table_as(
+            driver.create_table_as(
                 table_name,
-                "SELECT CAST(n AS INTEGER) AS id, format('name_%03d', n) AS name "
-                "FROM UNNEST(sequence(0, 99)) AS t(n)",
+                "SELECT CAST(n AS INTEGER) AS id, CAST(n AS VARCHAR) AS name "
+                f"FROM ({driver.numbers_query(100)}) AS numbers",
             )
         )
     yield table_name
@@ -669,10 +671,6 @@ def test_reuse_results_same_location(
     partitions_table: str,
 ) -> None:
     """Running the same query twice with result reuse enabled should return the same S3 location."""
-    if driver.target.storage == "managed":
-        pytest.skip(
-            "result locations are read through execute_partitions, which needs a bucket"
-        )
     opts = {
         "athena.statement.result_fetcher": "GetQueryResults",
         "athena.statement.result_reuse_by_age.enabled": "true",
@@ -772,7 +770,7 @@ def filter_tables(
     names = [f"{prefix}_orders", f"{prefix}_orders_2025", f"{prefix}_customers"]
     with conn.cursor() as cur:
         for name in names:
-            cur.execute(athena.create_table_as(name, "SELECT 1 AS id, 'a' AS value"))
+            cur.execute(driver.create_table_as(name, "SELECT 1 AS id, 'a' AS value"))
     yield prefix
     with conn.cursor() as cur:
         for name in names:
