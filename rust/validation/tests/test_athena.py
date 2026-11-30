@@ -180,6 +180,7 @@ def test_execution_mode_default(
         assert stmt.get_option(option) == "auto"
 
 
+@pytest.mark.affected_by("engine", "storage")
 def test_execution_mode_stream_accepted_on_athena_duckdb(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
@@ -194,6 +195,7 @@ def test_execution_mode_stream_accepted_on_athena_duckdb(
         assert conn.adbc_connection.get_option(option) == "GetQueryResultStream"
 
 
+@pytest.mark.affected_by("engine", "storage")
 def test_execution_mode_stream_reads_a_result_on_athena_duckdb(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
@@ -247,6 +249,7 @@ def test_engine_version_invalid(
         adbc_driver_manager.AdbcDatabase(driver=driver_path, **params)
 
 
+@pytest.mark.affected_by("engine", "enforced")
 def test_engine_version_set_on_database(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
@@ -268,6 +271,25 @@ def test_engine_version_set_on_database(
         with conn.cursor() as cur:
             cur.execute("SELECT 1 AS n")
             assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.affected_by("enforced")
+def test_engine_version_of_another_engine_fails_on_an_enforced_work_group(
+    driver: model.DriverQuirks, db_kwargs: dict[str, typing.Any], driver_path: str
+) -> None:
+    """A work group that enforces its configuration allows only its own engine."""
+    if not driver.target.enforced:
+        pytest.skip("the work group does not enforce its configuration")
+    other = "Athena engine version 3" if driver.target.engine == "duckdb" else "DuckDB"
+    params = {**db_kwargs, "athena.engine_version": other}
+    with (
+        adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db,
+        pytest.raises(
+            adbc_driver_manager.ProgrammingError,
+            match="has EnforceWorkGroupConfiguration enabled",
+        ),
+    ):
+        adbc_driver_manager.AdbcConnection(db)
 
 
 def test_engine_version_not_settable(
@@ -294,7 +316,8 @@ def test_engine_version_not_settable(
 
 def test_work_group_default(db_kwargs: dict[str, typing.Any], driver_path: str) -> None:
     """The default athena.work_group should be 'primary'."""
-    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **db_kwargs) as db:
+    params = {k: v for k, v in db_kwargs.items() if k != "athena.work_group"}
+    with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
         assert db.get_option("athena.work_group") == "primary"
 
 
@@ -302,7 +325,7 @@ def test_work_group_set_on_database(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """athena.work_group set on the database should be readable from db and connection."""
-    work_group = "gha-integration-athena"
+    work_group = db_kwargs["athena.work_group"]
     params = {**db_kwargs, "athena.work_group": work_group}
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
         assert db.get_option("athena.work_group") == work_group
@@ -331,8 +354,9 @@ def test_work_group_set_via_uri(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """Setting the URI to athena:///work_group should set athena.work_group."""
-    work_group = "gha-integration-athena"
-    params = {**db_kwargs, "uri": f"athena:///{work_group}"}
+    work_group = db_kwargs["athena.work_group"]
+    params = {k: v for k, v in db_kwargs.items() if k != "athena.work_group"}
+    params["uri"] = f"athena:///{work_group}"
     with adbc_driver_manager.AdbcDatabase(driver=driver_path, **params) as db:
         assert db.get_option("athena.work_group") == work_group
 
@@ -341,7 +365,7 @@ def test_work_group_option_overrides_uri(
     db_kwargs: dict[str, typing.Any], driver_path: str
 ) -> None:
     """An explicit athena.work_group option should take precedence over the URI."""
-    work_group = "gha-integration-athena"
+    work_group = db_kwargs["athena.work_group"]
     params = {
         **db_kwargs,
         "uri": "athena:///some-other-work-group",
@@ -446,15 +470,23 @@ def test_glue_endpoint_database(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.affected_by("storage")
 def test_execute_partitions(
     driver: model.DriverQuirks,
     conn: adbc_driver_manager.dbapi.Connection,
 ) -> None:
-    """execute_partitions returns one descriptor naming the Athena query."""
+    """execute_partitions returns one descriptor naming the Athena query, and is
+    not supported with managed query results."""
     with conn.cursor() as cur:
         cur.adbc_statement.set_options(
             **{"athena.statement.result_fetcher": "GetQueryResults"}
         )
+        if driver.target.storage == "managed":
+            with pytest.raises(
+                adbc_driver_manager.NotSupportedError, match="managed query results"
+            ):
+                cur.adbc_execute_partitions("SELECT 1 AS n")
+            return
         partitions, _schema = cur.adbc_execute_partitions(
             "SELECT * FROM TABLE(sequence(start => 1, stop => 100))"
         )
@@ -630,12 +662,17 @@ def partitions_table(
         driver.try_drop_table(cur, table_name=table_name)
 
 
+@pytest.mark.affected_by("storage", "enforced")
 def test_reuse_results_same_location(
     driver: model.DriverQuirks,
     conn: adbc_driver_manager.dbapi.Connection,
     partitions_table: str,
 ) -> None:
     """Running the same query twice with result reuse enabled should return the same S3 location."""
+    if driver.target.storage == "managed":
+        pytest.skip(
+            "result locations are read through execute_partitions, which needs a bucket"
+        )
     opts = {
         "athena.statement.result_fetcher": "GetQueryResults",
         "athena.statement.result_reuse_by_age.enabled": "true",
@@ -659,6 +696,7 @@ def test_reuse_results_same_location(
     )
 
 
+@pytest.mark.affected_by("engine", "storage")
 def test_execute_schema_update_count_statement_returns_empty_schema(
     conn: adbc_driver_manager.dbapi.Connection,
 ) -> None:
@@ -676,6 +714,7 @@ def test_execute_schema_update_count_statement_returns_empty_schema(
         "EXPLAIN ANALYZE SELECT 1",
     ],
 )
+@pytest.mark.affected_by("engine")
 def test_execute_schema_unsupported_statement_raises_not_supported(
     conn: adbc_driver_manager.dbapi.Connection, sql: str
 ) -> None:
@@ -707,6 +746,7 @@ def test_execute_schema_empty_statement_raises_programming_error(
 
 
 @pytest.mark.parametrize("sql", ["-- note\nSELECT 1 AS n", "/* c */ SELECT 1 AS n"])
+@pytest.mark.affected_by("engine", "storage")
 def test_execute_schema_skips_leading_comments(
     conn: adbc_driver_manager.dbapi.Connection, sql: str
 ) -> None:

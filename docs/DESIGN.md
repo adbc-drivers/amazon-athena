@@ -138,11 +138,12 @@ handling for the options shared by database, connection and statement; each
 
 ### Validation tests (`rust/validation/`)
 
-Python-based, using `adbc_drivers_validation`. Run with `pixi run validate`.
-Key files:
+Python-based, using `adbc_drivers_validation`. Run with
+`pixi run validate --vendor-version <target>`; the targets, which tests each
+runs and the AWS resources CI needs are in §10 (Validation Tests). Key files:
 
-- `tests/conftest.py` — pytest fixtures and collection hooks
-- `tests/athena.py` — `AthenaQuirks` (driver-specific overrides, S3 locations)
+- `tests/conftest.py` — pytest fixtures and collection hooks, including the per-target test selection
+- `tests/athena.py` — `Target` (the work group setups), `AthenaQuirks` (driver-specific overrides, S3 locations)
 - `tests/test_aws_config.py` — authentication / credential tests
 - `tests/test_athena.py` — Athena-specific option tests (output_location, result_fetcher, work group, result reuse)
 - `queries/` — `.txtcase` files with SQL + expected Arrow output
@@ -697,6 +698,175 @@ Each partition is an opaque byte array containing a UTF-8 JSON object:
 | `athena.schema` | string | `default` | Default database/schema (query execution context) |
 | `athena.statement.output_location` | string | — | S3 URI for query results (e.g. `s3://bucket/prefix/`) |
 | `athena.statement.result_fetcher` | string | `auto` | `auto`, `GetQueryResults` or `GetQueryResultStream`: controls result retrieval method |
+
+---
+
+## 10. Validation Tests
+
+The validation suite (`rust/validation/`) runs against real Athena work groups.
+Athena behaves differently along three dimensions, so the suite runs once per
+*target*, a work group setup named by `--vendor-version`:
+
+- **engine**: Athena with the DuckDB engine (`duckdb`) or engine version 3 (`v3`)
+- **storage**: managed query results (`managed`) or a customer-managed S3 bucket (`bucket`)
+- **enforced**: whether the work group sets `EnforceWorkGroupConfiguration`
+
+| Target (`--vendor-version`) | Engine | Storage | Enforced | Work group |
+|---|---|---|---|---|
+| `duckdb` (default) | DuckDB | managed | no | `adbc-ci-duckdb` |
+| `duckdb-bucket` | DuckDB | bucket | no | `adbc-ci-duckdb-bucket` |
+| `duckdb-managed-enforced` | DuckDB | managed | yes | `adbc-ci-duckdb-managed-enforced` |
+| `duckdb-bucket-enforced` | DuckDB | bucket | yes | `adbc-ci-duckdb-bucket-enforced` |
+| `v3` | engine v3 | bucket | no | `adbc-ci-v3` |
+| `v3-managed` | engine v3 | managed | no | `adbc-ci-v3-managed` |
+
+The targets are `TARGETS` in `tests/athena.py`; each gets its own
+`AthenaQuirks`. Without `--vendor-version` (or with `latest`) the default
+target runs. CI runs each target as its own job
+(`[[lang.rust.validation.configs]]` in `.github/workflows/generate.toml`). No
+engine version 3 target enforces its configuration: enforcement behaves the
+same on both engines.
+
+### Which tests each target runs
+
+The default target runs every test. Another target runs only the tests
+affected by a dimension in which it differs from the default; testing every
+combination of every test would multiply the run time for no coverage. A test
+declares the dimensions it depends on with
+`@pytest.mark.affected_by("engine", "storage", "enforced")`. Tests from
+`adbc_drivers_validation`, which the suite cannot decorate, get theirs from
+`FRAMEWORK_TESTS_AFFECTED_BY` in `tests/conftest.py`; an unmarked test depends
+on none and runs only on the default target.
+
+| Dimension | Affects |
+|---|---|
+| engine | query cases (`TestQuery`: setup SQL and result types), `TestStatement` (bind literals, update counts, the `auto` fetcher), `execute_schema`, `get_table_schema` (Glue types mapped through the engine's decoding), the result fetcher, `athena.engine_version` |
+| storage | query cases (DuckDB's `GetQueryResults` decoding is keyed by storage), `TestStatement`, the `auto` fetcher and `GetQueryResultStream` refusals, `execute_partitions` (not supported with managed results), `athena.statement.output_location` (rejected by managed results work groups), result reuse |
+| enforced | `athena.engine_version` naming another engine (rejected), result reuse |
+
+`GetObjects`, authentication, endpoints, the URI and option validation depend
+on none of them. A test that only makes sense on some targets checks
+`driver.target` and skips otherwise (for example the enforcement test on a work
+group that does not enforce).
+
+### Running locally
+
+```shell
+cd rust
+pixi run make
+pixi run validate --vendor-version duckdb-bucket
+```
+
+The suite reads `ATHENA_TABLES_LOCATION` (required: an S3 prefix, without a
+trailing `/`, for the tables tests create), `ATHENA_OUTPUT_LOCATION` (optional,
+passed only on `bucket` targets) and `ATHENA_WORK_GROUP` (optional: a work group
+to use instead of the target's, for running a target in another account).
+Credentials and the region come from the usual AWS environment variables or
+profile.
+
+### CI environment
+
+CI runs in the GitHub Actions environment `Athena CI`, in `us-east-1`. Use a
+dedicated AWS account with nothing else in it: the `GetObjects` tests list every
+catalog, database and table in the account, and an account with federated
+catalogs (for example CloudWatch Logs connectors) makes them take hours.
+
+**GitHub environment secrets** (environment `Athena CI`):
+
+| Secret | Value |
+|---|---|
+| `AWS_ROLE` | ARN of the role CI assumes |
+| `AWS_ROLE_SESSION_NAME` | Session name for that role |
+| `ATHENA_TABLES_LOCATION` | `s3://<tables bucket>/tables` (no trailing `/`) |
+| `ATHENA_OUTPUT_LOCATION` | `s3://<results bucket>/client/` (used by the `bucket` targets' output location tests) |
+
+**IAM role.** Create an OpenID Connect identity provider for GitHub and a role
+it can assume, following
+[Use IAM roles to connect GitHub Actions to actions in AWS](https://aws.amazon.com/blogs/security/use-iam-roles-to-connect-github-actions-to-actions-in-aws/).
+Allow all branches of the repository, not only `main`. The role needs:
+
+- `athena:StartQueryExecution`, `GetQueryExecution`, `GetQueryResults`, `GetQueryResultStream`, `StopQueryExecution`, `GetWorkGroup` on the six work groups
+- `athena:ListDataCatalogs`, `GetDataCatalog`, `ListDatabases`, `GetDatabase`, `ListTableMetadata`, `GetTableMetadata`
+- `glue:GetCatalog`, `GetCatalogs`, `GetDatabase`, `GetDatabases`, `GetTable`, `GetTables`, `GetPartitions`, `CreateTable`, `DeleteTable`, `UpdateTable`
+- `s3:GetObject`, `PutObject`, `DeleteObject`, `ListBucket`, `GetBucketLocation`, `AbortMultipartUpload`, `ListMultipartUploadParts` on both buckets
+- `s3tables:GetTableBucket`, `GetNamespace`, `ListNamespaces`, `GetTable`, `ListTables`, `GetTableMetadataLocation` on the S3 Tables bucket
+
+**S3 buckets.** Two general purpose buckets in `us-east-1`, each with a
+lifecycle rule that expires objects after one day:
+
+```shell
+aws s3api create-bucket --bucket <results bucket>
+aws s3api create-bucket --bucket <tables bucket>
+aws s3api put-bucket-lifecycle-configuration --bucket <results bucket> \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire","Status":"Enabled","Filter":{},"Expiration":{"Days":1}}]}'
+aws s3api put-bucket-lifecycle-configuration --bucket <tables bucket> \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire","Status":"Enabled","Filter":{},"Expiration":{"Days":1}}]}'
+```
+
+**Work groups.** One per target. `managed` work groups enable managed query
+results and set no output location; `bucket` work groups set
+`s3://<results bucket>/<work group>/` as their output location. For example:
+
+```shell
+aws athena create-work-group --name adbc-ci-duckdb --configuration '{
+  "EngineVersion": {"SelectedEngineVersion": "DuckDB"},
+  "ManagedQueryResultsConfiguration": {"Enabled": true},
+  "EnforceWorkGroupConfiguration": false}'
+
+aws athena create-work-group --name adbc-ci-duckdb-bucket --configuration '{
+  "EngineVersion": {"SelectedEngineVersion": "DuckDB"},
+  "ResultConfiguration": {"OutputLocation": "s3://<results bucket>/adbc-ci-duckdb-bucket/"},
+  "EnforceWorkGroupConfiguration": false}'
+
+aws athena create-work-group --name adbc-ci-v3 --configuration '{
+  "EngineVersion": {"SelectedEngineVersion": "Athena engine version 3"},
+  "ResultConfiguration": {"OutputLocation": "s3://<results bucket>/adbc-ci-v3/"},
+  "EnforceWorkGroupConfiguration": false}'
+```
+
+The others follow the table: `adbc-ci-duckdb-managed-enforced` and
+`adbc-ci-duckdb-bucket-enforced` as the first two with
+`"EnforceWorkGroupConfiguration": true`, and `adbc-ci-v3-managed` as
+`adbc-ci-v3` with managed query results instead of an output location. The
+engine names are the ones `GetWorkGroup` reports as `EffectiveEngineVersion`,
+which the driver reads at connect.
+
+**Secondary catalog.** The connection tests use a second catalog,
+`s3tablescatalog/columnar-test-ghatestcatalog` with the schema `myschema`
+(`secondary_catalog` and `secondary_schema` in `tests/athena.py`): an S3
+Tables table bucket named `columnar-test-ghatestcatalog` with the namespace
+`myschema`, and the table bucket integration with AWS analytics services
+enabled, so that Glue and Athena list it as `s3tablescatalog/<bucket>`.
+
+```shell
+aws s3tables create-table-bucket --name columnar-test-ghatestcatalog
+aws s3tables create-namespace --namespace myschema \
+  --table-bucket-arn arn:aws:s3tables:us-east-1:<account>:bucket/columnar-test-ghatestcatalog
+```
+
+Enable the integration with AWS analytics services for the table bucket in
+the S3 console (Table buckets) once per account and region.
+
+### Future improvements
+
+- **Query cases for DuckDB.** The query cases in `queries/` and the tables
+  tests create (`create_table_as`, the `sample_table` and `get_table_schema`
+  overrides, `drop_table`) use engine version 3 SQL: Hive DDL with backticks
+  and Trino CTAS. The DuckDB engine parses all SQL as DuckDB, so on the default
+  target these fail until they are written for DuckDB. Move them to layered
+  query directories: `queries/` for DuckDB, `queries-v3/` for the engine
+  version 3 overrides, and `queries-bucket/` for the DuckDB customer-bucket
+  overrides where `GetQueryResults` decoding gives other types than the stream.
+  Each target's `queries_paths` lists the directories it uses; a later
+  directory overrides a case of the same name. The SQL dialect (`drop_table`,
+  `quote_one_identifier`, `create_table_as`) moves onto the target's engine.
+- **A Lambda-backed federated catalog**, to test `GetObjects` on catalogs that
+  report any database name as found and are listed instead of looked up.
+- **A restricted role** the CI role can assume, without `glue:GetDatabase`,
+  `glue:GetTable` and `athena:GetDatabase`, to test both forms of a refused
+  lookup and the listing fallback.
+- **Validation tests for `athena.engine_version`** on a work group that does
+  not enforce its configuration, running queries on the other engine.
 
 ---
 

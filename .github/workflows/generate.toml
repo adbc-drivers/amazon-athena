@@ -21,6 +21,32 @@ aws = true
 environment = "Athena CI"
 
 [[lang.rust.validation.configs]]
+vendor-version = "duckdb"
+aws = true
+environment = "Athena CI"
+
+[[lang.rust.validation.configs]]
+vendor-version = "duckdb-bucket"
+aws = true
+environment = "Athena CI"
+
+[[lang.rust.validation.configs]]
+vendor-version = "duckdb-managed-enforced"
+aws = true
+environment = "Athena CI"
+
+[[lang.rust.validation.configs]]
+vendor-version = "duckdb-bucket-enforced"
+aws = true
+environment = "Athena CI"
+
+[[lang.rust.validation.configs]]
+vendor-version = "v3"
+aws = true
+environment = "Athena CI"
+
+[[lang.rust.validation.configs]]
+vendor-version = "v3-managed"
 aws = true
 environment = "Athena CI"
 

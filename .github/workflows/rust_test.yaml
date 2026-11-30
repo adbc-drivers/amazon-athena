@@ -213,7 +213,12 @@ jobs:
       matrix:
         include:
           # I think we only need to test one platform, but we can change that later
-          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "latest", environment: "Athena CI", aws: true, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "duckdb", environment: "Athena CI", aws: true, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "duckdb-bucket", environment: "Athena CI", aws: true, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "duckdb-managed-enforced", environment: "Athena CI", aws: true, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "duckdb-bucket-enforced", environment: "Athena CI", aws: true, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "v3", environment: "Athena CI", aws: true, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "v3-managed", environment: "Athena CI", aws: true, azure: false, gcloud: false }
     environment: ${{ matrix.environment }}
     permissions:
       contents: read

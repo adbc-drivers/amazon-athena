@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 import os
 import re
@@ -19,6 +20,71 @@ import uuid
 from pathlib import Path
 
 from adbc_drivers_validation import model
+
+# The dimensions a target can differ in from the default target. See the
+# Validation Tests section of docs/DESIGN.md.
+DIMENSIONS = ("engine", "storage", "enforced")
+
+
+@dataclasses.dataclass(frozen=True)
+class Target:
+    """A work group setup the validation suite runs against."""
+
+    name: str
+    engine: str  # "duckdb" or "v3"
+    storage: str  # "managed" (managed query results) or "bucket"
+    enforced: bool  # EnforceWorkGroupConfiguration
+
+    @property
+    def work_group(self) -> str:
+        return f"adbc-ci-{self.name}"
+
+    @property
+    def engine_version(self) -> str:
+        return "DuckDB" if self.engine == "duckdb" else "Athena engine version 3"
+
+    @property
+    def auto_result_fetcher(self) -> str:
+        """The fetcher the auto result fetcher selects on this target."""
+        if self.engine == "duckdb" and self.storage == "managed":
+            return "GetQueryResultStream"
+        return "GetQueryResults"
+
+    def differs_in(self) -> set[str]:
+        """The dimensions in which this target differs from the default."""
+        return {
+            dimension
+            for dimension in DIMENSIONS
+            if getattr(self, dimension) != getattr(DEFAULT_TARGET, dimension)
+        }
+
+
+DEFAULT_TARGET = Target("duckdb", "duckdb", "managed", False)
+
+TARGETS = {
+    target.name: target
+    for target in (
+        DEFAULT_TARGET,
+        Target("duckdb-bucket", "duckdb", "bucket", False),
+        Target("duckdb-managed-enforced", "duckdb", "managed", True),
+        Target("duckdb-bucket-enforced", "duckdb", "bucket", True),
+        Target("v3", "v3", "bucket", False),
+        Target("v3-managed", "v3", "managed", False),
+    )
+}
+
+
+def get_target(version: str) -> Target:
+    """The target named by --vendor-version; the default when none is given."""
+    if version in ("unknown", "latest"):
+        return DEFAULT_TARGET
+    try:
+        return TARGETS[version]
+    except KeyError:
+        raise ValueError(
+            f"unknown --vendor-version {version!r}; expected one of {sorted(TARGETS)}"
+        ) from None
+
 
 # Path on s3 where Athena tables are stored, e.g. s3://my-test-bucket/athena-tables
 ATHENA_TABLES_LOCATION_ENV_VAR = "ATHENA_TABLES_LOCATION"
@@ -47,8 +113,6 @@ class AthenaQuirks(model.DriverQuirks):
     driver = "adbc_driver_athena"
     driver_name = "ADBC Driver Foundry Driver for Amazon Athena"
     vendor_name = "Amazon Athena"
-    vendor_version = "Athena engine version 3"
-    short_version = "3"
     features = model.DriverFeatures(
         get_objects=True,
         current_catalog="AwsDataCatalog",
@@ -64,19 +128,25 @@ class AthenaQuirks(model.DriverQuirks):
         statement_get_parameter_schema=True,
         statement_prepare=True,
     )
-    setup = model.DriverSetup(
-        database={
-            "athena.statement.output_location": model.FromEnv(
-                "ATHENA_OUTPUT_LOCATION", optional=True
-            ),
-            "athena.work_group": model.FromEnv("ATHENA_WORK_GROUP", optional=True),
+
+    def __init__(self, target: Target) -> None:
+        self.target = target
+        self.vendor_version = target.engine_version
+        self.short_version = target.name
+        database: dict[str, str | model.FromEnv] = {
+            # ATHENA_WORK_GROUP overrides the target's work group, for running
+            # a target in another account.
+            "athena.work_group": os.environ.get("ATHENA_WORK_GROUP", target.work_group),
             "athena.engine_version": model.FromEnv(
                 "ATHENA_ENGINE_VERSION", optional=True
             ),
-        },
-        connection={},
-        statement={},
-    )
+        }
+        # A work group with managed query results rejects an output location.
+        if target.storage == "bucket":
+            database["athena.statement.output_location"] = model.FromEnv(
+                "ATHENA_OUTPUT_LOCATION", optional=True
+            )
+        self.setup = model.DriverSetup(database=database, connection={}, statement={})
 
     def is_table_not_found(self, table_name: str, error: Exception) -> bool:
         return f"Table {table_name} not found" in str(error)
@@ -163,4 +233,4 @@ class AthenaQuirks(model.DriverQuirks):
 
 @functools.cache
 def get_quirks(version: str) -> AthenaQuirks:
-    return AthenaQuirks()
+    return AthenaQuirks(get_target(version))
