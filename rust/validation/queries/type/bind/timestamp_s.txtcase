@@ -23,10 +23,10 @@ field-type-name = "TIMESTAMP"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_timestamp_s (
+CREATE TABLE test_bind_timestamp_s (
     idx INT,
     res TIMESTAMP
-) LOCATION '{athena_tables}/bind_timestamp_s_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_timestamp_s_{uuid}/')
 
 // part: bind_query
 
@@ -68,7 +68,7 @@ SELECT res FROM test_bind_timestamp_s ORDER BY idx
     "children": [
         {
             "name": "res",
-            "format": "tsm:",
+            "format": "tsu:",
             "flags": ["nullable"]
         }
     ]
@@ -76,7 +76,7 @@ SELECT res FROM test_bind_timestamp_s ORDER BY idx
 
 // part: expected
 
-{"res": 1684158330000}
-{"res": 946684800000}
-{"res": -14182940000}
+{"res": 1684158330000000}
+{"res": 946684800000000}
+{"res": -14182940000000}
 {"res": null}

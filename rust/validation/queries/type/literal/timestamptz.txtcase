@@ -17,7 +17,8 @@
 sql-type-name = "TIMESTAMP WITH TIME ZONE"
 
 // part: query
-SELECT TIMESTAMP '2023-05-15 13:45:30 UTC' AS res
+
+SELECT TIMESTAMPTZ '2023-05-15 13:45:30+00' AS res
 
 // part: expected_schema
 {
@@ -25,11 +26,11 @@ SELECT TIMESTAMP '2023-05-15 13:45:30 UTC' AS res
     "children": [
         {
             "name": "res",
-            "format": "tsm:UTC",
+            "format": "tsu:UTC",
             "flags": ["nullable"]
         }
     ]
 }
 
 // part: expected
-{"res": 1684158330000}
+{"res": 1684158330000000}

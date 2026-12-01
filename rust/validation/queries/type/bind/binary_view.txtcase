@@ -19,14 +19,14 @@ drop = "test_bind_binary_view"
 
 [tags]
 sql-type-name = "BINARY"
-field-type-name = "VARBINARY"
+field-type-name = "BLOB"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_binary_view (
+CREATE TABLE test_bind_binary_view (
     idx INT,
     res BINARY
-) LOCATION '{athena_tables}/bind_binary_view_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_binary_view_{uuid}/')
 
 // part: bind_query
 

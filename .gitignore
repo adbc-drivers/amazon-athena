@@ -20,7 +20,7 @@
 
 build/
 target/
-.doit.db
+.doit.db*
 
 # validation
 validation-report.xml

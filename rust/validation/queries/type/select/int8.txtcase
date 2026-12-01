@@ -22,10 +22,10 @@ sql-type-name = "TINYINT"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_int8 (
+CREATE TABLE test_int8 (
     idx INT,
     res TINYINT
-) LOCATION '{athena_tables}/int8_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/int8_{uuid}/');
 
 INSERT INTO test_int8 (idx, res) VALUES (1, 64),
   (2, 127),

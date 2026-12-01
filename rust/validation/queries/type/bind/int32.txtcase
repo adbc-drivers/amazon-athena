@@ -23,10 +23,10 @@ field-type-name = "INTEGER"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_int32 (
+CREATE TABLE test_bind_int32 (
     idx INT,
     res INT
-) LOCATION '{athena_tables}/bind_int32_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_int32_{uuid}/')
 
 // part: bind_query
 

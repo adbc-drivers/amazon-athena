@@ -23,10 +23,10 @@ field-type-name = "DECIMAL"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_decimal (
+CREATE TABLE test_bind_decimal (
     idx INT,
     res DECIMAL(10,2)
-) LOCATION '{athena_tables}/bind_decimal_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_decimal_{uuid}/')
 
 // part: bind_query
 

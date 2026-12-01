@@ -26,17 +26,17 @@ get-table-schema = "TIMESTAMP"
     "children": [
         {
             "name": "res",
-            "format": "tsm:",
+            "format": "tsu:",
             "flags": ["nullable"]
         }
     ]
 }
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_timestamptz (
+CREATE TABLE test_timestamptz (
     idx INT,
     res TIMESTAMP
-) LOCATION '{athena_tables}/timestamptz_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/timestamptz_{uuid}/');
 
 INSERT INTO test_timestamptz (idx, res) VALUES
   (1, TIMESTAMP '2023-05-15 13:45:30.123'),
@@ -47,4 +47,26 @@ INSERT INTO test_timestamptz (idx, res) VALUES
   (6, NULL);
 
 // part: query
-SELECT CAST(res AS TIMESTAMP(3) WITH TIME ZONE) AS res FROM test_timestamptz ORDER BY idx
+SELECT CAST(res AS TIMESTAMPTZ) AS res FROM test_timestamptz ORDER BY idx
+
+// part: expected_schema
+
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "tsu:UTC",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+
+{"res": 1684158330123000}
+{"res": 946684800234000}
+{"res": -14182939655000}
+{"res": -62135596800000000}
+{"res": 253402300799999000}
+{"res": null}

@@ -39,10 +39,11 @@ class TestStatement(statement_tests.TestStatement):
         conn,
     ) -> None:
         """last_result_fetcher reflects the actual execution path taken."""
+        mode = driver.target.auto_result_fetcher
         with conn.cursor() as cursor:
-            for query, mode in (
-                ("DROP TABLE IF EXISTS test_last_execution_mode", "GetQueryResults"),
-                ("WITH cte AS (SELECT 1 AS n) SELECT n FROM cte", "GetQueryResults"),
+            for query in (
+                "DROP TABLE IF EXISTS test_last_execution_mode",
+                "WITH cte AS (SELECT 1 AS n) SELECT n FROM cte",
             ):
                 with subtests.test(query=query, expected_mode=mode):
                     cursor.adbc_statement.set_sql_query(query)

@@ -15,10 +15,10 @@
 // part: metadata
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_int64 (
+CREATE TABLE test_int64 (
     idx INT,
     res BIGINT
-) LOCATION '{athena_tables}/int64_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/int64_{uuid}/');
 
 INSERT INTO test_int64 (idx, res) VALUES (1, 4294967296),
   (2, 9223372036854775807),

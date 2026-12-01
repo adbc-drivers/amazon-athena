@@ -30,11 +30,55 @@ from adbc_drivers_validation.tests.conftest import (
 
 from . import athena
 
+# Tests from adbc_drivers_validation, which this suite cannot decorate, and
+# the dimensions they depend on. Matched against the start of the test's name
+# within its module.
+FRAMEWORK_TESTS_AFFECTED_BY = {
+    "TestQuery::": ("engine", "storage"),
+    "TestStatement::": ("engine", "storage"),
+    "TestConnection::test_get_table_schema": ("engine",),
+}
+
+
+def _affected_by(item: pytest.Item) -> set[str]:
+    marker = item.get_closest_marker("affected_by")
+    if marker is not None:
+        dimensions = set(marker.args)
+    else:
+        name = item.nodeid.split("::", 1)[-1]
+        dimensions = {
+            dimension
+            for prefix, prefix_dimensions in FRAMEWORK_TESTS_AFFECTED_BY.items()
+            if name.startswith(prefix)
+            for dimension in prefix_dimensions
+        }
+    unknown = dimensions - set(athena.DIMENSIONS)
+    if unknown:
+        raise pytest.UsageError(f"{item.nodeid}: unknown dimensions {sorted(unknown)}")
+    return dimensions
+
+
+def _select_for_target(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """The default target runs every test; another target runs only the tests
+    affected by a dimension in which it differs from the default."""
+    target = athena.get_target(config.getoption("vendor_version"))
+    differs = target.differs_in()
+    selected, deselected = [], []
+    for item in items:
+        if not differs or _affected_by(item) & differs:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
+
 
 def pytest_collection_modifyitems(
     session: pytest.Session, config: pytest.Config, items: list[pytest.Item]
 ) -> None:
     _base_pytest_collection_modifyitems(session, config, items)
+    _select_for_target(config, items)
     for item in items:
         # Athena does not support CREATE TABLE ... (id INT) without a LOCATION
         # or Iceberg/managed table format. test_rows_affected uses this pattern

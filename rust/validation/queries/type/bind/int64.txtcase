@@ -23,10 +23,10 @@ field-type-name = "BIGINT"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_int64 (
+CREATE TABLE test_bind_int64 (
     idx INT,
     res BIGINT
-) LOCATION '{athena_tables}/bind_int64_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_int64_{uuid}/')
 
 // part: bind_query
 

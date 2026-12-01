@@ -23,10 +23,10 @@ field-type-name = "SMALLINT"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_int16 (
+CREATE TABLE test_bind_int16 (
     idx INT,
     res SMALLINT
-) LOCATION '{athena_tables}/bind_int16_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_int16_{uuid}/')
 
 // part: bind_query
 

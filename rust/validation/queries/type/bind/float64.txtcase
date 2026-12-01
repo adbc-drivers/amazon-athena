@@ -23,10 +23,10 @@ field-type-name = "DOUBLE"
 
 // part: setup_query
 
-CREATE EXTERNAL TABLE test_bind_float64 (
+CREATE TABLE test_bind_float64 (
     idx INT,
     res DOUBLE
-) LOCATION '{athena_tables}/bind_float64_{uuid}/'
+) WITH (type = 'hive', location = '{athena_tables}/bind_float64_{uuid}/')
 
 // part: bind_query
 

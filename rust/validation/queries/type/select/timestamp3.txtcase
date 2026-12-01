@@ -17,10 +17,10 @@
 field-type-name = "TIMESTAMP"
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_timestamp (
+CREATE TABLE test_timestamp (
     idx INT,
     res TIMESTAMP
-) LOCATION '{athena_tables}/timestamp_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/timestamp_{uuid}/');
 
 INSERT INTO test_timestamp (idx, res) VALUES
   (1, TIMESTAMP '2023-05-15 13:45:30.123'),
@@ -29,3 +29,25 @@ INSERT INTO test_timestamp (idx, res) VALUES
   (4, TIMESTAMP '0001-01-01 00:00:00.000'),
   (5, TIMESTAMP '9999-12-31 23:59:59.999'),
   (6, NULL);
+
+// part: expected_schema
+
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "res",
+            "format": "tsu:",
+            "flags": ["nullable"]
+        }
+    ]
+}
+
+// part: expected
+
+{"res": 1684158330123000}
+{"res": 946684800234000}
+{"res": -14182939655000}
+{"res": -62135596800000000}
+{"res": 253402300799999000}
+{"res": null}

@@ -18,10 +18,10 @@
 field-type-name = "FLOAT"
 
 // part: setup_query
-CREATE EXTERNAL TABLE test_float32 (
+CREATE TABLE test_float32 (
     idx INT,
     res FLOAT
-) LOCATION '{athena_tables}/float32_{uuid}/';
+) WITH (type = 'hive', location = '{athena_tables}/float32_{uuid}/');
 
 INSERT INTO test_float32 (idx, res) VALUES (1, 3.14),
   (2, 0.0),
