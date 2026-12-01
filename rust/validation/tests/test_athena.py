@@ -645,6 +645,8 @@ def partitions_table(
     conn: adbc_driver_manager.dbapi.Connection,
 ) -> typing.Generator[str, None, None]:
     """Create a 100-row table for execute_partitions tests; drop on teardown."""
+    if driver.target.engine == "duckdb":
+        pytest.skip("Athena does not support query result reuse on the DuckDB engine")
     if driver.target.storage == "managed":
         pytest.skip(
             "result locations are read through execute_partitions, which needs a bucket"

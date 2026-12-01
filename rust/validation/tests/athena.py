@@ -160,6 +160,10 @@ class AthenaQuirks(model.DriverQuirks):
             # The cases are written for the DuckDB engine; those whose SQL or
             # results differ on engine version 3 are overridden here.
             return (root / "queries", root / "queries-v3")
+        if self.target.storage == "bucket":
+            # GetQueryResults decodes DuckDB booleans to Arrow booleans, where
+            # the stream serves a literal as arrow.bool8.
+            return (root / "queries", root / "queries-duckdb-bucket")
         return (root / "queries",)
 
     @property

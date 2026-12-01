@@ -744,6 +744,10 @@ on none and runs only on the default target.
 | storage | query cases (DuckDB's `GetQueryResults` decoding is keyed by storage), `TestStatement`, the `auto` fetcher and `GetQueryResultStream` refusals, `execute_partitions` (not supported with managed results), `athena.statement.output_location` (rejected by managed results work groups), result reuse |
 | enforced | `athena.engine_version` naming another engine (rejected), result reuse |
 
+Athena does not support query result reuse on the DuckDB engine (a query that
+asks for it fails with `InvalidRequestException`), so the result reuse test
+runs only on engine version 3 `bucket` targets.
+
 `GetObjects`, authentication, endpoints, the URI and option validation depend
 on none of them. A test that only makes sense on some targets checks
 `driver.target` and skips otherwise (for example the enforcement test on a work
@@ -785,6 +789,10 @@ means deleting its overrides:
   first and reads the second as a `TIMESTAMP` without a time zone).
 - `queries-v3/` holds the engine version 3 versions of the cases whose SQL or
   results differ; only v3 targets list it, after `queries/`.
+- `queries-duckdb-bucket/` holds the DuckDB cases whose results differ when
+  read through `GetQueryResults`, which the `bucket` targets use: a boolean
+  literal is an Arrow `bool` there, where the stream serves it as
+  `arrow.bool8`. The `duckdb-bucket` targets list it after `queries/`.
 - On v3 targets, `split_statement` rewrites the DuckDB setup to
   `CREATE EXTERNAL TABLE <t> (<columns>) LOCATION '<path>'`.
 - `create_table`, `create_table_as`, `quote_ddl_identifier` (used by
@@ -883,10 +891,6 @@ the S3 console (Table buckets) once per account and region.
 
 ### Future improvements
 
-- **Customer-bucket overrides for DuckDB**, should DuckDB's `GetQueryResults`
-  decoding give other types than the stream for some cases: a
-  `queries-duckdb-bucket/` directory after `queries/` on the `duckdb-bucket`
-  targets.
 - **A Lambda-backed federated catalog**, to test `GetObjects` on catalogs that
   report any database name as found and are listed instead of looked up.
 - **A restricted role** the CI role can assume, without `glue:GetDatabase`,
