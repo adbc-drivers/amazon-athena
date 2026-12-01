@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "adbc_driver_athena"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adbc_core",
  "adbc_ffi",
