@@ -21,7 +21,7 @@ edition = "2024"
 [dependencies]
 adbc_core = "0.23.0"
 adbc_ffi = "0.23.0"
-arrow-array = "58.1"
+arrow-array = "60.2"
 arrow-ipc = { version = "58.1", features = ["zstd"] }
 arrow-schema = "58.1"
 bytes = "1"
