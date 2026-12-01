@@ -50,7 +50,7 @@ aws-sdk-sts = { version = "1.120.0", default-features = false, features = [
 aws-runtime = "1"
 aws-smithy-runtime = { version = "1", features = ["client"] }
 aws-smithy-runtime-api = "1"
-aws-smithy-json = "0.63"
+aws-smithy-json = "0.65"
 aws-smithy-types = "1"
 aws-types = "1"
 chrono = "0.4.44"
