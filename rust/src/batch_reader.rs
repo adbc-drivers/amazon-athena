@@ -301,6 +301,20 @@ async fn fetch_result_set_metadata(
 /// Rows requested per `GetQueryResults` call: the most Athena returns.
 const MAX_RESULTS_PER_PAGE: i32 = 1000;
 
+/// Returns `true` when the first row of the first result page merely repeats
+/// the column labels. Athena's `GetQueryResults` prepends such a header row for
+/// most queries but omits it for statements whose first row is already data,
+/// such as `SHOW` and `DESCRIBE`; comparing against the result-set metadata
+/// keeps the first data row of a header-less result.
+fn first_row_is_header(row: &[Datum], column_labels: &[String]) -> bool {
+    if row.is_empty() || row.len() != column_labels.len() {
+        return false;
+    }
+    row.iter()
+        .zip(column_labels)
+        .all(|(datum, label)| datum.var_char_value() == Some(label.as_str()))
+}
+
 pub(crate) struct AthenaBatchReader {
     client: Client,
     query_id: String,
@@ -309,7 +323,7 @@ pub(crate) struct AthenaBatchReader {
     cells: Vec<Box<dyn CellDecoder + Send>>,
     next_token: Option<String>,
     is_done: bool,
-    skip_header: bool,
+    column_labels: Vec<String>,
     page: u32,
     cancel_token: CancellationToken,
 }
@@ -323,7 +337,12 @@ impl AthenaBatchReader {
         cancel_token: CancellationToken,
     ) -> Result<Self> {
         let metadata = rt_handle.block_on(fetch_result_set_metadata(&client, &query_id))?;
-        let (schema, cells) = decode_columns(result_decoding, metadata.column_info());
+        let columns = metadata.column_info();
+        let column_labels = columns
+            .iter()
+            .map(|column| column.label().unwrap_or_else(|| column.name()).to_string())
+            .collect();
+        let (schema, cells) = decode_columns(result_decoding, columns);
 
         Ok(Self {
             client,
@@ -333,7 +352,7 @@ impl AthenaBatchReader {
             cells,
             next_token: None,
             is_done: false,
-            skip_header: true,
+            column_labels,
             page: 0,
             cancel_token,
         })
@@ -414,11 +433,14 @@ impl Iterator for AthenaBatchReader {
             }
         };
 
-        let mut rows = rs.rows().iter();
+        let mut rows = rs.rows().iter().peekable();
 
-        if self.skip_header {
-            rows.next(); // Skip header
-            self.skip_header = false;
+        if self.page == 0
+            && rows
+                .peek()
+                .is_some_and(|first| first_row_is_header(first.data(), &self.column_labels))
+        {
+            rows.next();
         }
 
         let process_start = Instant::now();
@@ -826,6 +848,144 @@ mod tests {
                 batch,
                 some(err(displays_as(contains_substring("parse decimal value"))))
             );
+        }
+    }
+
+    mod header_detection {
+        use super::*;
+        use aws_sdk_athena::types::{Datum, Row};
+        use aws_smithy_mocks::RuleMode;
+        use tokio::runtime::Runtime;
+
+        fn row(values: &[&str]) -> Row {
+            let data = values
+                .iter()
+                .map(|value| Datum::builder().var_char_value(*value).build())
+                .collect();
+            Row::builder().set_data(Some(data)).build()
+        }
+
+        fn page(
+            column: ColumnInfo,
+            rows: Vec<Row>,
+            next_token: Option<&str>,
+        ) -> GetQueryResultsOutput {
+            let metadata = ResultSetMetadata::builder().column_info(column).build();
+            let result_set = ResultSet::builder()
+                .result_set_metadata(metadata)
+                .set_rows(Some(rows))
+                .build();
+            let mut output = GetQueryResultsOutput::builder().result_set(result_set);
+            if let Some(token) = next_token {
+                output = output.next_token(token);
+            }
+            output.build()
+        }
+
+        fn reader_over_pages(
+            column: ColumnInfo,
+            pages: Vec<Vec<Row>>,
+        ) -> (Runtime, AthenaBatchReader) {
+            let metadata_column = column.clone();
+            let metadata_page = mock!(Client::get_query_results)
+                .match_requests(|request| request.max_results() == Some(1))
+                .then_output(move || page(metadata_column.clone(), vec![], None));
+            let last = pages.len().saturating_sub(1);
+            let mut data = mock!(Client::get_query_results).sequence();
+            for (index, rows) in pages.into_iter().enumerate() {
+                let column = column.clone();
+                data = data.output(move || {
+                    let token = (index < last).then(|| format!("page-{index}"));
+                    page(column.clone(), rows.clone(), token.as_deref())
+                });
+            }
+            let data = data.build();
+            let client = mock_client!(
+                aws_sdk_athena,
+                RuleMode::Sequential,
+                [&metadata_page, &data]
+            );
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            let reader = AthenaBatchReader::try_new(
+                client,
+                "query-1".to_string(),
+                rt.handle().clone(),
+                trino_result_decoding(),
+                CancellationToken::new(),
+            )
+            .expect("try_new");
+            (rt, reader)
+        }
+
+        fn row_count(
+            batch: Option<std::result::Result<RecordBatch, ArrowError>>,
+        ) -> Option<std::result::Result<usize, ArrowError>> {
+            batch.map(|result| result.map(|batch| batch.num_rows()))
+        }
+
+        #[test]
+        fn test_skips_the_first_row_when_it_repeats_the_column_labels() {
+            let (_rt, mut reader) = reader_over_pages(
+                column("varchar", 0, 0),
+                vec![vec![row(&["c"]), row(&["v1"]), row(&["v2"])]],
+            );
+
+            let batch = reader.next();
+
+            assert_that!(row_count(batch), some(ok(eq(&2))));
+        }
+
+        #[test]
+        fn test_keeps_the_first_row_when_it_is_not_a_header() {
+            let (_rt, mut reader) = reader_over_pages(
+                column("varchar", 0, 0),
+                vec![vec![row(&["my_table"]), row(&["other_table"])]],
+            );
+
+            let batch = reader.next();
+
+            assert_that!(row_count(batch), some(ok(eq(&2))));
+        }
+
+        #[test]
+        fn test_keeps_a_data_row_equal_to_the_labels_following_the_header() {
+            let (_rt, mut reader) = reader_over_pages(
+                column("varchar", 0, 0),
+                vec![vec![row(&["c"]), row(&["c"])]],
+            );
+
+            let batch = reader.next();
+
+            assert_that!(row_count(batch), some(ok(eq(&1))));
+        }
+
+        #[test]
+        fn test_does_not_skip_the_first_row_of_a_later_page() {
+            let (_rt, mut reader) = reader_over_pages(
+                column("varchar", 0, 0),
+                vec![
+                    vec![row(&["c"]), row(&["v1"])],
+                    vec![row(&["c"]), row(&["v2"])],
+                ],
+            );
+
+            let first = row_count(reader.next());
+            let second = row_count(reader.next());
+
+            assert_that!(first, some(ok(eq(&1))));
+            assert_that!(second, some(ok(eq(&2))));
+        }
+
+        #[test]
+        fn test_returns_no_rows_for_an_empty_result() {
+            let (_rt, mut reader) = reader_over_pages(column("varchar", 0, 0), vec![vec![]]);
+
+            let batch = reader.next();
+
+            assert_that!(batch, none());
         }
     }
 }
