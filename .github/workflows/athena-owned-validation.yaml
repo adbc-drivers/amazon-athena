@@ -1,0 +1,421 @@
+# Copyright (c) 2026 ADBC Drivers Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Athena-owned ADBC CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - .github/workflows/athena-owned-validation.yaml
+  push:
+    branches: [main, ci/athena-owned-validation]
+    paths:
+      - "rust/**"
+      - .github/workflows/athena-owned-validation.yaml
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: "Test/${{ matrix.platform }}_${{ matrix.arch }}"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { platform: linux, arch: amd64, runner: ubuntu-latest }
+          - { platform: macos, arch: arm64, runner: macos-latest }
+          - { platform: windows, arch: amd64, runner: windows-latest }
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: free up disk space
+        if: runner.os != 'Windows'
+        run: |
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: true
+          components: "clippy"
+
+      - uses: prefix-dev/setup-pixi@9dabb60412d3d2d967a8d682f7ce01317af40514
+        with:
+          pixi-version: v0.72.0
+          run-install: false
+
+      - name: Log in to ghcr.io
+        if: runner.os == 'Linux'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Build
+        working-directory: rust
+        run: |
+          if [[ -f ci/scripts/pre-build.sh ]]; then
+            echo "Loading pre-build"
+            ./ci/scripts/pre-build.sh test ${{ matrix.platform }} ${{ matrix.arch }}
+          fi
+
+          set -a
+          if [[ -f .env.build ]]; then
+            echo "Loading .env.build"
+            source .env.build
+          fi
+          set +a
+
+          cargo build --locked
+
+      - name: Start Test Dependencies
+        if: runner.os == 'Linux'
+        working-directory: rust
+        run: |
+          if [[ -f compose.yaml ]]; then
+            if ! docker compose up --detach --wait test-service; then
+              echo "Service failed to start"
+              echo "Logs:"
+              docker compose logs test-service
+              exit 1
+            fi
+          fi
+
+      - name: Test
+        working-directory: rust
+        run: |
+          set -a
+          if [[ -f .env ]]; then
+            source .env
+          fi
+          if [[ -f .env.${{ matrix.platform }} ]]; then
+            source .env.${{ matrix.platform }}
+          fi
+          if [[ -f .env.ci ]]; then
+            source .env.ci
+          fi
+          set +a
+
+          if [[ -f ci/scripts/pre-test.sh ]]; then
+            echo "Loading pre-test"
+            ./ci/scripts/pre-test.sh ${{ matrix.platform }} ${{ matrix.arch }} "test-service"
+          fi
+
+          set -a
+          if [[ -f .env.override ]]; then
+            source .env.override
+          fi
+          set +a
+
+          cargo test --locked
+
+      - name: clippy
+        working-directory: rust
+        run: |
+          cargo clippy --locked --no-deps -- -A unused_variables -D warnings
+
+  validate:
+    name: "Validate/${{ matrix.label }}"
+    concurrency:
+      group: athena-owned-adbc-validation
+      queue: max
+    defaults:
+      run:
+        working-directory: rust
+    if: >-
+      github.repository == 'adbc-drivers/amazon-athena' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       github.ref == 'refs/heads/main' ||
+       github.ref == 'refs/heads/ci/athena-owned-validation')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - platform: linux
+            arch: amd64
+            runner: ubuntu-latest
+            service_name: test-service
+            vendor_version: Athena engine version 3
+            work_group: gha-integration-athena
+            label: Athena v3 validation suite
+            test_scope: full
+          - platform: linux
+            arch: amd64
+            runner: ubuntu-latest
+            service_name: test-service
+            vendor_version: DuckDB
+            work_group: gha-integration-athena-duckdb
+            label: DuckDB streaming validation
+            test_scope: streaming
+    environment: Athena AWS CI
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    env:
+      FOUNDRY_GH_ENVIRONMENT: Athena AWS CI
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      ATHENA_OUTPUT_LOCATION: ${{ secrets.ATHENA_OUTPUT_LOCATION }}
+      ATHENA_TABLES_LOCATION: ${{ secrets.ATHENA_TABLES_LOCATION }}
+      ATHENA_WORK_GROUP: ${{ matrix.work_group }}
+      EXPECTED_ENGINE: ${{ matrix.vendor_version }}
+      AWS_PAGER: ""
+    steps:
+      - name: free up disk space
+        if: runner.os != 'Windows'
+        run: |
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: true
+          components: "clippy"
+
+      - uses: prefix-dev/setup-pixi@9dabb60412d3d2d967a8d682f7ce01317af40514
+        with:
+          pixi-version: v0.72.0
+          run-install: false
+
+      - name: Log in to ghcr.io
+        if: runner.os == 'Linux'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Build Library
+        working-directory: rust
+        run: |
+          if [[ -f ci/scripts/pre-build.sh ]]; then
+            ./ci/scripts/pre-build.sh test ${{ matrix.platform }} ${{ matrix.arch }}
+          fi
+          set -a
+          if [[ -f .env.build ]]; then
+            echo "Loading .env.build"
+            source .env.build
+          fi
+          if [[ -f .env.test ]]; then
+            source .env.test
+          fi
+          set +a
+          pixi run --locked make
+      - name: Start Test Dependencies
+        if: runner.os == 'Linux'
+        working-directory: rust
+        run: |
+          if [[ -f compose.yaml ]] && [[ -n "${{ matrix.service_name }}" ]]; then
+            if ! docker compose up --detach --wait ${{ matrix.service_name }}; then
+              echo "Service failed to start"
+              echo "Logs:"
+              docker compose logs ${{ matrix.service_name }}
+              exit 1
+            fi
+          fi
+
+      - name: Check environment configuration
+        env:
+          AWS_ROLE: ${{ secrets.AWS_ROLE }}
+        run: |
+          : "${AWS_ACCOUNT_ID:?Configure the AWS_ACCOUNT_ID environment secret}"
+          : "${AWS_REGION:?Configure the AWS_REGION environment secret}"
+          : "${AWS_ROLE:?Configure the AWS_ROLE environment secret}"
+          : "${ATHENA_OUTPUT_LOCATION:?Configure the ATHENA_OUTPUT_LOCATION environment secret}"
+          : "${ATHENA_TABLES_LOCATION:?Configure the ATHENA_TABLES_LOCATION environment secret}"
+
+      - name: Obtain temporary AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_ROLE }}
+          role-session-name: adbc-validation-${{ github.run_id }}-${{ matrix.test_scope }}
+          role-duration-seconds: 3600
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - name: Check the workgroup engine and result storage
+        run: |
+          aws athena get-work-group --work-group "$ATHENA_WORK_GROUP" > "$RUNNER_TEMP/temp_adbc-workgroup.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          workgroup = json.loads((Path(os.environ["RUNNER_TEMP"]) / "temp_adbc-workgroup.json").read_text())["WorkGroup"]
+          configuration = workgroup["Configuration"]
+          assert workgroup["State"] == "ENABLED", "The test workgroup must be enabled"
+          assert configuration["EngineVersion"]["EffectiveEngineVersion"] == os.environ["EXPECTED_ENGINE"], "Unexpected workgroup engine"
+          managed = configuration.get("ManagedQueryResultsConfiguration", {}).get("Enabled", False)
+          assert managed == (os.environ["EXPECTED_ENGINE"] == "DuckDB"), "Unexpected result storage"
+          if not managed:
+              assert configuration["ResultConfiguration"]["OutputLocation"].rstrip("/") == os.environ["ATHENA_OUTPUT_LOCATION"].rstrip("/"), "Unexpected query output location"
+          PY
+
+      - name: Run the Athena v3 validation suite
+        if: matrix.test_scope == 'full'
+        run: |
+          pixi run --locked validate --vendor-version "$EXPECTED_ENGINE" -k "not test_work_group_default"
+
+      - name: Validate the default workgroup option
+        if: matrix.test_scope == 'full'
+        run: |
+          env -u ATHENA_WORK_GROUP pixi run --locked validate --vendor-version "$EXPECTED_ENGINE" -k test_work_group_default --junit-xml=validation-default-report.xml
+
+      - name: Run the existing DuckDB streaming tests
+        if: matrix.test_scope == 'streaming'
+        run: |
+          unset ATHENA_OUTPUT_LOCATION
+          pixi run --locked validate --vendor-version "$EXPECTED_ENGINE" -k "test_execution_mode_stream_accepted_on_athena_duckdb or test_execution_mode_stream_reads_a_result_on_athena_duckdb"
+
+      - name: Require both DuckDB streaming tests to pass
+        if: matrix.test_scope == 'streaming'
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          required = {
+              "test_execution_mode_stream_accepted_on_athena_duckdb",
+              "test_execution_mode_stream_reads_a_result_on_athena_duckdb",
+          }
+          passed = set()
+          for case in ET.parse("validation-report.xml").iter("testcase"):
+              name = case.attrib["name"].split("[", 1)[0]
+              if name in required and not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+                  passed.add(name)
+          assert passed == required, f"Missing successful DuckDB streaming tests: {required - passed}"
+          PY
+
+      - name: Upload the validation report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: athena-owned-validation-${{ matrix.work_group }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            rust/validation-report.xml
+            rust/validation-default-report.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: "Build athena/${{ matrix.platform }}_${{ matrix.arch }}"
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { platform: linux, arch: amd64, runner: ubuntu-latest }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { platform: macos, arch: arm64, runner: macos-latest }
+          - { platform: windows, arch: amd64, runner: windows-latest }
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: true
+          components: "clippy"
+
+      - uses: prefix-dev/setup-pixi@9dabb60412d3d2d967a8d682f7ce01317af40514
+        with:
+          pixi-version: v0.72.0
+          run-install: false
+
+      - name: Install dev tools
+        working-directory: rust
+        run: |
+          pixi install --locked
+
+      - name: Log in to ghcr.io
+        if: runner.os == 'Linux'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Add dumpbin to PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "Could not find dumpbin.exe using vswhere"
+          }
+          Split-Path $dumpbin -Parent | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Library
+        working-directory: rust
+        run: |
+          if [[ -f ci/scripts/pre-build.sh ]]; then
+            ./ci/scripts/pre-build.sh release ${{ matrix.platform }} ${{ matrix.arch }}
+          fi
+          set -a
+          if [[ -f .env.build ]]; then
+            echo "Loading .env.build"
+            source .env.build
+          fi
+          if [[ -f .env.release ]]; then
+            source .env.release
+          fi
+          set +a
+          pixi run --locked adbc-make check CI=true VERBOSE=true
+          if [[ -f ci/scripts/post-build.sh ]]; then
+            ./ci/scripts/post-build.sh release ${{ matrix.platform }} ${{ matrix.arch }}
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: athena-owned-drivers-${{ matrix.platform }}-${{ matrix.arch }}
+          path: "rust/build/libadbc_driver_athena.*"
+          retention-days: 2
