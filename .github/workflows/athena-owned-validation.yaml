@@ -196,6 +196,7 @@ jobs:
     steps:
       - name: free up disk space
         if: runner.os != 'Windows'
+        working-directory: .
         run: |
           sudo rm -rf "$AGENT_TOOLSDIRECTORY"
 
