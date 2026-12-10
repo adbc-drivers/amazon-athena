@@ -15,7 +15,7 @@
 use super::{
     CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_nanos, clock_time,
     date_decoder, hive_alias, interval_decoder, interval_error, scalar_decoder, signed, strip_sign,
-    temporal_error, time_decoder, timestamp_decoder,
+    temporal_error, time_decoder, timestamp_decoder, zoned_clock_time,
 };
 use crate::batch_reader::{BinaryAppender, DecimalAppender};
 use crate::column_types::ColumnType;
@@ -61,6 +61,9 @@ impl ResultDecoding for DuckDbDecoding {
             "date" => date_decoder(duckdb_date),
             "time" => time_decoder(TimeUnit::Microsecond, duckdb_time),
             "time_ns" => time_decoder(TimeUnit::Nanosecond, duckdb_time),
+            "time with time zone" => time_decoder(TimeUnit::Microsecond, |text| {
+                zoned_clock_time(text, duckdb_time)
+            }),
             "interval" => interval_decoder(duckdb_interval),
             "timestamp" => timestamp_decoder(TimeUnit::Microsecond, None, duckdb_timestamp),
             "timestamp with time zone" => {
@@ -230,7 +233,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{
         Date32Type, Decimal128Type, IntervalMonthDayNano, IntervalMonthDayNanoType,
-        TimestampMicrosecondType,
+        Time64MicrosecondType, TimestampMicrosecondType,
     };
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
@@ -313,6 +316,11 @@ mod tests {
         "TIMESTAMP_NS",
         "2024-01-02 03:04:05.123456789",
         array(TimestampNanosecondArray::from(vec![1704164645123456789]))
+    )]
+    #[case(
+        "TIME WITH TIME ZONE",
+        "01:02:03.123+05:30",
+        array(Time64MicrosecondArray::from(vec![3723123000]))
     )]
     #[case(
         "INTERVAL",
@@ -631,6 +639,40 @@ mod tests {
     }
 
     #[rstest]
+    #[case::hour_offset("23:30:00-08", 84_600_000_000)]
+    #[case::utc("00:00:00+00", 0)]
+    #[case::quarter_hour_offset("01:02:03+05:45", 3_723_000_000)]
+    #[case::fraction_and_half_hour_offset("12:00:00.1-00:30", 43_200_100_000)]
+    #[case::offset_with_seconds("01:02:03+05:30:15", 3_723_000_000)]
+    #[case::largest_positive_offset("00:00:00.000001+15:59:59", 1)]
+    #[case::largest_negative_offset("23:59:59.999999-15:59:59", 86_399_999_999)]
+    #[case::microseconds("01:02:03.123456+05:30", 3_723_123_456)]
+    #[case::end_of_day("24:00:00+00", 86_400_000_000)]
+    fn test_decodes_a_zoned_time_as_its_clock_time_without_the_offset(
+        #[case] text: &str,
+        #[case] micros: i64,
+    ) {
+        let decoded = bucket_column("TIME WITH TIME ZONE", text);
+
+        assert_that!(
+            native_value::<Time64MicrosecondType>(decoded),
+            ok(eq(&micros))
+        );
+    }
+
+    #[rstest]
+    #[case::no_offset("01:02:03")]
+    #[case::named_zone("01:02:03 UTC")]
+    #[case::offset_without_a_colon("01:02:03+0530")]
+    #[case::past_end_of_day("24:00:00.000001+00")]
+    #[case::hour_25("25:00:00+00")]
+    fn test_rejects_zoned_time_text_outside_the_duckdb_form_as_invalid_data(#[case] text: &str) {
+        let decoded = bucket_column("TIME WITH TIME ZONE", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
     #[case::before_the_epoch("1969-12-31 23:59:59.999999", -1)]
     #[case::bc("0044-03-15 (BC) 01:02:03", -63517820277000000)]
     #[case::bc_with_fraction_and_offset("0044-03-15 (BC) 01:02:03.5+00", -63517820276500000)]
@@ -667,7 +709,6 @@ mod tests {
     #[case::struct_text("STRUCT(a INTEGER, b VARCHAR)", "{'a': 1, 'b': x}")]
     #[case::map("MAP(VARCHAR, INTEGER)", "{k1=1}")]
     #[case::tuple("TUPLE(INTEGER, VARCHAR)", "(1, a)")]
-    #[case::zoned_time("TIME WITH TIME ZONE", "01:02:03.123+00")]
     #[case::json("JSON", r#"{"j":[1,null]}"#)]
     #[case::zoned_timestamp_list("TIMESTAMP WITH TIME ZONE[]", "[2024-01-02 03:04:05+00]")]
     #[case::zoned_timestamp_struct(
@@ -784,6 +825,7 @@ mod tests {
 
     #[rstest]
     #[case::integer("INTEGER")]
+    #[case::zoned_time("TIME WITH TIME ZONE")]
     #[case::interval("INTERVAL")]
     fn test_appends_a_null_cell_as_a_null_value(#[case] type_name: &str) {
         let mut decoder = DUCKDB_DECODING

@@ -15,7 +15,7 @@
 use super::{
     CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_nanos, clock_time,
     date_decoder, interval_decoder, interval_error, scalar_decoder, signed, strip_sign,
-    temporal_error, time_decoder, timestamp_decoder,
+    temporal_error, time_decoder, timestamp_decoder, zoned_clock_time,
 };
 use crate::batch_reader::BinaryAppender;
 use crate::column_types::ColumnType;
@@ -59,6 +59,9 @@ impl ResultDecoding for TrinoDecoding {
                 timestamp_decoder(TimeUnit::Millisecond, Some("UTC"), trino_timestamp)
             }
             "time" => time_decoder(TimeUnit::Microsecond, clock_time),
+            "time with time zone" => time_decoder(TimeUnit::Microsecond, |text| {
+                zoned_clock_time(text, clock_time)
+            }),
             "interval day to second" => interval_decoder(trino_day_to_second),
             "interval year to month" => interval_decoder(trino_year_to_month),
             "binary" | "varbinary" => (
@@ -128,7 +131,8 @@ mod tests {
     use adbc_core::error::{Error, Status};
     use arrow_array::cast::AsArray;
     use arrow_array::types::{
-        IntervalMonthDayNano, IntervalMonthDayNanoType, TimestampMillisecondType,
+        IntervalMonthDayNano, IntervalMonthDayNanoType, Time64MicrosecondType,
+        TimestampMillisecondType,
     };
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
@@ -167,6 +171,11 @@ mod tests {
         "timestamp with time zone",
         "2024-01-02 03:04:05.123 UTC",
         array(TimestampMillisecondArray::from(vec![1704164645123]).with_timezone("UTC"))
+    )]
+    #[case(
+        "time with time zone",
+        "01:02:03.123+05:30",
+        array(Time64MicrosecondArray::from(vec![3723123000]))
     )]
     #[case(
         "interval day to second",
@@ -265,6 +274,39 @@ mod tests {
     }
 
     #[rstest]
+    #[case::negative_offset("23:30:00-08:00", 84_600_000_000)]
+    #[case::utc("00:00:00+00:00", 0)]
+    #[case::fraction_and_half_hour_offset("12:00:00.1-00:30", 43_200_100_000)]
+    #[case::largest_positive_offset("00:00:00.001+14:00", 1_000)]
+    #[case::largest_negative_offset("23:59:59.999-14:00", 86_399_999_000)]
+    #[case::microseconds("01:02:03.123456+05:30", 3_723_123_456)]
+    fn test_decodes_a_zoned_time_as_its_clock_time_without_the_offset(
+        #[case] text: &str,
+        #[case] micros: i64,
+    ) {
+        let decoded = trino_column("time with time zone", text);
+
+        assert_that!(
+            native_value::<Time64MicrosecondType>(decoded),
+            ok(eq(&micros))
+        );
+    }
+
+    #[rstest]
+    #[case::no_offset("01:02:03.123")]
+    #[case::named_zone("01:02:03.123 UTC")]
+    #[case::offset_without_a_colon("01:02:03+0530")]
+    #[case::one_digit_offset("01:02:03+5")]
+    #[case::four_part_offset("01:02:03+05:30:15:00")]
+    #[case::end_of_day("24:00:00+00:00")]
+    fn test_rejects_zoned_time_text_outside_the_trino_form_as_invalid_data(#[case] text: &str) {
+        let decoded = trino_column("time with time zone", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
+    #[case::zoned_time("time with time zone")]
     #[case::day_to_second("interval day to second")]
     #[case::year_to_month("interval year to month")]
     fn test_appends_a_null_cell_as_a_null_value(#[case] type_name: &str) {

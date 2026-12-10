@@ -280,6 +280,25 @@ fn clock_time(text: &str) -> Result<TimeDelta> {
         })
 }
 
+fn zoned_clock_time(text: &str, clock: fn(&str) -> Result<TimeDelta>) -> Result<TimeDelta> {
+    let malformed = || {
+        ErrorHelper::invalid_data()
+            .context("parse time value")
+            .message(format!("expected a +HH[:MM[:SS]] offset in {text:?}"))
+            .to_adbc()
+    };
+    let (local, offset) = text
+        .rfind(['+', '-'])
+        .map(|at| text.split_at(at))
+        .ok_or_else(malformed)?;
+    let mut parts = offset[1..].split(':');
+    let two_digits = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+    if !parts.by_ref().take(3).all(two_digits) || parts.next().is_some() {
+        return Err(malformed());
+    }
+    clock(local)
+}
+
 fn interval_decoder(parse: fn(&str) -> Result<IntervalMonthDayNano>) -> CellDecoding {
     (
         IntervalMonthDayNanoType::DATA_TYPE,
