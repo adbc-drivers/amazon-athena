@@ -14,15 +14,18 @@
 
 use super::{
     CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_nanos, clock_time,
-    date_decoder, hive_alias, interval_decoder, interval_error, scalar_decoder, signed, strip_sign,
-    temporal_error, time_decoder, timestamp_decoder, zoned_clock_time,
+    date_decoder, hive_alias, interval_decoder, interval_error, parsed_scalar, scalar_decoder,
+    signed, strip_sign, temporal_error, time_decoder, timestamp_decoder, zoned_clock_time,
 };
-use crate::batch_reader::{BinaryAppender, DecimalAppender};
+use crate::batch_reader::{BinaryAppender, DecimalAppender, PrimitiveAppender};
 use crate::column_types::ColumnType;
 use crate::error::ErrorHelper;
 use crate::results::wkb_from_wkt::wkb_from_wkt;
 use adbc_core::error::Result;
-use arrow_array::types::{IntervalMonthDayNano, UInt8Type, UInt16Type, UInt32Type, UInt64Type};
+use arrow_array::ArrowPrimitiveType;
+use arrow_array::types::{
+    Decimal256Type, IntervalMonthDayNano, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use driverbase::error::ErrorHelper as _;
@@ -57,6 +60,13 @@ impl ResultDecoding for DuckDbDecoding {
             "hugeint" => (
                 DataType::Decimal128(38, 0),
                 Box::new(DecimalAppender::new(38, 0)),
+            ),
+            "uhugeint" => (
+                DataType::Decimal256(39, 0),
+                Box::new(PrimitiveAppender::<Decimal256Type>::new(
+                    DataType::Decimal256(39, 0),
+                    uhugeint,
+                )),
             ),
             "date" => date_decoder(duckdb_date),
             "time" => time_decoder(TimeUnit::Microsecond, duckdb_time),
@@ -197,6 +207,11 @@ fn duckdb_interval(text: &str) -> Result<IntervalMonthDayNano> {
     Ok(IntervalMonthDayNano::new(months, days, nanos))
 }
 
+fn uhugeint(text: &str) -> Result<<Decimal256Type as ArrowPrimitiveType>::Native> {
+    parsed_scalar::<u128>(text)
+        .map(|digits| <Decimal256Type as ArrowPrimitiveType>::Native::from_parts(digits, 0))
+}
+
 fn duckdb_signed_year(text: &str) -> String {
     let Some((year, rest)) = text.split_once('-') else {
         return text.to_string();
@@ -232,19 +247,23 @@ mod tests {
     use adbc_core::error::{Error, Status};
     use arrow_array::cast::AsArray;
     use arrow_array::types::{
-        Date32Type, Decimal128Type, IntervalMonthDayNano, IntervalMonthDayNanoType,
+        Date32Type, Decimal128Type, Decimal256Type, IntervalMonthDayNano, IntervalMonthDayNanoType,
         Time64MicrosecondType, TimestampMicrosecondType,
     };
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
-        Int8Array, Int16Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, StringArray,
-        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-        UInt16Array, UInt32Array, UInt64Array,
+        Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, Date32Array,
+        Decimal256Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        IntervalMonthDayNanoArray, StringArray, Time64MicrosecondArray, Time64NanosecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
     use aws_sdk_athena::types::Datum;
     use googletest::prelude::*;
     use rstest::rstest;
+
+    fn decimal256_native(value: u128) -> <Decimal256Type as ArrowPrimitiveType>::Native {
+        <Decimal256Type as ArrowPrimitiveType>::Native::from_parts(value, 0)
+    }
 
     fn bucket_column(type_name: &str, text: &str) -> adbc_core::error::Result<ArrayRef> {
         decoded_column(
@@ -273,6 +292,15 @@ mod tests {
     #[case("UINTEGER", "4294967295", array(UInt32Array::from(vec![u32::MAX])))]
     #[case("UBIGINT", "18446744073709551615", array(UInt64Array::from(vec![u64::MAX])))]
     #[case("HUGEINT", "-1", decimal_array(-1, 38, 0))]
+    #[case(
+        "UHUGEINT",
+        "340282366920938463463374607431768211455",
+        array(
+            Decimal256Array::from(vec![decimal256_native(u128::MAX)])
+                .with_precision_and_scale(39, 0)
+                .expect("uhugeint fixture")
+        )
+    )]
     #[case("FLOAT", "1.5", array(Float32Array::from(vec![1.5])))]
     #[case("DOUBLE", "-2.5e-300", array(Float64Array::from(vec![-2.5e-300])))]
     #[case("VARCHAR", "x", array(StringArray::from(vec!["x"])))]
@@ -574,6 +602,31 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero("0", 0)]
+    #[case::small("5", 5)]
+    #[case::past_the_i128_range("170141183460469231731687303715884105728", 1 << 127)]
+    fn test_decodes_a_uhugeint_across_the_u128_range(#[case] text: &str, #[case] value: u128) {
+        assert_that!(
+            native_value::<Decimal256Type>(bucket_column("UHUGEINT", text)),
+            ok(eq(&decimal256_native(value)))
+        );
+    }
+
+    #[rstest]
+    #[case::negative("-1")]
+    #[case::past_the_u128_range("340282366920938463463374607431768211456")]
+    #[case::fraction("1.0")]
+    #[case::word("x")]
+    #[case::empty("")]
+    fn test_rejects_uhugeint_text_that_is_not_an_unsigned_integer_as_invalid_data(
+        #[case] text: &str,
+    ) {
+        let decoded = bucket_column("UHUGEINT", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
     #[case::every_part(
         "1 year 2 months 3 days 04:05:06.789",
         IntervalMonthDayNano::new(14, 3, 14_706_789_000_000)
@@ -717,7 +770,6 @@ mod tests {
     )]
     #[case::uuid("UUID", "550e8400-e29b-41d4-a716-446655440000")]
     #[case::enum_value("ENUM", "happy")]
-    #[case::uhugeint("UHUGEINT", "340282366920938463463374607431768211455")]
     #[case::decimal_array("DECIMAL(18,3)[2]", "[1.500, 2.000]")]
     #[case::blob_list("BLOB[]", r"[\x01]")]
     #[case::decimal_struct("STRUCT(d DECIMAL(18,3))", "{'d': 1.500}")]
@@ -827,6 +879,7 @@ mod tests {
     #[case::integer("INTEGER")]
     #[case::zoned_time("TIME WITH TIME ZONE")]
     #[case::interval("INTERVAL")]
+    #[case::uhugeint("UHUGEINT")]
     fn test_appends_a_null_cell_as_a_null_value(#[case] type_name: &str) {
         let mut decoder = DUCKDB_DECODING
             .for_storage(ResultStorage::CustomerBucket)
