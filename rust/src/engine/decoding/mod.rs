@@ -27,8 +27,9 @@ use adbc_core::error::Result;
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::types::{
     Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+    IntervalMonthDayNano, IntervalMonthDayNanoType, Time64MicrosecondType, Time64NanosecondType,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
 };
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
@@ -277,6 +278,55 @@ fn clock_time(text: &str) -> Result<TimeDelta> {
                     .to_adbc())
             }
         })
+}
+
+fn interval_decoder(parse: fn(&str) -> Result<IntervalMonthDayNano>) -> CellDecoding {
+    (
+        IntervalMonthDayNanoType::DATA_TYPE,
+        Box::new(PrimitiveAppender::<IntervalMonthDayNanoType>::new(
+            IntervalMonthDayNanoType::DATA_TYPE,
+            parse,
+        )),
+    )
+}
+
+fn clock_nanos(cell: &str, clock: &str) -> Result<i64> {
+    let (hours, rest) = clock.split_once(':').unwrap_or((clock, ""));
+    let hours = hours.parse::<u32>().ok();
+    let rest = clock_time(&format!("00:{rest}"))
+        .ok()
+        .and_then(|rest| rest.num_nanoseconds());
+    hours
+        .zip(rest)
+        .and_then(|(hours, rest)| {
+            i64::from(hours)
+                .checked_mul(3_600_000_000_000)?
+                .checked_add(rest)
+        })
+        .ok_or_else(|| {
+            interval_error(
+                cell,
+                "expected a clock H:MM:SS[.f] within the nanosecond range",
+            )
+        })
+}
+
+fn signed(negative: bool, magnitude: i64) -> i64 {
+    if negative { -magnitude } else { magnitude }
+}
+
+fn strip_sign(text: &str) -> (bool, &str) {
+    match text.strip_prefix('-') {
+        Some(magnitude) => (true, magnitude),
+        None => (false, text),
+    }
+}
+
+fn interval_error(text: &str, detail: impl Display) -> adbc_core::error::Error {
+    ErrorHelper::invalid_data()
+        .context("parse interval value")
+        .message(format!("{detail}: {text:?}"))
+        .to_adbc()
 }
 
 fn temporal_error(

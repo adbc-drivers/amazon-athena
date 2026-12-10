@@ -231,11 +231,12 @@ Engine version 3 keeps the Trino mapping above with the canonical names `VARBINA
 | `HUGEINT` | `Decimal128(38, 0)` | digits over the full `i128` range, as in DuckDB's own Arrow export |
 | `DATE` | `Date32` | `YYYY-MM-DD`, wide years, ` (BC)` suffix; `infinity` is `2147483647`, `-infinity` is `-2147483647` |
 | `TIME`, `TIME_NS` | `Time64(us)`, `Time64(ns)` | `HH:MM:SS[.f]`; `24:00:00` is `86400000000` microseconds, one past the Arrow range |
+| `INTERVAL` | `Interval(MonthDayNano)` | `[N year(s)] [N month(s)] [N day(s)] [H:MM:SS[.f]]`, each part signed on its own; years fold into months, the clock into nanoseconds, so hours above 2562047 fail the read. Parts are not normalized into each other, as in the stream: `1 day -02:00:00` and `22:00:00` are different Arrow values |
 | `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` | `Timestamp(us)`, zoned as `UTC` | `YYYY-MM-DD HH:MM:SS[.ffffff]`, wide years, ` (BC)`, offsets such as `+00` or `+05:30` converted to UTC; `infinity` is `9223372036854775807`, `-infinity` its negative |
 | `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `Timestamp(s)`, `Timestamp(ms)`, `Timestamp(ns)` | the same text; the sentinels in the column's unit |
 | `BLOB` | `Binary` | DuckDB escape text: printable bytes literal, others `\xHH` |
 | `GEOMETRY` | `Binary` (WKB) | customer bucket: WKT; managed results: WKB in `BLOB` escape text |
-| `VARCHAR`, `UUID`, `JSON`, `ENUM`, `INTERVAL`, `TIME WITH TIME ZONE`, `UHUGEINT`, lists, `STRUCT`, `MAP`, `UNION`, `TUPLE` | `Utf8` | passed through |
+| `VARCHAR`, `UUID`, `JSON`, `ENUM`, `TIME WITH TIME ZONE`, `UHUGEINT`, lists, `STRUCT`, `MAP`, `UNION`, `TUPLE` | `Utf8` | passed through |
 
 Only `GEOMETRY` differs by storage, so the decoding is keyed by storage. Text no decoder accepts fails the read with `INVALID_DATA`. Years beyond 262142 are rejected (the chrono limit).
 
@@ -342,8 +343,8 @@ Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names f
 | `TIME WITH TIME ZONE` | `Time32(Millisecond)` | TZ info discarded; Arrow Time32 has no TZ |
 | `TIMESTAMP` | `Timestamp(Millisecond, None)` | Athena TIMESTAMP is millisecond precision |
 | `TIMESTAMP WITH TIME ZONE` | `Timestamp(Millisecond, Some("UTC"))` | Stored in UTC |
-| `INTERVAL YEAR TO MONTH` | `Utf8` | No Arrow interval type with year/month semantics; serialize as ISO 8601 string (e.g. `"P1Y2M"`) |
-| `INTERVAL DAY TO SECOND` | `Duration(Millisecond)` | |
+| `INTERVAL YEAR TO MONTH` | `Interval(MonthDayNano)` | `[-]Y-M` as signed months; days and nanoseconds are zero |
+| `INTERVAL DAY TO SECOND` | `Interval(MonthDayNano)` | `[-]D HH:MM:SS.fff` as signed days and nanoseconds; the sign applies to both; days above 2147483647 fail the read |
 | `ARRAY<T>` | `List<T>` | Recursively mapped |
 | `MAP<K, V>` | `Map<K, V>` | |
 | `STRUCT<f: T, ...>` | `Struct` | Named fields, recursively mapped |

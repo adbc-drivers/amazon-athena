@@ -13,14 +13,15 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder,
-    scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_nanos, clock_time,
+    date_decoder, interval_decoder, interval_error, scalar_decoder, signed, strip_sign,
+    temporal_error, time_decoder, timestamp_decoder,
 };
 use crate::batch_reader::BinaryAppender;
 use crate::column_types::ColumnType;
 use crate::error::ErrorHelper;
 use adbc_core::error::Result;
-use arrow_array::types::Float32Type;
+use arrow_array::types::{Float32Type, IntervalMonthDayNano};
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{NaiveDate, NaiveDateTime};
 use driverbase::error::ErrorHelper as _;
@@ -58,6 +59,8 @@ impl ResultDecoding for TrinoDecoding {
                 timestamp_decoder(TimeUnit::Millisecond, Some("UTC"), trino_timestamp)
             }
             "time" => time_decoder(TimeUnit::Microsecond, clock_time),
+            "interval day to second" => interval_decoder(trino_day_to_second),
+            "interval year to month" => interval_decoder(trino_year_to_month),
             "binary" | "varbinary" => (
                 DataType::Binary,
                 Box::new(BinaryAppender::new(hex_pair_bytes)),
@@ -65,6 +68,33 @@ impl ResultDecoding for TrinoDecoding {
             _ => return None,
         })
     }
+}
+
+fn trino_day_to_second(text: &str) -> Result<IntervalMonthDayNano> {
+    let (negative, body) = strip_sign(text);
+    let (days, clock) = body
+        .split_once(' ')
+        .ok_or_else(|| interval_error(text, "expected days, a space and a clock"))?;
+    let days = days
+        .parse::<u32>()
+        .ok()
+        .and_then(|days| i32::try_from(signed(negative, i64::from(days))).ok())
+        .ok_or_else(|| interval_error(text, "expected days within the day range"))?;
+    let nanos = signed(negative, clock_nanos(text, clock)?);
+    Ok(IntervalMonthDayNano::new(0, days, nanos))
+}
+
+fn trino_year_to_month(text: &str) -> Result<IntervalMonthDayNano> {
+    let (negative, body) = strip_sign(text);
+    let months = body
+        .split_once('-')
+        .and_then(|(years, months)| {
+            let years = i64::from(years.parse::<u32>().ok()?);
+            let months = i64::from(months.parse::<u32>().ok()?);
+            i32::try_from(signed(negative, years * 12 + months)).ok()
+        })
+        .ok_or_else(|| interval_error(text, "expected Y-M within the month range"))?;
+    Ok(IntervalMonthDayNano::new(months, 0, 0))
 }
 
 fn hex_pair_bytes(text: &str) -> Result<Vec<u8>> {
@@ -94,14 +124,18 @@ fn trino_timestamp(text: &str) -> Result<Temporal<NaiveDateTime>> {
 mod tests {
     use super::super::test_support::{array, cell_bytes, decoded_column, native_value};
     use super::*;
+    use crate::batch_reader::test_support::column;
     use adbc_core::error::{Error, Status};
     use arrow_array::cast::AsArray;
-    use arrow_array::types::TimestampMillisecondType;
-    use arrow_array::{
-        ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array,
-        Int16Array, Int32Array, Int64Array, StringArray, Time64MicrosecondArray,
-        TimestampMillisecondArray,
+    use arrow_array::types::{
+        IntervalMonthDayNano, IntervalMonthDayNanoType, TimestampMillisecondType,
     };
+    use arrow_array::{
+        Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
+        Int8Array, Int16Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, StringArray,
+        Time64MicrosecondArray, TimestampMillisecondArray,
+    };
+    use aws_sdk_athena::types::Datum;
     use googletest::prelude::*;
     use rstest::rstest;
 
@@ -134,6 +168,20 @@ mod tests {
         "2024-01-02 03:04:05.123 UTC",
         array(TimestampMillisecondArray::from(vec![1704164645123]).with_timezone("UTC"))
     )]
+    #[case(
+        "interval day to second",
+        "1 02:03:04.567",
+        array(IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(
+            0,
+            1,
+            7_384_567_000_000
+        )]))
+    )]
+    #[case(
+        "interval year to month",
+        "1-2",
+        array(IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(14, 0, 0)]))
+    )]
     fn test_decodes_each_trino_type_to_its_arrow_value(
         #[case] type_name: &str,
         #[case] text: &str,
@@ -143,11 +191,98 @@ mod tests {
     }
 
     #[rstest]
+    #[case::negative("-1 02:03:04.567", IntervalMonthDayNano::new(0, -1, -7_384_567_000_000))]
+    #[case::negative_zero_days("-0 02:00:00.000", IntervalMonthDayNano::new(0, 0, -7_200_000_000_000))]
+    #[case::zero("0 00:00:00.000", IntervalMonthDayNano::new(0, 0, 0))]
+    #[case::millisecond("0 00:00:00.001", IntervalMonthDayNano::new(0, 0, 1_000_000))]
+    #[case::days_only("100000 00:00:00.000", IntervalMonthDayNano::new(0, 100000, 0))]
+    #[case::min_days("-2147483648 00:00:00.000", IntervalMonthDayNano::new(0, i32::MIN, 0))]
+    fn test_decodes_a_day_to_second_interval_as_signed_days_and_nanoseconds(
+        #[case] text: &str,
+        #[case] value: IntervalMonthDayNano,
+    ) {
+        let decoded = trino_column("interval day to second", text);
+
+        assert_that!(
+            native_value::<IntervalMonthDayNanoType>(decoded),
+            ok(eq(&value))
+        );
+    }
+
+    #[rstest]
+    #[case::negative("-1-2", -14)]
+    #[case::negative_zero_years("-0-2", -2)]
+    #[case::zero("0-0", 0)]
+    #[case::max_years("178956970-0", 2147483640)]
+    #[case::max_months("178956970-7", i32::MAX)]
+    #[case::min_months("-178956970-8", i32::MIN)]
+    fn test_decodes_a_year_to_month_interval_as_signed_months(
+        #[case] text: &str,
+        #[case] months: i32,
+    ) {
+        let decoded = trino_column("interval year to month", text);
+
+        assert_that!(
+            native_value::<IntervalMonthDayNanoType>(decoded),
+            ok(eq(&IntervalMonthDayNano::new(months, 0, 0)))
+        );
+    }
+
+    #[rstest]
+    #[case::duckdb_form("1 day 02:00:00")]
+    #[case::without_a_clock("1")]
+    #[case::short_clock("1 02:00")]
+    #[case::word_days("x 02:00:00.000")]
+    #[case::signed_clock("1 -02:00:00.000")]
+    #[case::empty("")]
+    fn test_rejects_day_to_second_text_outside_the_trino_form_as_invalid_data(#[case] text: &str) {
+        let decoded = trino_column("interval day to second", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
+    #[case::without_months("1")]
+    #[case::day_to_second_form("1 02:00:00.000")]
+    #[case::duckdb_form("1 year 2 months")]
+    fn test_rejects_year_to_month_text_outside_the_trino_form_as_invalid_data(#[case] text: &str) {
+        let decoded = trino_column("interval year to month", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
+    #[case::months("interval year to month", "178956971-0")]
+    #[case::negative_months("interval year to month", "-178956970-9")]
+    #[case::days("interval day to second", "2147483648 00:00:00.000")]
+    fn test_rejects_an_interval_outside_the_arrow_range_as_invalid_data(
+        #[case] type_name: &str,
+        #[case] text: &str,
+    ) {
+        let decoded = trino_column(type_name, text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
+    #[case::day_to_second("interval day to second")]
+    #[case::year_to_month("interval year to month")]
+    fn test_appends_a_null_cell_as_a_null_value(#[case] type_name: &str) {
+        let mut decoder = TrinoDecoding.column_decoder(&ColumnType::from(&column(type_name, 3, 0)));
+
+        let appended = decoder
+            .cells
+            .append(&Datum::builder().build())
+            .and_then(|_| decoder.cells.finish());
+
+        assert_that!(appended.map(|a| a.is_null(0)), ok(eq(&true)));
+    }
+
+    #[rstest]
     #[case::array("array", "[1, 2]")]
     #[case::map("map", "{k1=1}")]
     #[case::row("row", "{a=1, b=x}")]
     #[case::json("json", r#"{"j":[1,null]}"#)]
-    #[case::interval("interval day to second", "1 02:00:00.000")]
     #[case::words_after_parameters("timestamp(3) with time zone", "2024-01-02 03:04:05.123 UTC")]
     fn test_passes_text_of_types_without_an_arrow_mapping_through_as_utf8(
         #[case] type_name: &str,
