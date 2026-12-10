@@ -709,6 +709,17 @@ mod tests {
     #[case::leap_second("00:00:60", "expected a time")]
     #[case::time_without_seconds("01:00", "expected a time")]
     #[case::empty("", r#""""#)]
+    #[case::leading_space(" 1 day", r#"" 1 day""#)]
+    #[case::trailing_space("1 day ", r#""1 day ""#)]
+    #[case::tab_separator("1\tday", r#""1\tday""#)]
+    #[case::upper_case_unit("1 DAY", "unknown unit")]
+    #[case::punctuation_after_the_unit("1 day,", "unknown unit")]
+    #[case::full_width_digit("\u{ff11} day", "\"\u{ff11} day\"")]
+    #[case::null_word("NULL", r#""NULL""#)]
+    #[case::sign_inside_the_time("1 day 02:-00:00", "expected a time")]
+    #[case::time_without_hours("1 day :00:00", "expected a time")]
+    #[case::fraction_without_digits("00:00:01.", "expected a time")]
+    #[case::count_past_any_integer("99999999999999999999 days", r#""99999999999999999999 days""#)]
     fn test_rejects_interval_text_outside_the_duckdb_form_as_invalid_data(
         #[case] text: &str,
         #[case] cause: &str,

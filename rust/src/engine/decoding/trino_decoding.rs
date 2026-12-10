@@ -248,6 +248,14 @@ mod tests {
     #[case::double_sign("--1 02:00:00.000", "day range")]
     #[case::not_an_interval("this is not an interval", "day range")]
     #[case::empty("", "expected days, a space and a time")]
+    #[case::two_fractions("1 02:00:00.000.000", "expected a time")]
+    #[case::dash_separator("1-02:00:00.000", "expected days, a space and a time")]
+    #[case::tab_separator("1\t02:00:00.000", "expected days, a space and a time")]
+    #[case::double_space("1  02:00:00.000", "expected a time")]
+    #[case::leading_space(" 1 02:00:00.000", "day range")]
+    #[case::trailing_space("1 02:00:00.000 ", "expected a time")]
+    #[case::minute_60("1 02:60:00.000", "expected a time")]
+    #[case::null_word("NULL", "expected days, a space and a time")]
     fn test_rejects_day_to_second_text_outside_the_trino_form_as_invalid_data(
         #[case] text: &str,
         #[case] cause: &str,
@@ -272,6 +280,13 @@ mod tests {
     #[case::sign_only("-")]
     #[case::not_an_interval("this is not an interval")]
     #[case::empty("")]
+    #[case::years_only_with_a_dash("1-")]
+    #[case::negative_without_months("-1")]
+    #[case::space_inside("1- 2")]
+    #[case::fraction_years("1.5-2")]
+    #[case::leading_space(" 1-2")]
+    #[case::trailing_space("1-2 ")]
+    #[case::null_word("NULL")]
     fn test_rejects_year_to_month_text_outside_the_trino_form_as_invalid_data(#[case] text: &str) {
         let decoded = trino_column("interval year to month", text);
 
