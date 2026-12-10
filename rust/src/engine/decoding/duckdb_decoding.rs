@@ -774,6 +774,18 @@ mod tests {
     #[case::past_end_of_day("24:00:00.000001+00", r#""24:00:00.000001""#)]
     #[case::hour_25("25:00:00+00", r#""25:00:00""#)]
     #[case::not_a_time("noon+00", r#""noon""#)]
+    #[case::bare_sign("01:02:03+", "expected a +HH[:MM[:SS]] offset")]
+    #[case::two_signs("01:02:03+-05:30", r#""01:02:03+""#)]
+    #[case::two_offsets("01:02:03+05:30+05:30", r#""01:02:03+05:30""#)]
+    #[case::empty_offset_part("01:02:03+05::30", "expected a +HH[:MM[:SS]] offset")]
+    #[case::trailing_colon("01:02:03+05:30:", "expected a +HH[:MM[:SS]] offset")]
+    #[case::full_width_digit_in_the_offset("01:02:03+\u{ff10}5", "expected a +HH[:MM[:SS]] offset")]
+    #[case::iso_prefix("T01:02:03+00", r#""T01:02:03""#)]
+    #[case::time_without_seconds("01:02+05:30", r#""01:02""#)]
+    #[case::fraction_without_digits("01:02:03.+05:30", r#""01:02:03.""#)]
+    #[case::trailing_space("01:02:03+05:30 ", "expected a +HH[:MM[:SS]] offset")]
+    #[case::zulu("01:02:03Z", "expected a +HH[:MM[:SS]] offset")]
+    #[case::null_word("NULL", "expected a +HH[:MM[:SS]] offset")]
     fn test_rejects_zoned_time_text_outside_the_duckdb_form_as_invalid_data(
         #[case] text: &str,
         #[case] cause: &str,
