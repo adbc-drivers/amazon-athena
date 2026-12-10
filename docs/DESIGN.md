@@ -232,8 +232,8 @@ Engine version 3 keeps the Trino mapping above with the canonical names `VARBINA
 | `UHUGEINT` | `Decimal256(39, 0)` | digits over the full `u128` range, 39 digits, one more than `Decimal128` holds |
 | `DATE` | `Date32` | `YYYY-MM-DD`, wide years, ` (BC)` suffix; `infinity` is `2147483647`, `-infinity` is `-2147483647` |
 | `TIME`, `TIME_NS` | `Time64(us)`, `Time64(ns)` | `HH:MM:SS[.f]`; `24:00:00` is `86400000000` microseconds, one past the Arrow range |
-| `TIME WITH TIME ZONE` | `Time64(us)` | `HH:MM:SS[.f]+HH[:MM[:SS]]`; the clock time as written, the offset dropped, as in DuckDB's own Arrow export; `24:00:00` as for `TIME`. The stream still serves this type as `arrow.opaque` (#188) |
-| `INTERVAL` | `Interval(MonthDayNano)` | `[N year(s)] [N month(s)] [N day(s)] [H:MM:SS[.f]]`, each part signed on its own; years fold into months, the clock into nanoseconds, so hours above 2562047 fail the read. Parts are not normalized into each other, as in the stream: `1 day -02:00:00` and `22:00:00` are different Arrow values |
+| `TIME WITH TIME ZONE` | `Time64(us)` | `HH:MM:SS[.f]+HH[:MM[:SS]]`; the time as written, the offset checked (at most 15:59:59) and dropped; `24:00:00` as for `TIME`. The stream serves `arrow.opaque` until #188 |
+| `INTERVAL` | `Interval(MonthDayNano)` | `[N year(s)] [N month(s)] [N day(s)] [H:MM:SS[.f]]`, each part once, in that order, with its own sign (`1 day -02:00:00` is a DuckDB value); parts are kept apart, as in the stream; a time past the i64 nanosecond range fails the read |
 | `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` | `Timestamp(us)`, zoned as `UTC` | `YYYY-MM-DD HH:MM:SS[.ffffff]`, wide years, ` (BC)`, offsets such as `+00` or `+05:30` converted to UTC; `infinity` is `9223372036854775807`, `-infinity` its negative |
 | `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `Timestamp(s)`, `Timestamp(ms)`, `Timestamp(ns)` | the same text; the sentinels in the column's unit |
 | `BLOB` | `Binary` | DuckDB escape text: printable bytes literal, others `\xHH` |
@@ -342,7 +342,7 @@ Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names f
 | `BINARY` / `VARBINARY` | `Binary` | |
 | `DATE` | `Date32` | Days since Unix epoch |
 | `TIME` | `Time64(Microsecond)` | |
-| `TIME WITH TIME ZONE` | `Time64(Microsecond)` | `HH:MM:SS[.f]+HH:MM`; the clock time as written, the offset dropped; the text may carry more digits than the column's precision 3 |
+| `TIME WITH TIME ZONE` | `Time64(Microsecond)` | `HH:MM:SS[.f]+HH:MM`; the time as written, the offset checked and dropped; the text may carry more digits than the column's precision 3 |
 | `TIMESTAMP` | `Timestamp(Millisecond, None)` | Athena TIMESTAMP is millisecond precision |
 | `TIMESTAMP WITH TIME ZONE` | `Timestamp(Millisecond, Some("UTC"))` | Stored in UTC |
 | `INTERVAL YEAR TO MONTH` | `Interval(MonthDayNano)` | `[-]Y-M` as signed months; days and nanoseconds are zero |

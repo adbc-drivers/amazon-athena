@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_nanos, clock_time,
-    date_decoder, interval_decoder, interval_error, scalar_decoder, signed, strip_sign,
-    temporal_error, time_decoder, timestamp_decoder, zoned_clock_time,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, date_decoder, interval_decoder,
+    interval_error, scalar_decoder, signed, strip_sign, temporal_error, time_decoder, time_nanos,
+    time_of_day, timestamp_decoder, zoned_time,
 };
 use crate::batch_reader::BinaryAppender;
 use crate::column_types::ColumnType;
@@ -58,10 +58,10 @@ impl ResultDecoding for TrinoDecoding {
             "timestamp with time zone" => {
                 timestamp_decoder(TimeUnit::Millisecond, Some("UTC"), trino_timestamp)
             }
-            "time" => time_decoder(TimeUnit::Microsecond, clock_time),
-            "time with time zone" => time_decoder(TimeUnit::Microsecond, |text| {
-                zoned_clock_time(text, clock_time)
-            }),
+            "time" => time_decoder(TimeUnit::Microsecond, time_of_day),
+            "time with time zone" => {
+                time_decoder(TimeUnit::Microsecond, |text| zoned_time(text, time_of_day))
+            }
             "interval day to second" => interval_decoder(trino_day_to_second),
             "interval year to month" => interval_decoder(trino_year_to_month),
             "binary" | "varbinary" => (
@@ -75,15 +75,15 @@ impl ResultDecoding for TrinoDecoding {
 
 fn trino_day_to_second(text: &str) -> Result<IntervalMonthDayNano> {
     let (negative, body) = strip_sign(text);
-    let (days, clock) = body
+    let (days, time) = body
         .split_once(' ')
-        .ok_or_else(|| interval_error(text, "expected days, a space and a clock"))?;
+        .ok_or_else(|| interval_error(text, "expected days, a space and a time"))?;
     let days = days
         .parse::<u32>()
         .ok()
         .and_then(|days| i32::try_from(signed(negative, i64::from(days))).ok())
         .ok_or_else(|| interval_error(text, "expected days within the day range"))?;
-    let nanos = signed(negative, clock_nanos(text, clock)?);
+    let nanos = signed(negative, time_nanos(text, time)?);
     Ok(IntervalMonthDayNano::new(0, days, nanos))
 }
 
@@ -238,39 +238,70 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duckdb_form("1 day 02:00:00")]
-    #[case::without_a_clock("1")]
-    #[case::short_clock("1 02:00")]
-    #[case::word_days("x 02:00:00.000")]
-    #[case::signed_clock("1 -02:00:00.000")]
-    #[case::empty("")]
-    fn test_rejects_day_to_second_text_outside_the_trino_form_as_invalid_data(#[case] text: &str) {
+    #[case::duckdb_form("1 day 02:00:00", "expected a time")]
+    #[case::without_a_time("1", "expected days, a space and a time")]
+    #[case::short_time("1 02:00", "expected a time")]
+    #[case::signed_time("1 -02:00:00.000", "expected a time")]
+    #[case::text_after_the_time("1 02:00:00.000 x", "expected a time")]
+    #[case::word_days("x 02:00:00.000", "day range")]
+    #[case::fraction_days("1.5 02:00:00.000", "day range")]
+    #[case::double_sign("--1 02:00:00.000", "day range")]
+    #[case::not_an_interval("this is not an interval", "day range")]
+    #[case::empty("", "expected days, a space and a time")]
+    fn test_rejects_day_to_second_text_outside_the_trino_form_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
         let decoded = trino_column("interval day to second", text);
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
     }
 
     #[rstest]
     #[case::without_months("1")]
     #[case::day_to_second_form("1 02:00:00.000")]
     #[case::duckdb_form("1 year 2 months")]
+    #[case::three_parts("1-2-3")]
+    #[case::double_sign("--1-2")]
+    #[case::sign_only("-")]
+    #[case::not_an_interval("this is not an interval")]
+    #[case::empty("")]
     fn test_rejects_year_to_month_text_outside_the_trino_form_as_invalid_data(#[case] text: &str) {
         let decoded = trino_column("interval year to month", text);
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring("expected Y-M")),
+            ])
+        );
     }
 
     #[rstest]
-    #[case::months("interval year to month", "178956971-0")]
-    #[case::negative_months("interval year to month", "-178956970-9")]
-    #[case::days("interval day to second", "2147483648 00:00:00.000")]
+    #[case::months("interval year to month", "178956971-0", "month range")]
+    #[case::negative_months("interval year to month", "-178956970-9", "month range")]
+    #[case::days("interval day to second", "2147483648 00:00:00.000", "day range")]
     fn test_rejects_an_interval_outside_the_arrow_range_as_invalid_data(
         #[case] type_name: &str,
         #[case] text: &str,
+        #[case] cause: &str,
     ) {
         let decoded = trino_column(type_name, text);
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
     }
 
     #[rstest]
@@ -280,7 +311,7 @@ mod tests {
     #[case::largest_positive_offset("00:00:00.001+14:00", 1_000)]
     #[case::largest_negative_offset("23:59:59.999-14:00", 86_399_999_000)]
     #[case::microseconds("01:02:03.123456+05:30", 3_723_123_456)]
-    fn test_decodes_a_zoned_time_as_its_clock_time_without_the_offset(
+    fn test_decodes_a_zoned_time_as_the_time_written_without_its_offset(
         #[case] text: &str,
         #[case] micros: i64,
     ) {
@@ -293,16 +324,32 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_offset("01:02:03.123")]
-    #[case::named_zone("01:02:03.123 UTC")]
-    #[case::offset_without_a_colon("01:02:03+0530")]
-    #[case::one_digit_offset("01:02:03+5")]
-    #[case::four_part_offset("01:02:03+05:30:15:00")]
-    #[case::end_of_day("24:00:00+00:00")]
-    fn test_rejects_zoned_time_text_outside_the_trino_form_as_invalid_data(#[case] text: &str) {
+    #[case::no_offset("01:02:03.123", "expected a +HH[:MM[:SS]] offset")]
+    #[case::named_zone("01:02:03.123 UTC", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_without_a_colon("01:02:03+0530", "expected a +HH[:MM[:SS]] offset")]
+    #[case::one_digit_offset("01:02:03+5", "expected a +HH[:MM[:SS]] offset")]
+    #[case::four_part_offset("01:02:03+05:30:15:00", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_hours_past_15("01:02:03+16:00", "within 15:59:59")]
+    #[case::offset_minutes_past_59("01:02:03+05:60", "within 15:59:59")]
+    #[case::empty("", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_only("+05:30", r#""""#)]
+    #[case::space_before_the_offset("01:02:03 +05:30", r#""01:02:03 ""#)]
+    #[case::minute_60("01:60:00+00:00", r#""01:60:00""#)]
+    #[case::end_of_day("24:00:00+00:00", r#""24:00:00""#)]
+    #[case::not_a_time("noon+00:00", r#""noon""#)]
+    fn test_rejects_zoned_time_text_outside_the_trino_form_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
         let decoded = trino_column("time with time zone", text);
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
     }
 
     #[rstest]

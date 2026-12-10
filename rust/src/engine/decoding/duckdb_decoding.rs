@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_nanos, clock_time,
-    date_decoder, hive_alias, interval_decoder, interval_error, parsed_scalar, scalar_decoder,
-    signed, strip_sign, temporal_error, time_decoder, timestamp_decoder, zoned_clock_time,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, date_decoder, hive_alias,
+    interval_decoder, interval_error, parsed_scalar, scalar_decoder, signed, strip_sign,
+    temporal_error, time_decoder, time_nanos, time_of_day, timestamp_decoder, zoned_time,
 };
 use crate::batch_reader::{BinaryAppender, DecimalAppender, PrimitiveAppender};
 use crate::column_types::ColumnType;
@@ -71,9 +71,9 @@ impl ResultDecoding for DuckDbDecoding {
             "date" => date_decoder(duckdb_date),
             "time" => time_decoder(TimeUnit::Microsecond, duckdb_time),
             "time_ns" => time_decoder(TimeUnit::Nanosecond, duckdb_time),
-            "time with time zone" => time_decoder(TimeUnit::Microsecond, |text| {
-                zoned_clock_time(text, duckdb_time)
-            }),
+            "time with time zone" => {
+                time_decoder(TimeUnit::Microsecond, |text| zoned_time(text, duckdb_time))
+            }
             "interval" => interval_decoder(duckdb_interval),
             "timestamp" => timestamp_decoder(TimeUnit::Microsecond, None, duckdb_timestamp),
             "timestamp with time zone" => {
@@ -173,36 +173,40 @@ fn duckdb_time(text: &str) -> Result<TimeDelta> {
     if text == "24:00:00" {
         Ok(TimeDelta::days(1))
     } else {
-        clock_time(text)
+        time_of_day(text)
     }
 }
 
 fn duckdb_interval(text: &str) -> Result<IntervalMonthDayNano> {
     let (mut months, mut days, mut nanos) = (0i32, 0i32, 0i64);
     let mut words = text.split(' ');
+    let mut last_rank = 0;
     while let Some(word) = words.next() {
         let (negative, magnitude) = strip_sign(word);
-        if magnitude.contains(':') {
-            nanos = signed(negative, clock_nanos(text, magnitude)?);
-            if words.next().is_some() {
-                return Err(interval_error(text, "text after the clock"));
-            }
+        let rank = if magnitude.contains(':') {
+            nanos = signed(negative, time_nanos(text, magnitude)?);
+            4
         } else {
             let count = word.parse::<i32>().map_err(|e| interval_error(text, e))?;
             let unit = words
                 .next()
                 .ok_or_else(|| interval_error(text, "a count without a unit"))?;
-            let (total, scale) = match unit.strip_suffix('s').unwrap_or(unit) {
-                "year" => (&mut months, 12),
-                "month" => (&mut months, 1),
-                "day" => (&mut days, 1),
+            let (rank, total, scale) = match unit.strip_suffix('s').unwrap_or(unit) {
+                "year" => (1, &mut months, 12),
+                "month" => (2, &mut months, 1),
+                "day" => (3, &mut days, 1),
                 _ => return Err(interval_error(text, format!("unknown unit {unit:?}"))),
             };
             *total = count
                 .checked_mul(scale)
                 .and_then(|count| total.checked_add(count))
                 .ok_or_else(|| interval_error(text, "overflows the month or day range"))?;
+            rank
+        };
+        if rank <= last_rank {
+            return Err(interval_error(text, "parts repeated or out of order"));
         }
+        last_rank = rank;
     }
     Ok(IntervalMonthDayNano::new(months, days, nanos))
 }
@@ -632,7 +636,7 @@ mod tests {
         IntervalMonthDayNano::new(14, 3, 14_706_789_000_000)
     )]
     #[case::every_part_negative("-1 year -2 months -3 days -04:05:06.789", IntervalMonthDayNano::new(-14, -3, -14_706_789_000_000))]
-    #[case::negative_day_and_clock("-1 day -02:00:00", IntervalMonthDayNano::new(0, -1, -7_200_000_000_000))]
+    #[case::negative_day_and_time("-1 day -02:00:00", IntervalMonthDayNano::new(0, -1, -7_200_000_000_000))]
     #[case::mixed_signs("1 day -02:00:00", IntervalMonthDayNano::new(0, 1, -7_200_000_000_000))]
     #[case::hours_past_a_day("25:00:00", IntervalMonthDayNano::new(0, 0, 90_000_000_000_000))]
     #[case::hours_past_a_day_after_days(
@@ -669,26 +673,55 @@ mod tests {
     }
 
     #[rstest]
-    #[case::nanoseconds("2562047788:00:00")]
-    #[case::months("178956971 years")]
-    fn test_rejects_an_interval_outside_the_arrow_range_as_invalid_data(#[case] text: &str) {
+    #[case::nanoseconds("2562047788:00:00", "nanosecond range")]
+    #[case::months("178956971 years", "month or day range")]
+    #[case::days("2147483648 days", r#""2147483648 days""#)]
+    fn test_rejects_an_interval_outside_the_arrow_range_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
         let decoded = bucket_column("INTERVAL", text);
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
     }
 
     #[rstest]
-    #[case::trino_form("1 02:00:00.000")]
-    #[case::hour_unit("1 hour")]
-    #[case::count_without_a_unit("1 day 2")]
-    #[case::unit_without_a_count("day")]
-    #[case::text_after_the_clock("1 day 00:00:00 x")]
-    #[case::leap_second("00:00:60")]
-    #[case::empty("")]
-    fn test_rejects_interval_text_outside_the_duckdb_form_as_invalid_data(#[case] text: &str) {
+    #[case::trino_form("1 02:00:00.000", "unknown unit")]
+    #[case::hour_unit("1 hour", "unknown unit")]
+    #[case::unknown_unit_before_a_known_one("1 minute 1 year", "unknown unit")]
+    #[case::count_without_a_unit("1 day 2", "count without a unit")]
+    #[case::unit_without_a_count("day", r#""day""#)]
+    #[case::fraction_count("1.5 days", r#""1.5 days""#)]
+    #[case::sign_without_a_count("- 1 day", r#""- 1 day""#)]
+    #[case::not_an_interval("this is not an interval", r#""this is not an interval""#)]
+    #[case::text_after_the_time("1 day 00:00:00 x", r#""1 day 00:00:00 x""#)]
+    #[case::repeated_unit("-1 year 5 years", "repeated or out of order")]
+    #[case::units_out_of_order("1 day 1 year", "repeated or out of order")]
+    #[case::two_times("00:00:00 01:00:00", "repeated or out of order")]
+    #[case::time_before_days("00:00:00 1 day", "repeated or out of order")]
+    #[case::double_space("1  day", "unknown unit")]
+    #[case::leap_second("00:00:60", "expected a time")]
+    #[case::time_without_seconds("01:00", "expected a time")]
+    #[case::empty("", r#""""#)]
+    fn test_rejects_interval_text_outside_the_duckdb_form_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
         let decoded = bucket_column("INTERVAL", text);
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
     }
 
     #[rstest]
@@ -701,7 +734,7 @@ mod tests {
     #[case::largest_negative_offset("23:59:59.999999-15:59:59", 86_399_999_999)]
     #[case::microseconds("01:02:03.123456+05:30", 3_723_123_456)]
     #[case::end_of_day("24:00:00+00", 86_400_000_000)]
-    fn test_decodes_a_zoned_time_as_its_clock_time_without_the_offset(
+    fn test_decodes_a_zoned_time_as_the_time_written_without_its_offset(
         #[case] text: &str,
         #[case] micros: i64,
     ) {
@@ -714,15 +747,35 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_offset("01:02:03")]
-    #[case::named_zone("01:02:03 UTC")]
-    #[case::offset_without_a_colon("01:02:03+0530")]
-    #[case::past_end_of_day("24:00:00.000001+00")]
-    #[case::hour_25("25:00:00+00")]
-    fn test_rejects_zoned_time_text_outside_the_duckdb_form_as_invalid_data(#[case] text: &str) {
+    #[case::no_offset("01:02:03", "expected a +HH[:MM[:SS]] offset")]
+    #[case::named_zone("01:02:03 UTC", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_without_a_colon("01:02:03+0530", "expected a +HH[:MM[:SS]] offset")]
+    #[case::one_digit_offset("01:02:03+5", "expected a +HH[:MM[:SS]] offset")]
+    #[case::four_part_offset("01:02:03+05:30:15:00", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_hours_past_15("01:02:03+16:00", "within 15:59:59")]
+    #[case::offset_minutes_past_59("01:02:03+05:60", "within 15:59:59")]
+    #[case::sign_inside_the_offset("01:02:03+05:+5", "expected a +HH[:MM[:SS]] offset")]
+    #[case::text_after_the_offset("01:02:03+05:30 x", "expected a +HH[:MM[:SS]] offset")]
+    #[case::empty("", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_only("+05:30", r#""""#)]
+    #[case::space_before_the_offset("01:02:03 +05:30", r#""01:02:03 ""#)]
+    #[case::minute_60("01:60:00+00", r#""01:60:00""#)]
+    #[case::past_end_of_day("24:00:00.000001+00", r#""24:00:00.000001""#)]
+    #[case::hour_25("25:00:00+00", r#""25:00:00""#)]
+    #[case::not_a_time("noon+00", r#""noon""#)]
+    fn test_rejects_zoned_time_text_outside_the_duckdb_form_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
         let decoded = bucket_column("TIME WITH TIME ZONE", text);
 
-        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
     }
 
     #[rstest]

@@ -265,7 +265,7 @@ fn time_decoder(unit: TimeUnit, parse: fn(&str) -> Result<TimeDelta>) -> CellDec
     }
 }
 
-fn clock_time(text: &str) -> Result<TimeDelta> {
+fn time_of_day(text: &str) -> Result<TimeDelta> {
     NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
         .map_err(|e| temporal_error("parse time value", text, e))
         .and_then(|time| {
@@ -280,11 +280,13 @@ fn clock_time(text: &str) -> Result<TimeDelta> {
         })
 }
 
-fn zoned_clock_time(text: &str, clock: fn(&str) -> Result<TimeDelta>) -> Result<TimeDelta> {
+fn zoned_time(text: &str, time: fn(&str) -> Result<TimeDelta>) -> Result<TimeDelta> {
     let malformed = || {
         ErrorHelper::invalid_data()
             .context("parse time value")
-            .message(format!("expected a +HH[:MM[:SS]] offset in {text:?}"))
+            .message(format!(
+                "expected a +HH[:MM[:SS]] offset within 15:59:59 in {text:?}"
+            ))
             .to_adbc()
     };
     let (local, offset) = text
@@ -292,11 +294,15 @@ fn zoned_clock_time(text: &str, clock: fn(&str) -> Result<TimeDelta>) -> Result<
         .map(|at| text.split_at(at))
         .ok_or_else(malformed)?;
     let mut parts = offset[1..].split(':');
-    let two_digits = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
-    if !parts.by_ref().take(3).all(two_digits) || parts.next().is_some() {
+    let in_range = |(max, part): (u8, &str)| {
+        part.len() == 2
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u8>().is_ok_and(|value| value <= max)
+    };
+    if ![15, 59, 59].into_iter().zip(parts.by_ref()).all(in_range) || parts.next().is_some() {
         return Err(malformed());
     }
-    clock(local)
+    time(local)
 }
 
 fn interval_decoder(parse: fn(&str) -> Result<IntervalMonthDayNano>) -> CellDecoding {
@@ -309,10 +315,10 @@ fn interval_decoder(parse: fn(&str) -> Result<IntervalMonthDayNano>) -> CellDeco
     )
 }
 
-fn clock_nanos(cell: &str, clock: &str) -> Result<i64> {
-    let (hours, rest) = clock.split_once(':').unwrap_or((clock, ""));
+fn time_nanos(cell: &str, time: &str) -> Result<i64> {
+    let (hours, rest) = time.split_once(':').unwrap_or((time, ""));
     let hours = hours.parse::<u32>().ok();
-    let rest = clock_time(&format!("00:{rest}"))
+    let rest = time_of_day(&format!("00:{rest}"))
         .ok()
         .and_then(|rest| rest.num_nanoseconds());
     hours
@@ -325,7 +331,7 @@ fn clock_nanos(cell: &str, clock: &str) -> Result<i64> {
         .ok_or_else(|| {
             interval_error(
                 cell,
-                "expected a clock H:MM:SS[.f] within the nanosecond range",
+                "expected a time H:MM:SS[.f] within the nanosecond range",
             )
         })
 }
