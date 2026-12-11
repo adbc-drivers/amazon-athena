@@ -229,13 +229,16 @@ Engine version 3 keeps the Trino mapping above with the canonical names `VARBINA
 | `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)` | as engine version 3 | as engine version 3; `inf`, `-inf` and `nan` are floats |
 | `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | `UInt8` to `UInt64` | digits |
 | `HUGEINT` | `Decimal128(38, 0)` | digits over the full `i128` range, as in DuckDB's own Arrow export |
+| `UHUGEINT` | `Decimal256(39, 0)` | digits over the full `u128` range, 39 digits, one more than `Decimal128` holds |
 | `DATE` | `Date32` | `YYYY-MM-DD`, wide years, ` (BC)` suffix; `infinity` is `2147483647`, `-infinity` is `-2147483647` |
 | `TIME`, `TIME_NS` | `Time64(us)`, `Time64(ns)` | `HH:MM:SS[.f]`; `24:00:00` is `86400000000` microseconds, one past the Arrow range |
+| `TIME WITH TIME ZONE` | `Time64(us)` | `HH:MM:SS[.f]+HH[:MM[:SS]]`; the time as written, the offset checked (at most 15:59:59) and dropped; `24:00:00` as for `TIME`. The stream serves `arrow.opaque` until #188 |
+| `INTERVAL` | `Interval(MonthDayNano)` | `[N year(s)] [N month(s)] [N day(s)] [H:MM:SS[.f]]`, each part once, in that order, with its own sign (`1 day -02:00:00` is a DuckDB value); parts are kept apart, as in the stream; a time past the i64 nanosecond range fails the read |
 | `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` | `Timestamp(us)`, zoned as `UTC` | `YYYY-MM-DD HH:MM:SS[.ffffff]`, wide years, ` (BC)`, offsets such as `+00` or `+05:30` converted to UTC; `infinity` is `9223372036854775807`, `-infinity` its negative |
 | `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `Timestamp(s)`, `Timestamp(ms)`, `Timestamp(ns)` | the same text; the sentinels in the column's unit |
 | `BLOB` | `Binary` | DuckDB escape text: printable bytes literal, others `\xHH` |
 | `GEOMETRY` | `Binary` (WKB) | customer bucket: WKT; managed results: WKB in `BLOB` escape text |
-| `VARCHAR`, `UUID`, `JSON`, `ENUM`, `INTERVAL`, `TIME WITH TIME ZONE`, `UHUGEINT`, lists, `STRUCT`, `MAP`, `UNION`, `TUPLE` | `Utf8` | passed through |
+| `VARCHAR`, `UUID`, `JSON`, `ENUM`, lists, `STRUCT`, `MAP`, `UNION`, `TUPLE` | `Utf8` | passed through |
 
 Only `GEOMETRY` differs by storage, so the decoding is keyed by storage. Text no decoder accepts fails the read with `INVALID_DATA`. Years beyond 262142 are rejected (the chrono limit).
 
@@ -338,12 +341,12 @@ Athena uses Hive-style DDL type names for `CREATE TABLE` and Trino-style names f
 | `VARCHAR(n)` / `STRING` | `Utf8` | |
 | `BINARY` / `VARBINARY` | `Binary` | |
 | `DATE` | `Date32` | Days since Unix epoch |
-| `TIME` | `Time32(Millisecond)` | Athena TIME has millisecond precision |
-| `TIME WITH TIME ZONE` | `Time32(Millisecond)` | TZ info discarded; Arrow Time32 has no TZ |
+| `TIME` | `Time64(Microsecond)` | |
+| `TIME WITH TIME ZONE` | `Time64(Microsecond)` | `HH:MM:SS[.f]+HH:MM`; the time as written, the offset checked and dropped; the text may carry more digits than the column's precision 3 |
 | `TIMESTAMP` | `Timestamp(Millisecond, None)` | Athena TIMESTAMP is millisecond precision |
 | `TIMESTAMP WITH TIME ZONE` | `Timestamp(Millisecond, Some("UTC"))` | Stored in UTC |
-| `INTERVAL YEAR TO MONTH` | `Utf8` | No Arrow interval type with year/month semantics; serialize as ISO 8601 string (e.g. `"P1Y2M"`) |
-| `INTERVAL DAY TO SECOND` | `Duration(Millisecond)` | |
+| `INTERVAL YEAR TO MONTH` | `Interval(MonthDayNano)` | `[-]Y-M` as signed months; days and nanoseconds are zero |
+| `INTERVAL DAY TO SECOND` | `Interval(MonthDayNano)` | `[-]D HH:MM:SS.fff` as signed days and nanoseconds; the sign applies to both; days above 2147483647 fail the read |
 | `ARRAY<T>` | `List<T>` | Recursively mapped |
 | `MAP<K, V>` | `Map<K, V>` | |
 | `STRUCT<f: T, ...>` | `Struct` | Named fields, recursively mapped |

@@ -13,15 +13,19 @@
 // limitations under the License.
 
 use super::{
-    CellDecoding, ResultDecoding, StorageDecodings, Temporal, clock_time, date_decoder, hive_alias,
-    scalar_decoder, temporal_error, time_decoder, timestamp_decoder,
+    CellDecoding, ResultDecoding, StorageDecodings, Temporal, date_decoder, hive_alias,
+    interval_decoder, interval_error, parsed_scalar, scalar_decoder, signed, strip_sign,
+    temporal_error, time_decoder, time_nanos, time_of_day, timestamp_decoder, zoned_time,
 };
-use crate::batch_reader::{BinaryAppender, DecimalAppender};
+use crate::batch_reader::{BinaryAppender, DecimalAppender, PrimitiveAppender};
 use crate::column_types::ColumnType;
 use crate::error::ErrorHelper;
 use crate::results::wkb_from_wkt::wkb_from_wkt;
 use adbc_core::error::Result;
-use arrow_array::types::{UInt8Type, UInt16Type, UInt32Type, UInt64Type};
+use arrow_array::ArrowPrimitiveType;
+use arrow_array::types::{
+    Decimal256Type, IntervalMonthDayNano, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use driverbase::error::ErrorHelper as _;
@@ -57,9 +61,20 @@ impl ResultDecoding for DuckDbDecoding {
                 DataType::Decimal128(38, 0),
                 Box::new(DecimalAppender::new(38, 0)),
             ),
+            "uhugeint" => (
+                DataType::Decimal256(39, 0),
+                Box::new(PrimitiveAppender::<Decimal256Type>::new(
+                    DataType::Decimal256(39, 0),
+                    uhugeint,
+                )),
+            ),
             "date" => date_decoder(duckdb_date),
             "time" => time_decoder(TimeUnit::Microsecond, duckdb_time),
             "time_ns" => time_decoder(TimeUnit::Nanosecond, duckdb_time),
+            "time with time zone" => {
+                time_decoder(TimeUnit::Microsecond, |text| zoned_time(text, duckdb_time))
+            }
+            "interval" => interval_decoder(duckdb_interval),
             "timestamp" => timestamp_decoder(TimeUnit::Microsecond, None, duckdb_timestamp),
             "timestamp with time zone" => {
                 timestamp_decoder(TimeUnit::Microsecond, Some("UTC"), duckdb_timestamp)
@@ -158,8 +173,47 @@ fn duckdb_time(text: &str) -> Result<TimeDelta> {
     if text == "24:00:00" {
         Ok(TimeDelta::days(1))
     } else {
-        clock_time(text)
+        time_of_day(text)
     }
+}
+
+fn duckdb_interval(text: &str) -> Result<IntervalMonthDayNano> {
+    let (mut months, mut days, mut nanos) = (0i32, 0i32, 0i64);
+    let mut words = text.split(' ');
+    let mut last_rank = 0;
+    while let Some(word) = words.next() {
+        let (negative, magnitude) = strip_sign(word);
+        let rank = if magnitude.contains(':') {
+            nanos = signed(negative, time_nanos(text, magnitude)?);
+            4
+        } else {
+            let count = word.parse::<i32>().map_err(|e| interval_error(text, e))?;
+            let unit = words
+                .next()
+                .ok_or_else(|| interval_error(text, "a count without a unit"))?;
+            let (rank, total, scale) = match unit.strip_suffix('s').unwrap_or(unit) {
+                "year" => (1, &mut months, 12),
+                "month" => (2, &mut months, 1),
+                "day" => (3, &mut days, 1),
+                _ => return Err(interval_error(text, format!("unknown unit {unit:?}"))),
+            };
+            *total = count
+                .checked_mul(scale)
+                .and_then(|count| total.checked_add(count))
+                .ok_or_else(|| interval_error(text, "overflows the month or day range"))?;
+            rank
+        };
+        if rank <= last_rank {
+            return Err(interval_error(text, "parts repeated or out of order"));
+        }
+        last_rank = rank;
+    }
+    Ok(IntervalMonthDayNano::new(months, days, nanos))
+}
+
+fn uhugeint(text: &str) -> Result<<Decimal256Type as ArrowPrimitiveType>::Native> {
+    parsed_scalar::<u128>(text)
+        .map(|digits| <Decimal256Type as ArrowPrimitiveType>::Native::from_parts(digits, 0))
 }
 
 fn duckdb_signed_year(text: &str) -> String {
@@ -196,17 +250,24 @@ mod tests {
     use crate::results::ResultStorage;
     use adbc_core::error::{Error, Status};
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Date32Type, Decimal128Type, Int32Type, TimestampMicrosecondType};
+    use arrow_array::types::{
+        Date32Type, Decimal128Type, Decimal256Type, IntervalMonthDayNano, IntervalMonthDayNanoType,
+        Time64MicrosecondType, TimestampMicrosecondType,
+    };
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
-        Int8Array, Int16Array, Int32Array, Int64Array, StringArray, Time64MicrosecondArray,
-        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array,
+        Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, Date32Array,
+        Decimal256Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        IntervalMonthDayNanoArray, StringArray, Time64MicrosecondArray, Time64NanosecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
     use aws_sdk_athena::types::Datum;
     use googletest::prelude::*;
     use rstest::rstest;
+
+    fn decimal256_native(value: u128) -> <Decimal256Type as ArrowPrimitiveType>::Native {
+        <Decimal256Type as ArrowPrimitiveType>::Native::from_parts(value, 0)
+    }
 
     fn bucket_column(type_name: &str, text: &str) -> adbc_core::error::Result<ArrayRef> {
         decoded_column(
@@ -235,6 +296,15 @@ mod tests {
     #[case("UINTEGER", "4294967295", array(UInt32Array::from(vec![u32::MAX])))]
     #[case("UBIGINT", "18446744073709551615", array(UInt64Array::from(vec![u64::MAX])))]
     #[case("HUGEINT", "-1", decimal_array(-1, 38, 0))]
+    #[case(
+        "UHUGEINT",
+        "340282366920938463463374607431768211455",
+        array(
+            Decimal256Array::from(vec![decimal256_native(u128::MAX)])
+                .with_precision_and_scale(39, 0)
+                .expect("uhugeint fixture")
+        )
+    )]
     #[case("FLOAT", "1.5", array(Float32Array::from(vec![1.5])))]
     #[case("DOUBLE", "-2.5e-300", array(Float64Array::from(vec![-2.5e-300])))]
     #[case("VARCHAR", "x", array(StringArray::from(vec!["x"])))]
@@ -278,6 +348,20 @@ mod tests {
         "TIMESTAMP_NS",
         "2024-01-02 03:04:05.123456789",
         array(TimestampNanosecondArray::from(vec![1704164645123456789]))
+    )]
+    #[case(
+        "TIME WITH TIME ZONE",
+        "01:02:03.123+05:30",
+        array(Time64MicrosecondArray::from(vec![3723123000]))
+    )]
+    #[case(
+        "INTERVAL",
+        "1 day 02:00:00",
+        array(IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(
+            0,
+            1,
+            7_200_000_000_000
+        )]))
     )]
     fn test_decodes_each_duckdb_type_to_its_arrow_value(
         #[case] type_name: &str,
@@ -522,6 +606,202 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero("0", 0)]
+    #[case::small("5", 5)]
+    #[case::past_the_i128_range("170141183460469231731687303715884105728", 1 << 127)]
+    fn test_decodes_a_uhugeint_across_the_u128_range(#[case] text: &str, #[case] value: u128) {
+        assert_that!(
+            native_value::<Decimal256Type>(bucket_column("UHUGEINT", text)),
+            ok(eq(&decimal256_native(value)))
+        );
+    }
+
+    #[rstest]
+    #[case::negative("-1")]
+    #[case::past_the_u128_range("340282366920938463463374607431768211456")]
+    #[case::fraction("1.0")]
+    #[case::word("x")]
+    #[case::empty("")]
+    fn test_rejects_uhugeint_text_that_is_not_an_unsigned_integer_as_invalid_data(
+        #[case] text: &str,
+    ) {
+        let decoded = bucket_column("UHUGEINT", text);
+
+        assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
+    }
+
+    #[rstest]
+    #[case::every_part(
+        "1 year 2 months 3 days 04:05:06.789",
+        IntervalMonthDayNano::new(14, 3, 14_706_789_000_000)
+    )]
+    #[case::every_part_negative("-1 year -2 months -3 days -04:05:06.789", IntervalMonthDayNano::new(-14, -3, -14_706_789_000_000))]
+    #[case::negative_day_and_time("-1 day -02:00:00", IntervalMonthDayNano::new(0, -1, -7_200_000_000_000))]
+    #[case::mixed_signs("1 day -02:00:00", IntervalMonthDayNano::new(0, 1, -7_200_000_000_000))]
+    #[case::hours_past_a_day("25:00:00", IntervalMonthDayNano::new(0, 0, 90_000_000_000_000))]
+    #[case::hours_past_a_day_after_days(
+        "1 day 38:00:00",
+        IntervalMonthDayNano::new(0, 1, 136_800_000_000_000)
+    )]
+    #[case::singular_units("1 year 1 month", IntervalMonthDayNano::new(13, 0, 0))]
+    #[case::one_month("1 month", IntervalMonthDayNano::new(1, 0, 0))]
+    #[case::one_day("1 day", IntervalMonthDayNano::new(0, 1, 0))]
+    #[case::one_year("1 year", IntervalMonthDayNano::new(12, 0, 0))]
+    #[case::zero("00:00:00", IntervalMonthDayNano::new(0, 0, 0))]
+    #[case::fraction("00:00:01.5", IntervalMonthDayNano::new(0, 0, 1_500_000_000))]
+    #[case::negative_fraction("-00:00:00.5", IntervalMonthDayNano::new(0, 0, -500_000_000))]
+    #[case::negative_microsecond("-00:00:00.000001", IntervalMonthDayNano::new(0, 0, -1000))]
+    #[case::microsecond_after_days("2 days 00:00:00.000001", IntervalMonthDayNano::new(0, 2, 1000))]
+    #[case::many_days("123456789 days", IntervalMonthDayNano::new(0, 123456789, 0))]
+    #[case::months_and_negative_days("2 months -3 days", IntervalMonthDayNano::new(2, -3, 0))]
+    #[case::negative_month_and_day("-1 month 1 day", IntervalMonthDayNano::new(-1, 1, 0))]
+    #[case::max_months("178956970 years 7 months", IntervalMonthDayNano::new(i32::MAX, 0, 0))]
+    #[case::min_months(
+        "-178956970 years -8 months",
+        IntervalMonthDayNano::new(i32::MIN, 0, 0)
+    )]
+    fn test_decodes_an_interval_from_its_signed_parts(
+        #[case] text: &str,
+        #[case] value: IntervalMonthDayNano,
+    ) {
+        let decoded = bucket_column("INTERVAL", text);
+
+        assert_that!(
+            native_value::<IntervalMonthDayNanoType>(decoded),
+            ok(eq(&value))
+        );
+    }
+
+    #[rstest]
+    #[case::nanoseconds("2562047788:00:00", "nanosecond range")]
+    #[case::months("178956971 years", "month or day range")]
+    #[case::days("2147483648 days", r#""2147483648 days""#)]
+    fn test_rejects_an_interval_outside_the_arrow_range_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
+        let decoded = bucket_column("INTERVAL", text);
+
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
+    }
+
+    #[rstest]
+    #[case::trino_form("1 02:00:00.000", "unknown unit")]
+    #[case::hour_unit("1 hour", "unknown unit")]
+    #[case::unknown_unit_before_a_known_one("1 minute 1 year", "unknown unit")]
+    #[case::count_without_a_unit("1 day 2", "count without a unit")]
+    #[case::unit_without_a_count("day", r#""day""#)]
+    #[case::fraction_count("1.5 days", r#""1.5 days""#)]
+    #[case::sign_without_a_count("- 1 day", r#""- 1 day""#)]
+    #[case::not_an_interval("this is not an interval", r#""this is not an interval""#)]
+    #[case::text_after_the_time("1 day 00:00:00 x", r#""1 day 00:00:00 x""#)]
+    #[case::repeated_unit("-1 year 5 years", "repeated or out of order")]
+    #[case::units_out_of_order("1 day 1 year", "repeated or out of order")]
+    #[case::two_times("00:00:00 01:00:00", "repeated or out of order")]
+    #[case::time_before_days("00:00:00 1 day", "repeated or out of order")]
+    #[case::double_space("1  day", "unknown unit")]
+    #[case::leap_second("00:00:60", "expected a time")]
+    #[case::time_without_seconds("01:00", "expected a time")]
+    #[case::empty("", r#""""#)]
+    #[case::leading_space(" 1 day", r#"" 1 day""#)]
+    #[case::trailing_space("1 day ", r#""1 day ""#)]
+    #[case::tab_separator("1\tday", r#""1\tday""#)]
+    #[case::upper_case_unit("1 DAY", "unknown unit")]
+    #[case::punctuation_after_the_unit("1 day,", "unknown unit")]
+    #[case::full_width_digit("\u{ff11} day", "\"\u{ff11} day\"")]
+    #[case::null_word("NULL", r#""NULL""#)]
+    #[case::sign_inside_the_time("1 day 02:-00:00", "expected a time")]
+    #[case::time_without_hours("1 day :00:00", "expected a time")]
+    #[case::fraction_without_digits("00:00:01.", "expected a time")]
+    #[case::count_past_any_integer("99999999999999999999 days", r#""99999999999999999999 days""#)]
+    fn test_rejects_interval_text_outside_the_duckdb_form_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
+        let decoded = bucket_column("INTERVAL", text);
+
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
+    }
+
+    #[rstest]
+    #[case::hour_offset("23:30:00-08", 84_600_000_000)]
+    #[case::utc("00:00:00+00", 0)]
+    #[case::quarter_hour_offset("01:02:03+05:45", 3_723_000_000)]
+    #[case::fraction_and_half_hour_offset("12:00:00.1-00:30", 43_200_100_000)]
+    #[case::offset_with_seconds("01:02:03+05:30:15", 3_723_000_000)]
+    #[case::largest_positive_offset("00:00:00.000001+15:59:59", 1)]
+    #[case::largest_negative_offset("23:59:59.999999-15:59:59", 86_399_999_999)]
+    #[case::microseconds("01:02:03.123456+05:30", 3_723_123_456)]
+    #[case::end_of_day("24:00:00+00", 86_400_000_000)]
+    fn test_decodes_a_zoned_time_as_the_time_written_without_its_offset(
+        #[case] text: &str,
+        #[case] micros: i64,
+    ) {
+        let decoded = bucket_column("TIME WITH TIME ZONE", text);
+
+        assert_that!(
+            native_value::<Time64MicrosecondType>(decoded),
+            ok(eq(&micros))
+        );
+    }
+
+    #[rstest]
+    #[case::no_offset("01:02:03", "expected a +HH[:MM[:SS]] offset")]
+    #[case::named_zone("01:02:03 UTC", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_without_a_colon("01:02:03+0530", "expected a +HH[:MM[:SS]] offset")]
+    #[case::one_digit_offset("01:02:03+5", "expected a +HH[:MM[:SS]] offset")]
+    #[case::four_part_offset("01:02:03+05:30:15:00", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_hours_past_15("01:02:03+16:00", "within 15:59:59")]
+    #[case::offset_minutes_past_59("01:02:03+05:60", "within 15:59:59")]
+    #[case::sign_inside_the_offset("01:02:03+05:+5", "expected a +HH[:MM[:SS]] offset")]
+    #[case::text_after_the_offset("01:02:03+05:30 x", "expected a +HH[:MM[:SS]] offset")]
+    #[case::empty("", "expected a +HH[:MM[:SS]] offset")]
+    #[case::offset_only("+05:30", r#""""#)]
+    #[case::space_before_the_offset("01:02:03 +05:30", r#""01:02:03 ""#)]
+    #[case::minute_60("01:60:00+00", r#""01:60:00""#)]
+    #[case::past_end_of_day("24:00:00.000001+00", r#""24:00:00.000001""#)]
+    #[case::hour_25("25:00:00+00", r#""25:00:00""#)]
+    #[case::not_a_time("noon+00", r#""noon""#)]
+    #[case::bare_sign("01:02:03+", "expected a +HH[:MM[:SS]] offset")]
+    #[case::two_signs("01:02:03+-05:30", r#""01:02:03+""#)]
+    #[case::two_offsets("01:02:03+05:30+05:30", r#""01:02:03+05:30""#)]
+    #[case::empty_offset_part("01:02:03+05::30", "expected a +HH[:MM[:SS]] offset")]
+    #[case::trailing_colon("01:02:03+05:30:", "expected a +HH[:MM[:SS]] offset")]
+    #[case::full_width_digit_in_the_offset("01:02:03+\u{ff10}5", "expected a +HH[:MM[:SS]] offset")]
+    #[case::iso_prefix("T01:02:03+00", r#""T01:02:03""#)]
+    #[case::time_without_seconds("01:02+05:30", r#""01:02""#)]
+    #[case::fraction_without_digits("01:02:03.+05:30", r#""01:02:03.""#)]
+    #[case::trailing_space("01:02:03+05:30 ", "expected a +HH[:MM[:SS]] offset")]
+    #[case::zulu("01:02:03Z", "expected a +HH[:MM[:SS]] offset")]
+    #[case::null_word("NULL", "expected a +HH[:MM[:SS]] offset")]
+    fn test_rejects_zoned_time_text_outside_the_duckdb_form_as_invalid_data(
+        #[case] text: &str,
+        #[case] cause: &str,
+    ) {
+        let decoded = bucket_column("TIME WITH TIME ZONE", text);
+
+        assert_that!(
+            decoded,
+            err(all![
+                field!(&Error.status, eq(Status::InvalidData)),
+                field!(Error.message, contains_substring(cause)),
+            ])
+        );
+    }
+
+    #[rstest]
     #[case::before_the_epoch("1969-12-31 23:59:59.999999", -1)]
     #[case::bc("0044-03-15 (BC) 01:02:03", -63517820277000000)]
     #[case::bc_with_fraction_and_offset("0044-03-15 (BC) 01:02:03.5+00", -63517820276500000)]
@@ -558,8 +838,6 @@ mod tests {
     #[case::struct_text("STRUCT(a INTEGER, b VARCHAR)", "{'a': 1, 'b': x}")]
     #[case::map("MAP(VARCHAR, INTEGER)", "{k1=1}")]
     #[case::tuple("TUPLE(INTEGER, VARCHAR)", "(1, a)")]
-    #[case::interval("INTERVAL", "1 day 02:00:00")]
-    #[case::zoned_time("TIME WITH TIME ZONE", "01:02:03.123+00")]
     #[case::json("JSON", r#"{"j":[1,null]}"#)]
     #[case::zoned_timestamp_list("TIMESTAMP WITH TIME ZONE[]", "[2024-01-02 03:04:05+00]")]
     #[case::zoned_timestamp_struct(
@@ -568,7 +846,6 @@ mod tests {
     )]
     #[case::uuid("UUID", "550e8400-e29b-41d4-a716-446655440000")]
     #[case::enum_value("ENUM", "happy")]
-    #[case::uhugeint("UHUGEINT", "340282366920938463463374607431768211455")]
     #[case::decimal_array("DECIMAL(18,3)[2]", "[1.500, 2.000]")]
     #[case::blob_list("BLOB[]", r"[\x01]")]
     #[case::decimal_struct("STRUCT(d DECIMAL(18,3))", "{'d': 1.500}")]
@@ -674,20 +951,21 @@ mod tests {
         assert_that!(decoded, err(field!(&Error.status, eq(Status::InvalidData))));
     }
 
-    #[test]
-    fn test_appends_a_null_cell_as_a_null_value() {
+    #[rstest]
+    #[case::integer("INTEGER")]
+    #[case::zoned_time("TIME WITH TIME ZONE")]
+    #[case::interval("INTERVAL")]
+    #[case::uhugeint("UHUGEINT")]
+    fn test_appends_a_null_cell_as_a_null_value(#[case] type_name: &str) {
         let mut decoder = DUCKDB_DECODING
             .for_storage(ResultStorage::CustomerBucket)
-            .column_decoder(&ColumnType::from(&column("INTEGER", 10, 0)));
+            .column_decoder(&ColumnType::from(&column(type_name, 10, 0)));
 
         let appended = decoder
             .cells
             .append(&Datum::builder().build())
             .and_then(|_| decoder.cells.finish());
 
-        assert_that!(
-            appended.map(|a| a.as_primitive::<Int32Type>().is_null(0)),
-            ok(eq(&true))
-        );
+        assert_that!(appended.map(|a| a.is_null(0)), ok(eq(&true)));
     }
 }
